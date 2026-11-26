@@ -11,14 +11,15 @@ pub fn build(b: *std.Build) void {
 
     // Translate the SDL3 headers into a Zig module named "c".
     const c = b.addTranslateC(.{
-        .root_source_file = b.path("src/c.h"),
+        .root_source_file = b.path("src/kit/c.h"),
         .target = target,
         .optimize = optimize,
     });
     c.addIncludePath(.{ .cwd_relative = sdl_include });
 
-    const exe_mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+    // The reusable kit: window, GPU, drawing, animation. Apps import it as "kit".
+    const kit = b.addModule("kit", .{
+        .root_source_file = b.path("src/kit/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -26,15 +27,26 @@ pub fn build(b: *std.Build) void {
             .{ .name = "c", .module = c.createModule() },
         },
     });
-    exe_mod.addLibraryPath(.{ .cwd_relative = sdl_lib });
-    exe_mod.addRPath(.{ .cwd_relative = sdl_lib });
-    exe_mod.linkSystemLibrary("SDL3", .{});
+    kit.addLibraryPath(.{ .cwd_relative = sdl_lib });
+    kit.addRPath(.{ .cwd_relative = sdl_lib });
+    kit.linkSystemLibrary("SDL3", .{});
 
-    const exe = b.addExecutable(.{ .name = "kit", .root_module = exe_mod });
+    // The demo app.
+    const exe = b.addExecutable(.{
+        .name = "kit-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "kit", .module = kit },
+            },
+        }),
+    });
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_cmd.addArgs(args);
-    b.step("run", "Run the app").dependOn(&run_cmd.step);
+    b.step("run", "Run the demo").dependOn(&run_cmd.step);
 }
