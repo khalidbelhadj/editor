@@ -10,12 +10,12 @@ pub fn build(b: *std.Build) void {
     const sdl_lib = b.pathJoin(&.{ sdl_prefix, "lib" });
 
     // Translate the SDL3 headers into a Zig module named "c".
-    const c = b.addTranslateC(.{
+    const c_headers = b.addTranslateC(.{
         .root_source_file = b.path("src/kit/c.h"),
         .target = target,
         .optimize = optimize,
     });
-    c.addIncludePath(.{ .cwd_relative = sdl_include });
+    c_headers.addIncludePath(.{ .cwd_relative = sdl_include });
 
     // The reusable kit: window, GPU, drawing, animation. Apps import it as "kit".
     const kit = b.addModule("kit", .{
@@ -24,12 +24,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "c", .module = c.createModule() },
+            .{ .name = "c", .module = c_headers.createModule() },
         },
     });
     kit.addLibraryPath(.{ .cwd_relative = sdl_lib });
     kit.addRPath(.{ .cwd_relative = sdl_lib });
     kit.linkSystemLibrary("SDL3", .{});
+    // stb_truetype: turns .ttf fonts into letter images. Always optimized; it's not our code.
+    kit.addCSourceFile(.{
+        .file = b.path("src/kit/vendor/stb_truetype.c"),
+        .flags = &.{ "-O2", "-fno-sanitize=undefined" },
+    });
 
     // The demo app.
     const exe = b.addExecutable(.{
