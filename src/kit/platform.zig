@@ -64,6 +64,15 @@ pub const App = struct {
         c.SDL_Quit();
     }
 
+    /// Loads a PNG file onto the GPU. Free it with `freeImage` when done.
+    pub fn loadImage(self: *App, path: [*:0]const u8) !draw.Image {
+        return self.renderer.loadImage(path);
+    }
+
+    pub fn freeImage(self: *App, image: draw.Image) void {
+        self.renderer.freeImage(image);
+    }
+
     /// Starts a frame and returns the renderer to draw it with,
     /// or null once the window has been closed (or Esc pressed).
     pub fn beginFrame(self: *App) !?*draw.Renderer {
