@@ -66,9 +66,9 @@ pub const syntax_variable_name = hex(0xbf93c3); // the name after `const` or `va
 
 // Diffs: backgrounds for changed lines (and the ribbons joining them), and the thin lines
 // marking where lines are missing on one side.
-pub const diff_deleted = hex(0x4a2b2f);
-pub const diff_inserted = hex(0x2b4532);
-pub const diff_changed = hex(0x2b3c55);
+pub const diff_deleted = hex(0x362325);
+pub const diff_inserted = hex(0x233327);
+pub const diff_changed = hex(0x232d3c);
 pub const diff_deleted_marker = hex(0xb4545c);
 pub const diff_header = hex(0x272727); // the bar above each side, naming its file
 pub const diff_gutter = hex(0x1c1c1c); // the strip between the sides, where the ribbons run

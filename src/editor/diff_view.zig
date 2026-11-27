@@ -443,8 +443,17 @@ pub const DiffView = struct {
             if (range.end > range.start) {
                 renderer.drawRect(.{ .x = area.x, .y = y, .width = area.width, .height = block_bottom - block_top }, .{ .fill_color = blockColor(block.kind) });
             } else {
+                // The line fades across the whole side, from bright at the far edge to the
+                // ribbon's colour where it meets the gutter, so it flows into the ribbon. It
+                // sits just below the gap, at whole pixels: its top edge is the same height
+                // as the ribbon's and the other side's lines, so they make one straight line.
                 const marker_color = if (block.kind == .deleted) theme.diff_deleted_marker else theme.diff_inserted_marker;
-                renderer.drawRect(.{ .x = area.x, .y = y - thinnest_ribbon / 2, .width = area.width, .height = thinnest_ribbon }, .{ .fill_color = marker_color });
+                const line: kit.Rect = .{ .x = area.x, .y = snapToPixel(renderer, y), .width = area.width, .height = thinnest_ribbon };
+                const ribbon_color = blockColor(block.kind);
+                switch (side) {
+                    .left => renderer.drawHorizontalGradient(line, marker_color, ribbon_color),
+                    .right => renderer.drawHorizontalGradient(line, ribbon_color, marker_color),
+                }
             }
         }
 
@@ -469,16 +478,34 @@ pub const DiffView = struct {
     fn drawRibbons(self: *DiffView, renderer: *kit.Renderer, gutter: kit.Rect) void {
         for (self.blocks) |block| {
             if (!isChange(block)) continue;
+            // Each end at whole pixels, like the highlights and lines it joins. A side with
+            // no lines (a deletion or insertion) ends in exactly the thin line's span, just
+            // below the gap, so the ribbon's top edge carries straight on from the line's.
+            const left_top = snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.left_start)) - self.left.scroll.offset_in_points);
+            const right_top = snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.right_start)) - self.right.scroll.offset_in_points);
             const edges: kit.Renderer.RibbonEdges = .{
-                .left_top = gutter.y + self.lineTop(@floatFromInt(block.left_start)) - self.left.scroll.offset_in_points,
-                .left_bottom = gutter.y + self.lineTop(@floatFromInt(block.left_end)) - self.left.scroll.offset_in_points,
-                .right_top = gutter.y + self.lineTop(@floatFromInt(block.right_start)) - self.right.scroll.offset_in_points,
-                .right_bottom = gutter.y + self.lineTop(@floatFromInt(block.right_end)) - self.right.scroll.offset_in_points,
+                .left_top = left_top,
+                .left_bottom = if (block.left_end > block.left_start)
+                    snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.left_end)) - self.left.scroll.offset_in_points)
+                else
+                    left_top + thinnest_ribbon,
+                .right_top = right_top,
+                .right_bottom = if (block.right_end > block.right_start)
+                    snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.right_end)) - self.right.scroll.offset_in_points)
+                else
+                    right_top + thinnest_ribbon,
             };
-            renderer.drawRibbon(gutter.x, gutter.width, edges, thinnest_ribbon, blockColor(block.kind));
+            // The thin line has faded to the ribbon's colour by the time it gets here.
+            renderer.drawRibbon(gutter.x, gutter.width, edges, thinnest_ribbon, blockColor(block.kind), blockColor(block.kind));
         }
     }
 };
+
+/// Rounds a height to the nearest whole screen pixel, so edges are crisp and things that
+/// should line up land on exactly the same pixel row.
+fn snapToPixel(renderer: *const kit.Renderer, value: f32) f32 {
+    return @round(value * renderer.pixels_per_point) / renderer.pixels_per_point;
+}
 
 // ---- Commands ----
 

@@ -9,7 +9,7 @@ struct GpuRect {
     float4 corner_radii;    // top-left, top-right, bottom-right, bottom-left (a line: its two ends, x1 y1 x2 y2)
     float border_width;     // (a line: its thickness)
     float edge_softness;    // how far the edge fades out; 0 = crisp
-    float shape;            // 0 = rounded rect, 1 = line with round ends, 2 = ribbon
+    float shape;            // 0 = rounded rect, 1 = line with round ends, 2 = ribbon, 3 = gradient
     float unused_padding;
     float4 texture_region;  // which part of the texture to show (UV): left, top, right, bottom
 };
@@ -142,6 +142,13 @@ float signed_distance_to_ribbon(float2 point, float left_x, float width, float4 
     return max(above_top, below_bottom);
 }
 
+// How thick a ribbon is at `x` (before the minimum thickness widens a thin end).
+float ribbon_thickness(float x, float left_x, float width, float4 edges) {
+    float across = saturate((x - left_x) / width);
+    float eased = across * across * (3.0 - 2.0 * across);
+    return mix(edges.y, edges.w, eased) - mix(edges.x, edges.z, eased);
+}
+
 // How much of a pixel the shape covers (0..1), from the pixel's distance to the edge.
 float edge_coverage(float distance_to_edge, float edge_softness) {
     if (edge_softness > 0.0) {
@@ -155,6 +162,15 @@ fragment float4 rect_fragment(VertexOutput input [[stage_in]],
                               texture2d<float> texture [[texture(0)]],
                               sampler texture_sampler [[sampler(0)]]) {
     // input.position.xy is this pixel's center in window pixels.
+    if (input.shape > 2.5) {
+        // A rect fading from its border colour on the left to its fill colour on the right.
+        float left_x = input.center_in_pixels.x - input.half_size_in_pixels.x;
+        float across = saturate((input.position.x - left_x) / max(2.0 * input.half_size_in_pixels.x, 1.0));
+        float4 gradient_color = mix(input.border_color, input.fill_color, across);
+        float gradient_alpha = gradient_color.a * edge_coverage(
+            signed_distance_to_rounded_rect(input.position.xy - input.center_in_pixels, input.half_size_in_pixels, float4(0.0)), 0.0);
+        return float4(gradient_color.rgb * gradient_alpha, gradient_alpha);
+    }
     if (input.shape > 1.5) {
         // A ribbon: its four edge heights were passed in the corner radii, its minimum
         // thickness in the border width. The rect's left and right are where it starts and ends.
@@ -163,8 +179,17 @@ fragment float4 rect_fragment(VertexOutput input [[stage_in]],
         if (input.position.x < left_x || input.position.x > left_x + width) return float4(0.0);
         float distance_to_ribbon = signed_distance_to_ribbon(input.position.xy, left_x, width,
                                                              input.corner_radii_in_pixels, input.border_width_in_pixels);
-        float ribbon_alpha = input.fill_color.a * saturate(0.5 - distance_to_ribbon);
-        return float4(input.fill_color.rgb * ribbon_alpha, ribbon_alpha);
+        // Where the ribbon is as thin as a line it takes the line's colour (its border
+        // colour), fading into its fill colour all the way to its widest end, so a line
+        // meeting its thin end flows into it.
+        float4 edges = input.corner_radii_in_pixels;
+        float thickness = ribbon_thickness(input.position.x, left_x, width, edges);
+        float min_thickness = input.border_width_in_pixels;
+        float widest = max(edges.y - edges.x, edges.w - edges.z);
+        float widened = saturate((thickness - min_thickness) / max(widest - min_thickness, 1.0));
+        float4 color = mix(input.border_color, input.fill_color, widened);
+        float ribbon_alpha = color.a * saturate(0.5 - distance_to_ribbon);
+        return float4(color.rgb * ribbon_alpha, ribbon_alpha);
     }
     if (input.shape > 0.5) {
         // A line: its ends were passed in the corner radii, its thickness in the border width.

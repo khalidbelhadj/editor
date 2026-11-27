@@ -55,7 +55,8 @@ pub const GpuRect = extern struct {
     corner_radii: [4]f32,
     border_width: f32,
     edge_softness: f32,
-    /// 0 = rounded rect, 1 = line with round ends (see `drawLine`), 2 = ribbon (see `drawRibbon`).
+    /// 0 = rounded rect, 1 = line with round ends (see `drawLine`), 2 = ribbon (see `drawRibbon`),
+    /// 3 = horizontal gradient (see `drawHorizontalGradient`).
     shape: f32 = 0,
     unused_padding: f32 = 0,
     /// Which part of the texture to show: left, top, right, bottom, each 0..1 (a "UV" range).
@@ -273,6 +274,20 @@ pub const Renderer = struct {
         });
     }
 
+    /// A rect fading smoothly from `left_color` at its left edge to `right_color` at its right.
+    pub fn drawHorizontalGradient(self: *Renderer, rect: Rect, left_color: Color, right_color: Color) void {
+        self.appendRect(self.white_texture, .{
+            .bounds = .{ rect.x, rect.y, rect.x + rect.width, rect.y + rect.height },
+            .fill_color = right_color,
+            .border_color = left_color,
+            .corner_radii = .{ 0, 0, 0, 0 },
+            .border_width = 0,
+            .edge_softness = 0,
+            .shape = 3,
+            .texture_region = .{ 0, 0, 1, 1 },
+        });
+    }
+
     /// The edges of a ribbon: where its top and bottom are at its left and right ends.
     pub const RibbonEdges = struct { left_top: f32, left_bottom: f32, right_top: f32, right_bottom: f32 };
 
@@ -280,14 +295,16 @@ pub const Renderer = struct {
     /// from their heights on the left to their heights on the right, like the ribbons
     /// joining the two sides of a diff. Never thinner than `min_thickness`. The shader
     /// works out the curve for each pixel, so the edges are smooth at any steepness.
-    pub fn drawRibbon(self: *Renderer, x: f32, width: f32, edges: RibbonEdges, min_thickness: f32, color: Color) void {
+    /// Where it's as thin as `min_thickness` it's `thin_color`, fading to `color` as it
+    /// widens (pass the same colour twice for no fade).
+    pub fn drawRibbon(self: *Renderer, x: f32, width: f32, edges: RibbonEdges, min_thickness: f32, color: Color, thin_color: Color) void {
         const top = @min(edges.left_top, edges.right_top) - min_thickness;
         const bottom = @max(edges.left_bottom, edges.right_bottom) + min_thickness;
         self.appendRect(self.white_texture, .{
             // The quad the shader runs over: the whole ribbon.
             .bounds = .{ x, top, x + width, bottom },
             .fill_color = color,
-            .border_color = .{ 0, 0, 0, 0 },
+            .border_color = thin_color,
             .corner_radii = .{ edges.left_top, edges.left_bottom, edges.right_top, edges.right_bottom },
             .border_width = min_thickness,
             .edge_softness = 0,
