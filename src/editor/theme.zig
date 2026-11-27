@@ -26,6 +26,8 @@ pub const graph_node_background = hex(0x1f1f1f);
 pub const graph_node_border = hex(0x333333);
 pub const graph_edge = hex(0x404040);
 pub const graph_edge_lit = hex(0x8a8a8a);
+/// An arrow to one of a few functions sharing the called name (the index can't tell which).
+pub const graph_edge_uncertain = hex(0x2c2c2c);
 /// The code around a box's function, greyed out; the lines making calls, marked (more
 /// when their arrow is lit).
 pub const graph_context_text = hex(0x4e4e4e);

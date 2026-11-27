@@ -186,12 +186,23 @@ pub const commands = struct {
         context.editor.goBack();
     }
 
-    /// M-x graph-view: a sample graph, in a buffer of its own.
+    /// M-x graph-view: the project's code as a graph (see graph_view.zig), in a buffer
+    /// of its own.
     fn openGraph(context: *Context) !void {
         const editor = context.editor;
         if (editor.minibuffer != null) return;
-        const graph = try GraphView.init(editor.allocator, editor.shownView().directoryPath());
+        // From a file, the graph starts at the function the cursor is in.
+        const start: ?GraphView.StartAt = if (editor.mainTextView()) |text_view|
+            .{ .path = text_view.path(), .line = text_view.file.buffer.lineOf(text_view.cursor()) }
+        else
+            null;
+        const graph = try GraphView.init(editor.allocator, editor.shownView().directoryPath(), start);
         try editor.addBuffer(.{ .graph = graph });
+        if (graph.stats()) |stats| {
+            const resolved = stats.typed + stats.unique_name;
+            const percent = if (stats.calls == 0) 100 else resolved * 100 / stats.calls;
+            editor.showMessage("{d} functions in {d} files; {d}% of {d} calls worked out", .{ stats.functions, stats.files, percent, stats.calls });
+        }
     }
 
     /// M-x auto-hide-scroll-bars-mode: scrollbars show only while scrolling (on), or

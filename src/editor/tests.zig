@@ -15,4 +15,5 @@ test {
     _ = @import("grammars.zig");
     _ = @import("syntax.zig");
     _ = @import("status_view.zig");
+    _ = @import("code_index.zig");
 }

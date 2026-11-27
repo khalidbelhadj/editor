@@ -1,6 +1,7 @@
 //! A graph of functions and the calls between them (M-x graph-view), on a canvas you pan
-//! around by dragging or scrolling. An experiment: for now it shows made-up sample data
-//! (a key press making its way down to the gap buffer), not a parsed project.
+//! around by dragging or scrolling. In a Zig project it's the project's own code, read by
+//! code_index.zig: it starts from the function the cursor was in (or `main`), and grows
+//! as calls are followed. Elsewhere it shows a small made-up sample.
 //!
 //! Each box is a function: its type (for a method), its name, and its file. Opened (click
 //! its chevron, or TAB for all), it shows the function's code, with the code around it
@@ -33,6 +34,8 @@ const highlightText = @import("syntax_tree.zig").highlightText;
 const code_line = @import("code_line.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const directory = @import("directory.zig");
+const code_index = @import("code_index.zig");
+const grammars = @import("grammars.zig");
 const text_view_colors = @import("text_view.zig");
 const command = @import("command.zig");
 const Command = command.Command;
@@ -65,6 +68,10 @@ pub const Node = struct {
     is_visible: bool = false,
     /// Where the graph starts from.
     is_root: bool = false,
+    /// The function in the project's index it shows (null in the sample), and whether its
+    /// calls have been added as edges yet (they are once it's in the graph).
+    function_id: ?usize = null,
+    has_calls: bool = false,
     /// Selected (click it, shift-click, or shift-drag a region over it): dragging any
     /// selected box moves them all.
     is_selected: bool = false,
@@ -119,6 +126,9 @@ pub const Edge = struct {
     call_line: ?usize = null,
     /// Followed: the function called is in the graph (if its caller is).
     is_followed: bool = false,
+    /// The index knows it's this function (from types, or the only one with the name);
+    /// otherwise it's one of a few with the name, drawn fainter.
+    is_certain: bool = true,
     /// Where it passes through the columns it skips: `waypoints[first_waypoint..][0..waypoint_count]`
     /// (set by `layOut`).
     first_waypoint: usize = 0,
@@ -303,8 +313,10 @@ pub const GraphView = struct {
     needs_arranging: bool = false,
     /// Where the view is gliding to (after Cmd-click went to a box), if anywhere.
     pan_goal: ?[2]f32 = null,
-    /// The code read from the project's files (the boxes' sources point into it).
-    file_text: std.heap.ArenaAllocator,
+    /// The project's code, indexed (the boxes' sources point into its files), and which
+    /// box shows each of its functions.
+    index: ?*code_index.Index = null,
+    node_of_function: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     /// The first time it's drawn, zoom out to fit the whole graph in view.
     fits_on_first_draw: bool = false,
     /// The popover that's open, if one is; and what the mouse is resting on that will
@@ -317,24 +329,111 @@ pub const GraphView = struct {
     last_mouse_x: f32 = 0,
     last_mouse_y: f32 = 0,
 
-    /// The graph for M-x graph-view: this project's own code, from `main` down, when it's
-    /// opened from inside the project (see `project_functions`); otherwise a small sample.
-    pub fn init(allocator: std.mem.Allocator, directory_path: []const u8) !GraphView {
-        var self: GraphView = .{
-            .allocator = allocator,
-            .directory_path = try allocator.dupe(u8, directory_path),
-            .file_text = std.heap.ArenaAllocator.init(allocator),
-        };
+    /// Where to start a project's graph: the function at a line of a file, if there's one.
+    pub const StartAt = struct { path: []const u8, line: usize };
+
+    /// The graph for M-x graph-view: in a Zig project (with the Zig grammar installed),
+    /// its own code, from the function at `start` (or `main`), with that function's calls
+    /// followed; otherwise a small sample.
+    pub fn init(allocator: std.mem.Allocator, directory_path: []const u8, start: ?StartAt) !GraphView {
+        var self: GraphView = .{ .allocator = allocator, .directory_path = try allocator.dupe(u8, directory_path) };
         errdefer self.deinit();
-        if (findProjectRoot(directory_path)) |root| {
-            try self.loadProject(root);
-            if (self.nodes.items.len > 0) return self;
-        }
+        if (try self.loadProject(directory_path, start)) return self;
         for (sample_functions) |function| try self.addFunction(function);
         for (sample_calls) |call| try self.addCall(call);
         self.nodes.items[0].is_root = true;
         self.nodes.items[0].is_visible = true;
         return self;
+    }
+
+    /// How much of the project's code the graph knows (null for the sample).
+    pub fn stats(self: *const GraphView) ?code_index.Stats {
+        const index = self.index orelse return null;
+        return index.stats;
+    }
+
+    /// Indexes the project `directory_path` is in, and starts the graph from a function.
+    /// False if there's no project, no grammar, or no function to start from.
+    fn loadProject(self: *GraphView, directory_path: []const u8, start: ?StartAt) !bool {
+        const root = findProjectRoot(directory_path) orelse return false;
+        const registry = grammars.active orelse return false;
+        const grammar = registry.forLanguage(.zig) orelse return false;
+        const index = try code_index.Index.build(self.allocator, root, grammar);
+        self.index = index;
+        const start_function = (if (start) |at| index.functionAt(at.path, at.line) else null) orelse
+            index.findTopLevel("main.zig", "main") orelse return false;
+        const root_node = try self.nodeForFunction(start_function);
+        self.nodes.items[root_node].is_root = true;
+        self.nodes.items[root_node].is_visible = true;
+        // Its calls followed, to start with: the box and what it calls, laid out.
+        try self.addCallsOf(root_node);
+        for (self.edges.items) |*edge| {
+            if (edge.from == root_node and edge.to != root_node) edge.is_followed = true;
+        }
+        var edge_number: usize = 0;
+        while (edge_number < self.edges.items.len) : (edge_number += 1) {
+            const edge = self.edges.items[edge_number];
+            if (edge.from != root_node or self.nodes.items[edge.to].is_visible) continue;
+            self.nodes.items[edge.to].is_visible = true;
+            self.nodes.items[edge.to].is_open = false;
+            try self.addCallsOf(edge.to);
+        }
+        self.needs_arranging = true;
+        self.fits_on_first_draw = true;
+        return true;
+    }
+
+    /// The box for one of the index's functions, made the first time it's asked for: the
+    /// function with a few lines either side, from its file.
+    fn nodeForFunction(self: *GraphView, function_id: usize) !usize {
+        if (self.node_of_function.get(function_id)) |node| return node;
+        const index = self.index.?;
+        const function = index.functions.items[function_id];
+        const file = index.files.items[function.file];
+        const first = function.first_line -| context_lines;
+        const last = @min(function.last_line + context_lines, file.line_starts.len - 1);
+        const end = if (last + 1 < file.line_starts.len) file.line_starts[last + 1] - 1 else file.text.len;
+        try self.addFunction(.{
+            .type_name = index.typeNameOf(function_id),
+            .name = function.name,
+            .file = file.path[if (std.mem.lastIndexOfScalar(u8, file.path, '/')) |slash| slash + 1 else 0..],
+            .source = file.text[file.line_starts[first]..end],
+            .first_line_number = first + 1,
+            .first_line = function.first_line - first,
+            .last_line = function.last_line - first,
+        });
+        const node = self.nodes.items.len - 1;
+        self.nodes.items[node].function_id = function_id;
+        try self.node_of_function.put(self.allocator, function_id, node);
+        return node;
+    }
+
+    /// Adds a box's calls as edges (not followed yet), making boxes for what they call:
+    /// done once a box is in the graph, so its ports show.
+    fn addCallsOf(self: *GraphView, node: usize) !void {
+        if (self.nodes.items[node].has_calls) return;
+        self.nodes.items[node].has_calls = true;
+        const function_id = self.nodes.items[node].function_id orelse return;
+        const index = self.index.?;
+        const first_line_number = self.nodes.items[node].function.first_line_number;
+        for (index.callsOf(function_id)) |call| {
+            for (call.targets) |target| {
+                if (target == function_id) continue; // calling itself: no arrow back into its own box
+                const to = try self.nodeForFunction(target);
+                const call_line = call.line + 1 - first_line_number;
+                const is_duplicate = for (self.edges.items) |edge| {
+                    if (edge.from == node and edge.to == to and edge.call_line == call_line) break true;
+                } else false;
+                if (is_duplicate) continue;
+                try self.edges.append(self.allocator, .{
+                    .from = node,
+                    .to = to,
+                    .call = call.text,
+                    .call_line = call_line,
+                    .is_certain = call.resolution != .ambiguous,
+                });
+            }
+        }
     }
 
     fn addFunction(self: *GraphView, function: Function) !void {
@@ -357,82 +456,6 @@ pub const GraphView = struct {
         try self.edges.append(self.allocator, edge);
     }
 
-    /// Reads each of `project_functions` out of its file, and connects them with
-    /// `project_calls`, every call followed: the whole graph shows, boxes closed, laid
-    /// out in columns and zoomed to fit. Functions it can't find are left out.
-    fn loadProject(self: *GraphView, root: []const u8) !void {
-        var keys: std.ArrayList([]const u8) = .empty;
-        defer keys.deinit(self.allocator);
-        var open: std.ArrayList(bool) = .empty;
-        defer open.deinit(self.allocator);
-        for (project_functions) |spec| {
-            const function = (try self.readFunction(root, spec)) orelse continue;
-            try self.addFunction(function);
-            try keys.append(self.allocator, spec.key());
-            try open.append(self.allocator, spec.is_open);
-        }
-        for (project_calls) |call| {
-            const from = indexOfKey(keys.items, call.from) orelse continue;
-            const to = indexOfKey(keys.items, call.to) orelse continue;
-            try self.addCall(.{ .from = from, .to = to, .call = call.call, .is_followed = true });
-        }
-        for (self.nodes.items, open.items) |*node, is_open| {
-            node.is_visible = true;
-            node.is_open = is_open;
-        }
-        if (self.nodes.items.len > 0) self.nodes.items[0].is_root = true;
-        self.needs_arranging = true;
-        self.fits_on_first_draw = true;
-    }
-
-    /// Finds a function in its file (after its type's `const Type = struct`, for a method)
-    /// and takes it, with a few lines either side. Its end is the `}` lined up with its
-    /// `fn` (zig fmt makes it so). Null if it's not there.
-    fn readFunction(self: *GraphView, root: []const u8, spec: ProjectFunction) !?Function {
-        const memory = self.file_text.allocator();
-        const path = try std.fmt.allocPrintSentinel(memory, "{s}/{s}", .{ root, spec.file }, 0);
-        var length: usize = 0;
-        const data = kit.c.SDL_LoadFile(path, &length) orelse return null;
-        defer kit.c.SDL_free(data);
-        const text = try memory.dupe(u8, @as([*]const u8, @ptrCast(data))[0..length]);
-
-        var lines: std.ArrayList([]const u8) = .empty;
-        defer lines.deinit(self.allocator);
-        var splitter = std.mem.splitScalar(u8, text, '\n');
-        while (splitter.next()) |line| try lines.append(self.allocator, line);
-
-        var search_from: usize = 0;
-        if (spec.type_name) |type_name| {
-            const declaration = try std.fmt.allocPrint(self.allocator, "const {s} = struct", .{type_name});
-            defer self.allocator.free(declaration);
-            search_from = (indexOfLineContaining(lines.items, 0, declaration) orelse return null) + 1;
-        }
-        const signature = try std.fmt.allocPrint(self.allocator, "fn {s}(", .{spec.name});
-        defer self.allocator.free(signature);
-        const fn_line = indexOfLineContaining(lines.items, search_from, signature) orelse return null;
-        const indent = indentationOf(lines.items[fn_line]);
-        var end_line = fn_line + 1;
-        while (end_line < lines.items.len) : (end_line += 1) {
-            const line = std.mem.trimEnd(u8, lines.items[end_line], " \r");
-            if (line.len == indent + 1 and line[indent] == '}' and indentationOf(line) == indent) break;
-        }
-        if (end_line == lines.items.len) return null;
-
-        const first = fn_line -| project_context_lines;
-        const last = @min(end_line + project_context_lines, lines.items.len - 1);
-        const source_start = @intFromPtr(lines.items[first].ptr) - @intFromPtr(text.ptr);
-        const source_end = @intFromPtr(lines.items[last].ptr) - @intFromPtr(text.ptr) + lines.items[last].len;
-        return .{
-            .type_name = spec.type_name,
-            .name = spec.name,
-            .file = spec.file[if (std.mem.lastIndexOfScalar(u8, spec.file, '/')) |slash| slash + 1 else 0..],
-            .source = text[source_start..source_end],
-            .first_line_number = first + 1,
-            .first_line = fn_line - first,
-            .last_line = end_line - first,
-        };
-    }
-
     pub fn deinit(self: *GraphView) void {
         for (self.nodes.items) |*node| {
             node.lines.deinit(self.allocator);
@@ -441,7 +464,9 @@ pub const GraphView = struct {
         self.nodes.deinit(self.allocator);
         self.edges.deinit(self.allocator);
         self.waypoints.deinit(self.allocator);
-        self.file_text.deinit();
+        self.node_of_function.deinit(self.allocator);
+        // After the boxes: their code points into the index's files.
+        if (self.index) |index| index.destroy(self.allocator);
         self.allocator.free(self.directory_path);
     }
 
@@ -567,12 +592,12 @@ pub const GraphView = struct {
     /// call leading to it; one that's no longer reached leaves (its followed calls are
     /// remembered, so following it again brings back what was beyond it).
     fn updateVisibility(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
-        const node_count = self.nodes.items.len;
-        // Boxes already in place: they're what a new box has to fit around.
-        const settled = self.allocator.alloc(bool, node_count) catch return;
-        defer self.allocator.free(settled);
-        for (self.nodes.items, settled) |*node, *is_settled| {
-            is_settled.* = node.is_visible;
+        // Boxes already in place: they're what a new box has to fit around. (More boxes
+        // can be made along the way, as boxes coming in get their calls.)
+        var settled: std.ArrayList(bool) = .empty;
+        defer settled.deinit(self.allocator);
+        for (self.nodes.items) |*node| {
+            settled.append(self.allocator, node.is_visible) catch return;
             node.is_visible = node.is_root;
         }
         // Breadth first, so each box is placed after the box calling it.
@@ -584,14 +609,16 @@ pub const GraphView = struct {
         var next: usize = 0;
         while (next < queue.items.len) : (next += 1) {
             const caller = queue.items[next];
+            self.addCallsOf(caller) catch return;
+            while (settled.items.len < self.nodes.items.len) settled.append(self.allocator, false) catch return;
             for (self.edges.items) |edge| {
                 if (edge.from != caller or !edge.is_followed or self.nodes.items[edge.to].is_visible) continue;
                 const node = &self.nodes.items[edge.to];
                 node.is_visible = true;
                 queue.append(self.allocator, edge.to) catch return;
-                if (settled[edge.to]) continue;
-                self.placeBeside(edge, settled, code_font, title_font);
-                settled[edge.to] = true;
+                if (settled.items[edge.to]) continue;
+                self.placeBeside(edge, settled.items, code_font, title_font);
+                settled.items[edge.to] = true;
             }
         }
         for (self.nodes.items) |*node| {
@@ -918,7 +945,8 @@ pub const GraphView = struct {
                 if (is_lit != (pass == 1)) continue;
                 const waypoints = self.waypoints.items[edge.first_waypoint..][0..edge.waypoint_count];
                 const start_x, const start_y = self.arrowStart(edge, code_font);
-                drawArrow(renderer, view, start_x, start_y, self.nodes.items[edge.to], waypoints, code_font, if (is_lit) theme.graph_edge_lit else theme.graph_edge);
+                const color = if (is_lit) theme.graph_edge_lit else if (edge.is_certain) theme.graph_edge else theme.graph_edge_uncertain;
+                drawArrow(renderer, view, start_x, start_y, self.nodes.items[edge.to], waypoints, code_font, color);
             }
         }
         const region = self.selectionRegion(mouse);
@@ -1712,13 +1740,12 @@ pub const keymap = [_]command.Binding{
     bind("q", &commands.back),
 };
 
-/// The project's root above `start` (the directory with build.zig and this editor's
-/// source), if `start` is inside it.
+/// The Zig project `start` is in: the nearest directory at or above it with a build.zig.
 fn findProjectRoot(start: []const u8) ?[]const u8 {
     var candidate = start;
     while (true) {
         var path_buffer: [1024]u8 = undefined;
-        const marker = std.fmt.bufPrint(&path_buffer, "{s}/src/editor/graph_view.zig", .{candidate}) catch return null;
+        const marker = std.fmt.bufPrint(&path_buffer, "{s}/build.zig", .{candidate}) catch return null;
         if (directory.exists(marker)) return candidate;
         const slash = std.mem.lastIndexOfScalar(u8, candidate, '/') orelse return null;
         if (slash == 0) return null;
@@ -1726,132 +1753,8 @@ fn findProjectRoot(start: []const u8) ?[]const u8 {
     }
 }
 
-fn indexOfLineContaining(lines: []const []const u8, from: usize, needle: []const u8) ?usize {
-    for (lines[from..], from..) |line, index| {
-        if (std.mem.indexOf(u8, line, needle) != null) return index;
-    }
-    return null;
-}
-
-fn indexOfKey(keys: []const []const u8, key: []const u8) ?usize {
-    for (keys, 0..) |each, index| {
-        if (std.mem.eql(u8, each, key)) return index;
-    }
-    return null;
-}
-
-// ---- This project's code ----
-// Which functions to show (read from their files when the graph opens; a few start with
-// their code showing), and the calls
-// between them: from `main`, the two things every frame does. A key press, here a
-// typed character, makes its way down to the gap buffer; drawing makes its way down to
-// the rectangles sent to the GPU.
-
-/// How many lines either side of a function to show (greyed out) from its file.
-const project_context_lines = 3;
-
-const ProjectFunction = struct {
-    file: []const u8,
-    type_name: ?[]const u8 = null,
-    name: []const u8,
-    /// How calls refer to it: "Type.name", or just "name".
-    key_text: []const u8,
-    /// Shows its code to start with.
-    is_open: bool = false,
-
-    fn key(self: ProjectFunction) []const u8 {
-        return self.key_text;
-    }
-};
-
-fn projectFunction(comptime file: []const u8, comptime type_name: ?[]const u8, comptime name: []const u8) ProjectFunction {
-    return .{ .file = file, .type_name = type_name, .name = name, .key_text = if (type_name) |t| t ++ "." ++ name else name };
-}
-
-/// One that shows its code to start with.
-fn openProjectFunction(comptime file: []const u8, comptime type_name: ?[]const u8, comptime name: []const u8) ProjectFunction {
-    var spec = projectFunction(file, type_name, name);
-    spec.is_open = true;
-    return spec;
-}
-
-const project_functions = [_]ProjectFunction{
-    projectFunction("src/main.zig", null, "main"),
-    projectFunction("src/editor/editor.zig", "Editor", "init"),
-    openProjectFunction("src/kit/platform.zig", "App", "run"),
-    projectFunction("src/kit/platform.zig", "App", "collectEvents"),
-    projectFunction("src/kit/platform.zig", "App", "drawOneFrame"),
-    projectFunction("src/kit/draw.zig", "Renderer", "beginFrame"),
-    projectFunction("src/kit/draw.zig", "Renderer", "uploadAndDraw"),
-    openProjectFunction("src/editor/editor.zig", "Editor", "frame"),
-    // A key press.
-    projectFunction("src/editor/editor.zig", "Editor", "handleInput"),
-    projectFunction("src/editor/editor.zig", "Editor", "handleKey"),
-    projectFunction("src/editor/editor.zig", "Editor", "runSequence"),
-    projectFunction("src/editor/editor.zig", "Editor", "runCommand"),
-    projectFunction("src/editor/editor.zig", "Editor", "runCommandWithOptions"),
-    openProjectFunction("src/editor/text_view.zig", "commands", "selfInsert"),
-    openProjectFunction("src/editor/text_view.zig", "commands", "insert"),
-    projectFunction("src/editor/text_view.zig", "TextView", "setCursor"),
-    openProjectFunction("src/editor/buffer.zig", "Buffer", "replace"),
-    projectFunction("src/editor/buffer.zig", "Buffer", "updateLineStarts"),
-    projectFunction("src/editor/buffer.zig", null, "adjustForEdit"),
-    openProjectFunction("src/editor/gap_buffer.zig", "GapBuffer", "insert"),
-    projectFunction("src/editor/gap_buffer.zig", "GapBuffer", "delete"),
-    projectFunction("src/editor/gap_buffer.zig", "GapBuffer", "ensureGap"),
-    projectFunction("src/editor/gap_buffer.zig", "GapBuffer", "moveGapTo"),
-    // Drawing.
-    projectFunction("src/editor/editor.zig", "Editor", "draw"),
-    projectFunction("src/editor/editor.zig", "Editor", "drawPane"),
-    projectFunction("src/editor/text_view.zig", "TextView", "draw"),
-    projectFunction("src/editor/syntax_tree.zig", "SyntaxTree", "update"),
-    projectFunction("src/editor/syntax_tree.zig", "SyntaxTree", "highlight"),
-    projectFunction("src/editor/text_view.zig", "TextView", "layoutRow"),
-    projectFunction("src/kit/font.zig", "Font", "layoutLine"),
-    openProjectFunction("src/editor/text_view.zig", null, "drawRowWithKinds"),
-    projectFunction("src/kit/draw.zig", "Renderer", "drawText"),
-    projectFunction("src/kit/draw.zig", "Renderer", "drawTextLine"),
-    projectFunction("src/kit/draw.zig", "Renderer", "appendRect"),
-};
-
-const ProjectCall = struct { from: []const u8, to: []const u8, call: []const u8 };
-
-const project_calls = [_]ProjectCall{
-    .{ .from = "main", .to = "Editor.init", .call = "Editor.init(init.gpa" },
-    .{ .from = "main", .to = "App.run", .call = "app.run(" },
-    .{ .from = "App.run", .to = "App.collectEvents", .call = "self.collectEvents()" },
-    .{ .from = "App.run", .to = "App.drawOneFrame", .call = "self.drawOneFrame()" },
-    .{ .from = "App.drawOneFrame", .to = "Renderer.beginFrame", .call = "renderer.beginFrame(" },
-    .{ .from = "App.drawOneFrame", .to = "Editor.frame", .call = "self.frame_function.?(" },
-    .{ .from = "App.drawOneFrame", .to = "Renderer.uploadAndDraw", .call = "renderer.uploadAndDraw(" },
-    .{ .from = "Editor.frame", .to = "Editor.handleInput", .call = "self.handleInput(" },
-    .{ .from = "Editor.frame", .to = "Editor.draw", .call = "self.draw(renderer" },
-    .{ .from = "Editor.handleInput", .to = "Editor.handleKey", .call = "self.handleKey(" },
-    .{ .from = "Editor.handleKey", .to = "Editor.runSequence", .call = "self.runSequence(self_insert" },
-    .{ .from = "Editor.runSequence", .to = "Editor.runCommand", .call = "self.runCommand(" },
-    .{ .from = "Editor.runCommand", .to = "Editor.runCommandWithOptions", .call = "self.runCommandWithOptions(" },
-    .{ .from = "Editor.runCommandWithOptions", .to = "commands.selfInsert", .call = "to_run.run(&context)" },
-    .{ .from = "commands.selfInsert", .to = "commands.insert", .call = "try insert(text_view" },
-    .{ .from = "commands.insert", .to = "Buffer.replace", .call = "buffer.replace(" },
-    .{ .from = "commands.insert", .to = "TextView.setCursor", .call = "text_view.setCursor(" },
-    .{ .from = "Buffer.replace", .to = "Buffer.updateLineStarts", .call = "self.updateLineStarts(" },
-    .{ .from = "Buffer.replace", .to = "GapBuffer.delete", .call = "self.text.delete(" },
-    .{ .from = "Buffer.replace", .to = "GapBuffer.insert", .call = "self.text.insert(" },
-    .{ .from = "Buffer.replace", .to = "adjustForEdit", .call = "adjustForEdit(" },
-    .{ .from = "GapBuffer.insert", .to = "GapBuffer.ensureGap", .call = "self.ensureGap(" },
-    .{ .from = "GapBuffer.insert", .to = "GapBuffer.moveGapTo", .call = "self.moveGapTo(" },
-    .{ .from = "GapBuffer.delete", .to = "GapBuffer.moveGapTo", .call = "self.moveGapTo(" },
-    .{ .from = "Editor.draw", .to = "Editor.drawPane", .call = "self.drawPane(" },
-    .{ .from = "Editor.drawPane", .to = "TextView.draw", .call = "text_view.draw(renderer" },
-    .{ .from = "TextView.draw", .to = "SyntaxTree.update", .call = "tree.update(" },
-    .{ .from = "TextView.draw", .to = "SyntaxTree.highlight", .call = "tree.highlight(" },
-    .{ .from = "TextView.draw", .to = "TextView.layoutRow", .call = "self.layoutRow(row)" },
-    .{ .from = "TextView.draw", .to = "drawRowWithKinds", .call = "drawRowWithKinds(" },
-    .{ .from = "TextView.layoutRow", .to = "Font.layoutLine", .call = "layoutLine(" },
-    .{ .from = "drawRowWithKinds", .to = "Renderer.drawText", .call = "renderer.drawText(" },
-    .{ .from = "Renderer.drawText", .to = "Renderer.drawTextLine", .call = "self.drawTextLine(" },
-    .{ .from = "Renderer.drawTextLine", .to = "Renderer.appendRect", .call = "self.appendRect(" },
-};
+/// How many lines either side of a function its box shows (greyed out) from its file.
+const context_lines = 3;
 
 // ---- Sample data ----
 // Made up, but shaped like the editor's own code: a typed character on its way from the
