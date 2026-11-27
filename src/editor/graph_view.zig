@@ -12,6 +12,10 @@
 //! function called, beside the line (or folds it away again). Cmd-clicking the call in
 //! the code does the same, and glides over to it. Boxes already there never move.
 //!
+//! Hovering a port, or a closed box, opens a popover on the box's side with the code of
+//! the function it leads to (or its own): you can move into it and scroll it, and click
+//! its header to follow the call (or open the box) for good.
+//!
 //!   ┌ > TextView.insertAtCursor   text_view.zig ┐
 //!   │ 136  pub fn insertAtCursor(self, text) {  │
 //!   │ 137      try self.file.buffer.replace(... ├──> Buffer.replace
@@ -123,6 +127,42 @@ pub const Edge = struct {
 
 /// An arrow crossing a column: it runs level across it, at `y`.
 const Waypoint = struct { left_x: f32 = 0, right_x: f32 = 0, y: f32 = 0 };
+
+/// What a popover is for: a box's port (the calls leaving from one of its lines, or its
+/// header), or a closed box itself.
+const PopoverAnchor = struct {
+    node: usize,
+    kind: union(enum) { port: ?usize, closed_box },
+
+    fn eql(a: PopoverAnchor, b: PopoverAnchor) bool {
+        if (a.node != b.node or std.meta.activeTag(a.kind) != std.meta.activeTag(b.kind)) return false;
+        return switch (a.kind) {
+            .port => |line| line == b.kind.port,
+            .closed_box => true,
+        };
+    }
+};
+
+/// A popover showing a function's code beside a box (see the top of the file).
+const Popover = struct {
+    anchor: PopoverAnchor,
+    /// The box whose code it shows.
+    shows: usize,
+    /// How far its code is scrolled, in points.
+    scroll: f32,
+    /// How long the mouse has been away from it (it closes after a moment).
+    seconds_away: f32 = 0,
+};
+
+/// How long the mouse rests on something before its popover opens, and how long it can
+/// be away before the popover closes (time to cross the gap into it).
+const popover_open_delay = 0.2;
+const popover_close_delay = 0.2;
+/// The gap between a box and its popover, the widest it gets, and the most lines it shows.
+const popover_gap = 10;
+const popover_max_width = 520;
+const popover_min_width = 260;
+const popover_max_lines = 18;
 
 /// A mouse press: where it started, and what it grabbed.
 const Press = struct {
@@ -250,6 +290,11 @@ pub const GraphView = struct {
     file_text: std.heap.ArenaAllocator,
     /// The first time it's drawn, zoom out to fit the whole graph in view.
     fits_on_first_draw: bool = false,
+    /// The popover that's open, if one is; and what the mouse is resting on that will
+    /// open one, and for how long it has been.
+    popover: ?Popover = null,
+    popover_pending: ?PopoverAnchor = null,
+    seconds_pending: f32 = 0,
 
     /// The graph for M-x graph-view: this project's own code, from `main` down, when it's
     /// opened from inside the project (see `project_functions`); otherwise a small sample.
@@ -798,7 +843,9 @@ pub const GraphView = struct {
         }
         const view = View.of(self, area);
         const dragging = if (self.press) |press| press.is_drag else false;
-        const hovered = if (dragging) null else self.nodeAt(view, mouse);
+        self.updatePopover(view, code_font, title_font, mouse, seconds);
+        const over_popover = self.isOverPopover(view, code_font, title_font, mouse);
+        const hovered = if (dragging or over_popover) null else self.nodeAt(view, mouse);
 
         renderer.setClip(area);
         defer renderer.setClip(null);
@@ -827,7 +874,189 @@ pub const GraphView = struct {
         if (region) |band| {
             renderer.drawRect(band, .{ .fill_color = theme.graph_region_fill, .border_width = 1, .border_color = theme.graph_selected_border });
         }
-        return self.pointerFor(view, mouse);
+        self.drawPopover(renderer, view, code_font, title_font);
+        return if (over_popover) .arrow else self.pointerFor(view, mouse);
+    }
+
+    // ---- Popovers ----
+
+    /// Opens a popover once the mouse has rested on a port or a closed box for a moment;
+    /// keeps it open while the mouse is on it (or on what opened it, or crossing the gap
+    /// between); closes it a moment after the mouse leaves. None while dragging.
+    fn updatePopover(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, mouse: kit.Mouse, seconds: f32) void {
+        if (self.press != null) {
+            self.popover_pending = null;
+            return;
+        }
+        if (self.popover) |*popover| {
+            const still_there = self.isOverPopover(view, code_font, title_font, mouse) or
+                (if (self.popoverAnchorAt(view, code_font, mouse)) |anchor| anchor.eql(popover.anchor) else false);
+            popover.seconds_away = if (still_there) 0 else popover.seconds_away + seconds;
+            if (still_there) {
+                self.popover_pending = null;
+                return;
+            }
+            if (popover.seconds_away >= popover_close_delay) self.popover = null;
+        }
+        const anchor = self.popoverAnchorAt(view, code_font, mouse) orelse {
+            self.popover_pending = null;
+            return;
+        };
+        if (self.popover_pending == null or !self.popover_pending.?.eql(anchor)) {
+            self.popover_pending = anchor;
+            self.seconds_pending = 0;
+        }
+        self.seconds_pending += seconds;
+        if (self.seconds_pending < popover_open_delay) return;
+        self.popover_pending = null;
+        const shows = self.popoverTarget(anchor) orelse return;
+        const target = &self.nodes.items[shows];
+        const line_height = code_font.line_height_in_points;
+        self.popover = .{ .anchor = anchor, .shows = shows, .scroll = @as(f32, @floatFromInt(target.function.first_line -| resting_context_lines)) * line_height };
+        self.popover.?.scroll = self.clampPopoverScroll(self.popover.?.scroll, code_font);
+    }
+
+    /// What the mouse is on that has a popover: a port, or a closed box.
+    fn popoverAnchorAt(self: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?PopoverAnchor {
+        if (self.portAt(view, code_font, mouse)) |port| return .{ .node = port.node, .kind = .{ .port = port.line } };
+        const index = self.nodeAt(view, mouse) orelse return null;
+        if (self.nodes.items[index].is_open or self.cornerAt(view, mouse) != null) return null;
+        return .{ .node = index, .kind = .closed_box };
+    }
+
+    /// The box a popover shows: the function called from the port (the first, if its line
+    /// makes several calls), or the closed box itself.
+    fn popoverTarget(self: *const GraphView, anchor: PopoverAnchor) ?usize {
+        switch (anchor.kind) {
+            .closed_box => return anchor.node,
+            .port => |line| for (self.edges.items) |edge| {
+                if (edge.from == anchor.node and self.portOf(edge) == line) return edge.to;
+            },
+        }
+        return null;
+    }
+
+    /// Where the popover goes on screen: just right of the box (level with the port, or
+    /// with the box's top), or left of it when there's no room on the right. It's drawn
+    /// at full size, whatever the zoom, so it can be read when zoomed out.
+    fn popoverRect(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, popover: Popover) kit.Rect {
+        const node = &self.nodes.items[popover.anchor.node];
+        const target = &self.nodes.items[popover.shows];
+        var code_width: f32 = 0;
+        for (target.lines.items) |line| code_width = @max(code_width, code_font.measureLineWidth(line));
+        var header_width = code_font.measureLineWidth(target.function.name) + 4 * code_font.measureLineWidth(" ") + title_font.measureLineWidth(target.function.file);
+        if (target.function.type_name) |type_name| header_width += code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".");
+        const width = std.math.clamp(@max(gutterWidth(target, code_font) + code_width, header_width) + 2 * side_padding, popover_min_width, popover_max_width);
+        const line_count: f32 = @floatFromInt(@min(target.lineCount(), popover_max_lines));
+        const height = headerHeight(code_font) + 2 * header_padding + line_count * code_font.line_height_in_points;
+        const anchor_y = switch (popover.anchor.kind) {
+            .port => port_y: {
+                const edge_index = self.firstEdgeOfPort(popover.anchor.node, popover.anchor.kind.port) orelse break :port_y view.y(node.y);
+                _, const y = self.arrowStart(self.edges.items[edge_index], code_font);
+                break :port_y view.y(y) - headerHeight(code_font) / 2;
+            },
+            .closed_box => view.y(node.y),
+        };
+        const right_of_box = view.x(node.x + node.width) + popover_gap;
+        const fits_right = right_of_box + width <= view.area.x + view.area.width;
+        const x = if (fits_right) right_of_box else view.x(node.x) - popover_gap - width;
+        const y = std.math.clamp(anchor_y, view.area.y, @max(view.area.y, view.area.y + view.area.height - height));
+        return .{ .x = @round(x), .y = @round(y), .width = width, .height = height };
+    }
+
+    fn firstEdgeOfPort(self: *const GraphView, node_index: usize, port: ?usize) ?usize {
+        for (self.edges.items, 0..) |edge, index| {
+            if (edge.from == node_index and self.portOf(edge) == port) return index;
+        }
+        return null;
+    }
+
+    /// Whether the mouse is on the open popover, or in the gap between it and its box.
+    fn isOverPopover(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, mouse: kit.Mouse) bool {
+        const popover = self.popover orelse return false;
+        const rect = self.popoverRect(view, code_font, title_font, popover);
+        const with_gap: kit.Rect = .{ .x = rect.x - popover_gap - port_reach, .y = rect.y, .width = rect.width + 2 * (popover_gap + port_reach), .height = rect.height };
+        return mouse.isOver(with_gap);
+    }
+
+    fn clampPopoverScroll(self: *const GraphView, scroll: f32, code_font: *const kit.Font) f32 {
+        const popover = self.popover orelse return 0;
+        const target = &self.nodes.items[popover.shows];
+        const line_height = code_font.line_height_in_points;
+        const hidden_lines = target.lineCount() -| popover_max_lines;
+        return std.math.clamp(scroll, 0, @as(f32, @floatFromInt(hidden_lines)) * line_height);
+    }
+
+    /// A click on a popover's header makes it real: follows the port's calls, or opens
+    /// the closed box. The popover closes either way.
+    fn clickPopoverHeader(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const popover = self.popover orelse return;
+        self.popover = null;
+        switch (popover.anchor.kind) {
+            .port => |line| {
+                for (self.edges.items) |*edge| {
+                    if (edge.from == popover.anchor.node and self.portOf(edge.*) == line) edge.is_followed = true;
+                }
+                self.updateVisibility(code_font, title_font);
+            },
+            .closed_box => {
+                self.nodes.items[popover.anchor.node].is_open = true;
+                self.is_laid_out = false;
+            },
+        }
+    }
+
+    /// The popover: the header ("Type.name" and the file), then the code, the function in
+    /// colour and the lines around it greyed out, scrolled by the wheel.
+    fn drawPopover(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const popover = self.popover orelse return;
+        const rect = self.popoverRect(view, code_font, title_font, popover);
+        const target = &self.nodes.items[popover.shows];
+        renderer.setClip(view.area);
+        renderer.drawRect(rect, .{ .fill_color = theme.graph_node_background, .corner_radii = @splat(corner_radius) });
+        defer renderer.drawRect(rect, .{ .fill_color = .{ 0, 0, 0, 0 }, .corner_radii = @splat(corner_radius), .border_width = 1, .border_color = theme.graph_edge_lit });
+
+        const header_height = headerHeight(code_font);
+        var x = rect.x + side_padding;
+        const text_y = rect.y + header_padding;
+        if (target.function.type_name) |type_name| {
+            renderer.drawText(code_font, type_name, x, text_y, theme.syntax_type);
+            x += code_font.measureLineWidth(type_name);
+            renderer.drawText(code_font, ".", x, text_y, theme.text);
+            x += code_font.measureLineWidth(".");
+        }
+        renderer.drawText(code_font, target.function.name, x, text_y, theme.syntax_function_name);
+        const file_width = title_font.measureLineWidth(target.function.file);
+        const file_y = text_y + @round((code_font.line_height_in_points - title_font.line_height_in_points) / 2);
+        renderer.drawText(title_font, target.function.file, rect.x + rect.width - side_padding - file_width, file_y, theme.title_text);
+        renderer.drawRect(.{ .x = rect.x, .y = rect.y + header_height, .width = rect.width, .height = 1 }, .{ .fill_color = theme.graph_node_border });
+
+        const line_height = code_font.line_height_in_points;
+        const code: kit.Rect = .{ .x = rect.x + 1, .y = rect.y + header_height + header_padding, .width = rect.width - 2, .height = rect.height - header_height - 2 * header_padding };
+        renderer.setClip(intersect(code, view.area));
+        defer renderer.setClip(view.area);
+        const gutter = gutterWidth(target, code_font);
+        const digit_width = code_font.measureLineWidth("0");
+        const first_line: usize = @intFromFloat(@max(0, popover.scroll / line_height));
+        const last_line = @min(target.lineCount(), first_line + popover_max_lines + 1);
+        for (first_line..last_line) |line| {
+            const y = code.y + @as(f32, @floatFromInt(line)) * line_height - popover.scroll;
+            if (self.callFrom(popover.shows, line) != null) {
+                renderer.drawRect(.{ .x = code.x, .y = y, .width = code.width, .height = line_height }, .{ .fill_color = theme.graph_call_line });
+            }
+            var number_buffer: [24]u8 = undefined;
+            const number = std.fmt.bufPrint(&number_buffer, "{d}", .{target.function.first_line_number + line}) catch "";
+            const number_right = rect.x + side_padding + gutter - line_number_gap_columns * digit_width;
+            renderer.drawText(code_font, number, number_right - code_font.measureLineWidth(number), y, theme.line_number);
+            const text = target.lines.items[line];
+            const text_x = rect.x + side_padding + gutter;
+            const is_in_function = line >= target.function.first_line and line <= target.function.last_line;
+            if (is_in_function) {
+                drawCodeLine(renderer, code_font, code_line.kindsForLine(target.kinds, target.function.source, text), text, text_x, y, 1);
+            } else {
+                renderer.drawText(code_font, text, text_x, y, theme.graph_context_text);
+            }
+        }
     }
 
     /// The first line a box's code shows when it's not scrolled: a line above the
@@ -887,6 +1116,17 @@ pub const GraphView = struct {
     /// it); a press anywhere else grabs the canvas, to pan it.
     fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) void {
         const line_height = code_font.line_height_in_points;
+        // The popover gets the mouse first: the wheel scrolls it, and a click on its
+        // header makes it real (anywhere else on it, a click does nothing).
+        if (self.popover != null and self.press == null and self.isOverPopover(view, code_font, title_font, mouse)) {
+            const rect = self.popoverRect(view, code_font, title_font, self.popover.?);
+            if (scroll_delta_y != 0) self.popover.?.scroll = self.clampPopoverScroll(self.popover.?.scroll - scroll_delta_y, code_font);
+            if (mouse.left_button_was_pressed and mouse.isOver(rect)) {
+                if (mouse.y_in_points < rect.y + headerHeight(code_font)) self.clickPopoverHeader(code_font, title_font);
+                return;
+            }
+            if (mouse.isOver(rect)) return;
+        }
         const hovered = self.nodeAt(view, mouse);
         if ((scroll_delta_y != 0 or scroll_delta_x != 0) and mouse.isOver(view.area) and self.press == null) {
             self.pan_goal = null;
@@ -906,6 +1146,7 @@ pub const GraphView = struct {
 
         if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
             self.pan_goal = null;
+            self.popover = null;
             // A box's corner: a drag resizes it; a double-click sizes it to fit again.
             if (self.cornerAt(view, mouse)) |index| {
                 const node = &self.nodes.items[index];
