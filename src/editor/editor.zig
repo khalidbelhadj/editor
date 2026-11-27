@@ -376,6 +376,8 @@ pub const Editor = struct {
     /// The pane a mouse press started in, while the button's down (it keeps the mouse
     /// during a drag, even outside it).
     pane_pressed: ?*Pane = null,
+    /// The split whose divider is being dragged, while it is.
+    dragged_divider: ?*panes.Layout = null,
     /// Every open buffer, most recently shown first.
     /// Opening something you already have open shows its buffer again, as you left it.
     buffers: std.ArrayList(*OpenBuffer) = .empty,
@@ -1270,21 +1272,44 @@ pub const Editor = struct {
         const panes_area: kit.Rect = .{ .x = 0, .y = title_bar_height, .width = window_width, .height = minibuffer.y - title_bar_height };
         var placed: std.ArrayList(panes.Placed) = .empty;
         defer placed.deinit(self.allocator);
-        var dividers: std.ArrayList(kit.Rect) = .empty;
+        var dividers: std.ArrayList(panes.Divider) = .empty;
         defer dividers.deinit(self.allocator);
         panes.place(self.layout, panes_area, &placed, &dividers, self.allocator) catch {};
+        const mouse = app.mouse;
+
+        // The line between two panes can be dragged to resize them. While it's under the
+        // mouse or being dragged, it has the mouse, not the panes.
+        if (!mouse.left_button_is_down) self.dragged_divider = null;
+        var active_divider: ?panes.Divider = null;
+        for (dividers.items) |divider| {
+            const is_dragged = self.dragged_divider == divider.split_node;
+            if (is_dragged or (self.dragged_divider == null and self.pane_pressed == null and mouse.isOver(divider.grabRect()))) active_divider = divider;
+        }
+        if (active_divider) |divider| {
+            if (mouse.left_button_was_pressed) self.dragged_divider = divider.split_node;
+            const is_side_by_side = divider.split_node.split.direction == .side_by_side;
+            app.setPointer(if (is_side_by_side) .resize_left_right else .resize_up_down);
+            if (self.dragged_divider != null) {
+                // Each half keeps room for a few columns, or a few lines and its modeline.
+                const minimum = if (is_side_by_side) 12 * font.measureLineWidth("m") else 3 * line_height + modeline_height;
+                divider.dragTo(if (is_side_by_side) mouse.x_in_points else mouse.y_in_points, minimum);
+                placed.clearRetainingCapacity();
+                dividers.clearRetainingCapacity();
+                panes.place(self.layout, panes_area, &placed, &dividers, self.allocator) catch {};
+            }
+        }
+        const panes_mouse: kit.Mouse = if (active_divider != null) .{} else mouse;
 
         // The mouse belongs to the pane it's over, or, while dragging, the pane the drag
         // started in. A click selects the pane it's in first, so it acts there.
-        const mouse = app.mouse;
         var pane_under_mouse: ?*Pane = null;
         for (placed.items) |item| {
-            if (mouse.isOver(item.rect)) pane_under_mouse = item.pane;
+            if (panes_mouse.isOver(item.rect)) pane_under_mouse = item.pane;
         }
-        if (mouse.left_button_was_pressed) {
+        if (panes_mouse.left_button_was_pressed) {
             self.pane_pressed = pane_under_mouse;
             if (pane_under_mouse) |pane| self.selectPane(pane);
-        } else if (!mouse.left_button_is_down) {
+        } else if (!panes_mouse.left_button_is_down) {
             self.pane_pressed = null;
         }
         const pane_with_mouse = self.pane_pressed orelse pane_under_mouse;
@@ -1293,11 +1318,15 @@ pub const Editor = struct {
             const area: kit.Rect = .{ .x = item.rect.x, .y = item.rect.y, .width = item.rect.width, .height = item.rect.height - modeline_height };
             const has_mouse = item.pane == pane_with_mouse;
             if (item.pane == self.selected) self.main_area_height = area.height;
-            self.drawPane(renderer, app, item.pane, area, if (has_mouse) mouse else .{}, if (has_mouse) app.scroll_delta_y_in_points else 0, now_in_seconds);
+            self.drawPane(renderer, app, item.pane, area, if (has_mouse) panes_mouse else .{}, if (has_mouse) app.scroll_delta_y_in_points else 0, now_in_seconds);
             self.drawModeline(renderer, item.pane, .{ .x = area.x, .y = area.y + area.height, .width = area.width, .height = modeline_height });
         }
-        for (dividers.items) |divider| renderer.drawRect(divider, .{ .fill_color = theme.pane_divider });
-        if (pane_with_mouse == null) app.setPointer(.arrow);
+        // The divider under the mouse (or being dragged) lights up.
+        for (dividers.items) |divider| {
+            const is_active = if (active_divider) |active| active.split_node == divider.split_node else false;
+            renderer.drawRect(divider.rect, .{ .fill_color = if (is_active) theme.pane_divider_active else theme.pane_divider });
+        }
+        if (pane_with_mouse == null and active_divider == null) app.setPointer(.arrow);
 
         // Drawn after the main view, so they cover anything scrolled behind them.
         self.drawTitleBar(renderer, window_width, title_bar_height, app.title_bar_buttons_right_edge_in_points);

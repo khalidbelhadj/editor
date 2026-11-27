@@ -49,7 +49,14 @@ pub const Mouse = struct {
 };
 
 /// The mouse pointer's shape.
-pub const Pointer = enum { arrow, text };
+pub const Pointer = enum {
+    arrow,
+    text,
+    /// Over something that's dragged left and right (like the line between two panes).
+    resize_left_right,
+    /// Over something that's dragged up and down.
+    resize_up_down,
+};
 
 pub const InputEvent = union(enum) {
     /// A key press that isn't plain typing. See the comment at the top of this file.

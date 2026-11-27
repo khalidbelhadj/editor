@@ -19,6 +19,8 @@ pub const modeline_background = hex(0x272727);
 pub const modeline_inactive_background = hex(0x1e1e1e);
 /// The line between two panes.
 pub const pane_divider = hex(0x272727);
+/// The line between two panes while it's under the mouse or being dragged.
+pub const pane_divider_active = hex(0x4a4a4a);
 /// Behind the selected candidate in the minibuffer, the current line in dired, and the
 /// minibuffer's path when it names something that exists.
 pub const selection_background = hex(0x444444);

@@ -101,14 +101,46 @@ pub fn panesInOrder(node: *const Layout, list: *std.ArrayList(*Pane), allocator:
 
 pub const Placed = struct { pane: *Pane, rect: kit.Rect };
 
+/// The line between a split's two halves, which can be dragged to resize them.
+pub const Divider = struct {
+    rect: kit.Rect,
+    /// The split it divides, and the space that split has.
+    split_node: *Layout,
+    area: kit.Rect,
+
+    /// Where the mouse can grab it: a few points either side of the line, since it's
+    /// only a point wide.
+    pub fn grabRect(self: Divider) kit.Rect {
+        const reach = 3;
+        return switch (self.split_node.split.direction) {
+            .side_by_side => .{ .x = self.rect.x - reach, .y = self.rect.y, .width = self.rect.width + 2 * reach, .height = self.rect.height },
+            .stacked => .{ .x = self.rect.x, .y = self.rect.y - reach, .width = self.rect.width, .height = self.rect.height + 2 * reach },
+        };
+    }
+
+    /// Moves the line to the mouse (`x` or `y`, whichever way it moves), leaving each
+    /// half at least `minimum` points.
+    pub fn dragTo(self: Divider, mouse_position: f32, minimum: f32) void {
+        const split_node = &self.split_node.split;
+        const start, const length = switch (split_node.direction) {
+            .side_by_side => .{ self.area.x, self.area.width },
+            .stacked => .{ self.area.y, self.area.height },
+        };
+        const room = length - divider_width;
+        if (room <= 2 * minimum) return;
+        const first_length = std.math.clamp(mouse_position - start, minimum, room - minimum);
+        split_node.ratio = first_length / room;
+    }
+};
+
 /// Where each pane goes in `area`, with a divider between the halves of each split.
-pub fn place(node: *const Layout, area: kit.Rect, list: *std.ArrayList(Placed), dividers: *std.ArrayList(kit.Rect), allocator: std.mem.Allocator) !void {
+pub fn place(node: *Layout, area: kit.Rect, list: *std.ArrayList(Placed), dividers: *std.ArrayList(Divider), allocator: std.mem.Allocator) !void {
     switch (node.*) {
         .pane => |pane| try list.append(allocator, .{ .pane = pane, .rect = area }),
         .split => |split_node| {
             const first, const divider, const second = divide(area, split_node.direction, split_node.ratio);
             try place(split_node.first, first, list, dividers, allocator);
-            try dividers.append(allocator, divider);
+            try dividers.append(allocator, .{ .rect = divider, .split_node = node, .area = area });
             try place(split_node.second, second, list, dividers, allocator);
         },
     }

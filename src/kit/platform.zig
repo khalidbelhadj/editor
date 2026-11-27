@@ -167,6 +167,8 @@ pub const App = struct {
             slot.* = c.SDL_CreateSystemCursor(switch (pointer) {
                 .arrow => c.SDL_SYSTEM_CURSOR_DEFAULT,
                 .text => c.SDL_SYSTEM_CURSOR_TEXT,
+                .resize_left_right => c.SDL_SYSTEM_CURSOR_EW_RESIZE,
+                .resize_up_down => c.SDL_SYSTEM_CURSOR_NS_RESIZE,
             });
         }
         if (slot.*) |cursor| _ = c.SDL_SetCursor(cursor);
