@@ -228,6 +228,9 @@ pub const Editor = struct {
     pending_open_from_dired: bool = false,
     /// Commands run from M-x, most recent first, no repeats: M-x lists these first.
     command_history: std.ArrayList(*const Command) = .empty,
+    /// The last line search (C-s): an empty C-s searches for it again.
+    last_line_search_buffer: [256]u8 = undefined,
+    last_line_search_length: usize = 0,
     /// Shown in the echo area until the next key press, like "C-x q is undefined".
     message_buffer: [256]u8 = undefined,
     message_length: usize = 0,
@@ -396,6 +399,7 @@ pub const Editor = struct {
         };
         // Any edit to what's typed in the minibuffer filters its list again.
         if (self.minibuffer) |*open_minibuffer| open_minibuffer.syncInput() catch |err| self.showError(err);
+        self.updateSearchPreview();
         if (self.focusedTextView()) |text_view| {
             const text_commands = text_view_module.commands;
             const kind: @TypeOf(text_view.buffer.undo_log).CommandKind = if (to_run == &text_commands.self_insert)
@@ -664,8 +668,53 @@ pub const Editor = struct {
     }
 
     pub fn closeMinibuffer(self: *Editor) void {
-        if (self.minibuffer) |*minibuffer| minibuffer.deinit();
+        if (self.minibuffer) |*minibuffer| {
+            if (minibuffer.source == .line_search) self.endLineSearch(minibuffer);
+            minibuffer.deinit();
+        }
         self.minibuffer = null;
+    }
+
+    pub fn lastLineSearch(self: *const Editor) []const u8 {
+        return self.last_line_search_buffer[0..self.last_line_search_length];
+    }
+
+    /// Closing a line search: remember what was searched for, stop highlighting, and put
+    /// the cursor and view back where they were (RET then moves to the match).
+    fn endLineSearch(self: *Editor, minibuffer: *Minibuffer) void {
+        const typed = minibuffer.input();
+        if (typed.len > 0) {
+            const length = @min(typed.len, self.last_line_search_buffer.len);
+            @memcpy(self.last_line_search_buffer[0..length], typed[0..length]);
+            self.last_line_search_length = length;
+        }
+        const text_view = self.mainTextView() orelse return;
+        const search = &minibuffer.source.line_search;
+        text_view.search_preview = null;
+        text_view.setCursor(search.start_position);
+        text_view.scroll.target_offset_in_points = search.start_scroll;
+        text_view.cursor_moved = false;
+    }
+
+    /// While a line search is open, the file shows its selected match (and highlights the
+    /// others). Called after every command, since any of them can change it.
+    fn updateSearchPreview(self: *Editor) void {
+        const open_minibuffer = if (self.minibuffer) |*open| open else return;
+        if (open_minibuffer.source != .line_search) return;
+        const text_view = self.mainTextView() orelse return;
+        const search = &open_minibuffer.source.line_search;
+        const pattern: ?*const @import("pattern.zig").Pattern = if (search.pattern) |*compiled| compiled else null;
+        const line = open_minibuffer.selectedIndex() orelse {
+            text_view.search_preview = .{ .pattern = pattern, .current = null };
+            return;
+        };
+        const line_start = search.lineStart(line);
+        const match = search.firstMatch(line);
+        text_view.search_preview = .{
+            .pattern = pattern,
+            .current = if (match) |found| .{ .start = line_start + found.start, .end = line_start + found.end } else null,
+        };
+        text_view.showSearchPosition(line_start + if (match) |found| found.start else 0);
     }
 
     /// Where C-x C-f starts: the directory being shown, or the open file's directory.

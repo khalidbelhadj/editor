@@ -7,6 +7,8 @@ const kit = @import("kit");
 const minimap = @import("minimap.zig");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
+const pattern_module = @import("pattern.zig");
+const LineSearch = @import("line_search.zig").LineSearch;
 const directory = @import("directory.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const buffer_module = @import("buffer.zig");
@@ -59,6 +61,9 @@ pub const TextView = struct {
     recenter_position: enum { middle, top, bottom } = .middle,
     /// Incremental search, while it's going on.
     search: ?Search = null,
+    /// While a line search (C-s) is open in the minibuffer: what it's looking for, so every
+    /// match on screen is highlighted, and the selected match, highlighted more.
+    search_preview: ?SearchPreview = null,
     /// The last thing searched for: C-s C-s searches for it again.
     last_query_buffer: [Search.max_query_length]u8 = undefined,
     last_query_length: usize = 0,
@@ -377,6 +382,7 @@ pub const TextView = struct {
             const row_height = self.rowHeight(row);
             if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, row_y, row_height, area);
             if (self.search != null) self.drawSearchMatches(renderer, layout, row_y, row_height);
+            if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, row_y, row_height);
             drawHighlightedRow(renderer, self.font, self.language, layout, theme.side_padding, row_y);
         }
 
@@ -409,6 +415,49 @@ pub const TextView = struct {
                 }
             },
         }
+    }
+
+    /// A line search's matches on this row get a background; the selected one stands out.
+    fn drawPreviewMatches(renderer: *kit.Renderer, preview: SearchPreview, layout: RowLayout, y: f32, row_height: f32) void {
+        const pattern = preview.pattern orelse return;
+        var from: usize = 0;
+        while (pattern.find(layout.text, from)) |match| {
+            if (match.end == match.start) {
+                from = match.end + 1;
+                if (from > layout.text.len) break;
+                continue;
+            }
+            from = match.end;
+            const is_current = if (preview.current) |current| current.start == layout.start + match.start else false;
+            const left = layout.x_offsets[match.start];
+            const right = layout.x_offsets[match.end];
+            renderer.drawRect(.{ .x = theme.side_padding + left, .y = y, .width = right - left, .height = row_height }, .{
+                .fill_color = if (is_current) theme.search_current_match else theme.search_other_match,
+            });
+        }
+    }
+
+    /// Moves the cursor to `position` for a search: the view only scrolls if it's off
+    /// screen, and then puts it in the middle, so there's context above and below.
+    pub fn showSearchPosition(self: *TextView, position: usize) void {
+        self.setCursor(position);
+        const row = self.rowOfPosition(position);
+        const top = self.rowTop(row);
+        const view_top = self.scroll.target_offset_in_points;
+        const is_on_screen = top >= view_top and top + self.rowHeight(row) <= view_top + self.visible_height_in_points;
+        if (is_on_screen) {
+            self.cursor_moved = false;
+        } else {
+            self.scrollLineTo(self.buffer.lineOf(position), .middle);
+        }
+    }
+
+    /// Where RET in a line search leaves you: at the match, with the mark where the search
+    /// started (so C-x C-x jumps back).
+    pub fn goToPosition(self: *TextView, position: usize) void {
+        self.setMark(self.cursor());
+        self.deactivateMark();
+        self.showSearchPosition(position);
     }
 
     /// Every match of the search on this row gets a background; the current one stands out.
@@ -562,6 +611,12 @@ const Drag = struct {
 /// Incremental search state, like Emacs's isearch: each typed character searches again.
 pub const Range = struct { start: usize, end: usize };
 
+pub const SearchPreview = struct {
+    /// Null while nothing (or an invalid regex) is typed.
+    pattern: ?*const pattern_module.Pattern,
+    current: ?Range,
+};
+
 /// The region's background on one row. A row whose line break is in the region is
 /// highlighted to the window's edge, like Emacs.
 fn drawRegionOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, y: f32, row_height: f32, area: kit.Rect) void {
@@ -627,6 +682,8 @@ pub const commands = struct {
     pub const yank = Command{ .name = "yank", .description = "Paste the last cut or copy", .run = yankCommand };
     pub const save_buffer = Command{ .name = "save-buffer", .description = "Save the file", .run = saveBuffer };
     pub const undo = Command{ .name = "undo", .description = "Undo the last change (again to keep going)", .run = undoCommand };
+    pub const swiper = Command{ .name = "swiper", .description = "Search the file's lines (a regex), jumping between matches", .run = swiperCommand };
+    pub const swiper_thing_at_point = Command{ .name = "swiper-thing-at-point", .description = "Search the file for the word under the cursor", .run = swiperThingAtPoint };
     pub const isearch_forward = Command{ .name = "isearch-forward", .description = "Search forward as you type", .run = isearchForward };
     pub const isearch_backward = Command{ .name = "isearch-backward", .description = "Search backward as you type", .run = isearchBackward };
 
@@ -1072,6 +1129,47 @@ pub const commands = struct {
 
     // ---- Incremental search ----
 
+    /// C-s: the line search, starting from the selected text when there's a region.
+    fn swiperCommand(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        var seed_buffer: [256]u8 = undefined;
+        var seed: []const u8 = "";
+        if (text_view.activeRegion()) |region| {
+            // The selection, searched for exactly (special characters escaped), up to the
+            // end of its first line.
+            const selected = try text_view.buffer.read(region.start, region.end);
+            const first_line = selected[0 .. std.mem.indexOfScalar(u8, selected, '\n') orelse selected.len];
+            seed = pattern_module.escape(&seed_buffer, first_line);
+            text_view.deactivateMark();
+        }
+        try openLineSearch(context, text_view, seed);
+    }
+
+    /// M-s .: the line search for the word under the cursor, as a whole word.
+    fn swiperThingAtPoint(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const buffer = &text_view.buffer;
+        var start = text_view.cursor();
+        var end = start;
+        while (start > 0 and isWordCharacter(buffer.byteAt(start - 1))) start -= 1;
+        while (end < buffer.length() and isWordCharacter(buffer.byteAt(end))) end += 1;
+        if (end == start) return openLineSearch(context, text_view, "");
+        var word_buffer: [200]u8 = undefined;
+        const word = pattern_module.escape(&word_buffer, try buffer.read(start, end));
+        var seed_buffer: [256]u8 = undefined;
+        const seed = std.fmt.bufPrint(&seed_buffer, "\\b{s}\\b", .{word}) catch word;
+        try openLineSearch(context, text_view, seed);
+    }
+
+    fn openLineSearch(context: *Context, text_view: *TextView, seed: []const u8) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        var search = try LineSearch.init(editor.allocator, text_view.buffer.contiguousText(), text_view.cursor());
+        search.start_scroll = text_view.scroll.target_offset_in_points;
+        try editor.openMinibuffer(.{ .line_search = search });
+        if (seed.len > 0) try editor.minibuffer.?.setInput(seed);
+    }
+
     fn isearchForward(context: *Context) !void {
         try startOrRepeatSearch(context, .forward);
     }
@@ -1221,8 +1319,9 @@ pub const keymap = [_]command.Binding{
     bind("C-x C-s", &commands.save_buffer),
     bind("C-/", &commands.undo),
     bind("C-x u", &commands.undo),
-    bind("C-s", &commands.isearch_forward),
-    bind("C-r", &commands.isearch_backward),
+    bind("C-s", &commands.swiper),
+    bind("C-r", &commands.swiper),
+    bind("M-s .", &commands.swiper_thing_at_point),
 };
 
 /// While searching. Keys not here (except typed characters) end the search, then do

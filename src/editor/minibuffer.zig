@@ -9,6 +9,7 @@
 //!
 //!   - `CommandList` (command_list.zig): commands, for M-x.
 //!   - `Prompt` (prompt.zig): no list, just a question like "Goto line: ".
+//!   - `LineSearch` (line_search.zig): the open file's lines that match a regex, for C-s.
 //!
 //! Later sources: open buffers (C-x b).
 
@@ -24,6 +25,8 @@ const CommandList = @import("command_list.zig").CommandList;
 const text_view_module = @import("text_view.zig");
 const TextView = text_view_module.TextView;
 const Prompt = @import("prompt.zig").Prompt;
+const LineSearch = @import("line_search.zig").LineSearch;
+const pattern_module = @import("pattern.zig");
 const command = @import("command.zig");
 const Command = command.Command;
 const Context = command.Context;
@@ -42,6 +45,7 @@ pub const Source = union(enum) {
     file_list: FileList,
     command_list: CommandList,
     prompt: Prompt,
+    line_search: LineSearch,
 
     pub fn deinit(self: *Source) void {
         switch (self.*) {
@@ -56,6 +60,7 @@ pub const Source = union(enum) {
             .file_list => |*list| list.listing.entries.len,
             .command_list => |*list| list.count(),
             .prompt => 0,
+            .line_search => |*search| search.lines.len,
         };
     }
 
@@ -66,6 +71,7 @@ pub const Source = union(enum) {
             .file_list => |*list| list.listing.entries[index].name,
             .command_list => |*list| list.name(index),
             .prompt => unreachable, // it has no candidates
+            .line_search => |*search| search.lines[index],
         };
     }
 
@@ -74,7 +80,7 @@ pub const Source = union(enum) {
         return switch (self.*) {
             .file_browser => |*browser| browser.listing.entries[index],
             .file_list => |*list| list.listing.entries[index],
-            .command_list, .prompt => null,
+            .command_list, .prompt, .line_search => null,
         };
     }
 };
@@ -93,6 +99,8 @@ pub const Action = union(enum) {
     run_command: *const Command,
     /// Move the cursor to this line, counting from 1 (M-g g).
     goto_line: usize,
+    /// Move the cursor to this position in the file (C-s's RET, at the match).
+    go_to_position: usize,
 };
 
 pub const Minibuffer = struct {
@@ -174,7 +182,7 @@ pub const Minibuffer = struct {
     pub fn promptIsSelectable(self: *const Minibuffer) bool {
         return switch (self.source) {
             .file_browser => |*browser| browser.inputNamesSomething(self.input()),
-            .file_list, .command_list, .prompt => false,
+            .file_list, .command_list, .prompt, .line_search => false,
         };
     }
 
@@ -185,7 +193,7 @@ pub const Minibuffer = struct {
     pub fn typeCharacter(self: *Minibuffer, character: u8, home_path: []const u8) !void {
         const handled = switch (self.source) {
             .file_browser => |*browser| try browser.handleCharacter(self, character, home_path),
-            .file_list, .command_list, .prompt => false,
+            .file_list, .command_list, .prompt, .line_search => false,
         };
         if (handled or self.input_length == max_input_length) return;
         try self.input_view.insertAtCursor(&.{character});
@@ -198,7 +206,7 @@ pub const Minibuffer = struct {
         if (self.input_length > 0) return false;
         switch (self.source) {
             .file_browser => |*browser| try browser.goUpDirectory(self),
-            .file_list, .command_list, .prompt => {},
+            .file_list, .command_list, .prompt, .line_search => {},
         }
         return true;
     }
@@ -208,7 +216,7 @@ pub const Minibuffer = struct {
         switch (self.source) {
             .file_browser => |*browser| try browser.complete(self),
             .file_list, .command_list => if (self.selectedIndex()) |index| try self.setInput(self.source.name(index)),
-            .prompt => {},
+            .prompt, .line_search => {},
         }
     }
 
@@ -219,6 +227,7 @@ pub const Minibuffer = struct {
             .file_list => |*list| list.accept(self),
             .command_list => |*list| list.accept(self),
             .prompt => |*prompt| prompt.accept(self),
+            .line_search => |*search| search.accept(self),
         };
     }
 
@@ -239,6 +248,7 @@ pub const Minibuffer = struct {
         const Scored = struct { entry_index: usize, score: u32 };
         var scored: std.ArrayList(Scored) = .empty;
         defer scored.deinit(self.allocator);
+        if (self.source == .line_search) self.source.line_search.prepare(self.input());
 
         for (0..self.source.count()) |entry_index| {
             const candidate_name = self.source.name(entry_index);
@@ -247,6 +257,8 @@ pub const Minibuffer = struct {
                 .file_list => FileList.score(candidate_name, self.input()),
                 .command_list => CommandList.score(candidate_name, self.input()),
                 .prompt => unreachable,
+                // Every matching line, in the file's order (all the same score).
+                .line_search => |*search| if (search.lineMatches(entry_index)) @as(?u32, 1) else null,
             };
             if (score) |value| try scored.append(self.allocator, .{ .entry_index = entry_index, .score = value });
         }
@@ -263,6 +275,22 @@ pub const Minibuffer = struct {
         self.first_visible_match = 0;
         const has_matches = self.matching_entry_indices.items.len > 0;
         self.selected_match = if (self.promptIsSelectable() or !has_matches) null else 0;
+        // A line search starts at the first match from the cursor's line on (or the last
+        // match, if they're all above it), like Swiper.
+        if (self.source == .line_search and has_matches) {
+            const start_line = self.source.line_search.start_line;
+            const matches = self.matching_entry_indices.items;
+            var match_index: usize = matches.len - 1;
+            for (matches, 0..) |line_index, index| {
+                if (line_index >= start_line) {
+                    match_index = index;
+                    break;
+                }
+            }
+            self.selectMatch(match_index);
+            // Show the selection in the middle of the list rather than at its bottom.
+            self.first_visible_match = match_index -| visible_candidate_rows / 2;
+        }
     }
 
     /// Down: from the prompt into the list, then down the list.
@@ -334,6 +362,7 @@ pub const Minibuffer = struct {
             .file_list => |*list| list.promptLabel(&label_buffer, home_path, font, area.width / 2),
             .command_list => "M-x ",
             .prompt => |*prompt| prompt.label(),
+            .line_search => |*search| search.label(),
         };
         const label_x = if (self.showsCandidates()) left + 8 * character_width else left;
         renderer.drawText(font, label, label_x, area.y, theme.prompt);
@@ -342,7 +371,7 @@ pub const Minibuffer = struct {
         var path_buffer: [1024]u8 = undefined;
         const full_path_text = switch (self.source) {
             .file_browser => |*browser| directory.formatPathForDisplay(&path_buffer, browser.directory_path, home_path, true),
-            .file_list, .command_list, .prompt => "",
+            .file_list, .command_list, .prompt, .line_search => "",
         };
         const path_x = label_x + font.measureLineWidth(label);
         // The path gets what's left after what you've typed (plus some room to keep typing),
@@ -370,9 +399,12 @@ pub const Minibuffer = struct {
 
         // A message (say, why Return didn't work) goes after the input, in brackets, until
         // the next key press. The echo area it would normally use is covered right now.
-        if (message.len > 0) {
+        // A line search whose regex doesn't parse (yet) says so, the same way.
+        const is_invalid_search = self.source == .line_search and self.source.line_search.is_invalid;
+        const shown_message = if (message.len == 0 and is_invalid_search) "Invalid regex" else message;
+        if (shown_message.len > 0) {
             var message_buffer: [300]u8 = undefined;
-            const bracketed = std.fmt.bufPrint(&message_buffer, "[{s}]", .{message}) catch message;
+            const bracketed = std.fmt.bufPrint(&message_buffer, "[{s}]", .{shown_message}) catch shown_message;
             const message_width = font.measureLineWidth(bracketed);
             const after_input_x = cursor_x + 2 * bold_character_width;
             const right_edge = area.x + area.width - theme.side_padding;
@@ -417,6 +449,10 @@ pub const Minibuffer = struct {
             if (match_index == self.selected_match) {
                 renderer.drawRect(.{ .x = 0, .y = row_y, .width = area.width, .height = line_height }, .{ .fill_color = theme.selection_background });
             }
+            if (self.source == .line_search) {
+                drawSearchLine(renderer, font, &self.source.line_search, index, left, row_y, area.x + area.width - theme.side_padding);
+                continue;
+            }
 
             const full_name = self.source.name(index);
             // Long names are shortened to fit the column: file-list entries are paths, so
@@ -434,7 +470,7 @@ pub const Minibuffer = struct {
                 .file_browser => FileBrowser.markMatches(name, self.input(), &matched),
                 .file_list => FileList.markMatches(name, self.input(), &matched),
                 .command_list => CommandList.markMatches(name, self.input(), &matched),
-                .prompt => unreachable,
+                .prompt, .line_search => unreachable, // drawn above
             }
             draw_helpers.drawTextWithHighlights(renderer, font, name, left, row_y, theme.text, theme.match, &matched);
             const after_name_x = left + font.measureLineWidth(name);
@@ -451,7 +487,7 @@ pub const Minibuffer = struct {
                     const time_x = size_x + 10 * character_width;
                     renderer.drawText(font, directory.formatTimeAgo(&time_buffer, entry.modified_time_in_seconds, now_in_seconds), time_x, row_y, theme.time);
                 },
-                .prompt => unreachable,
+                .prompt, .line_search => unreachable,
                 .command_list => |*list| {
                     var binding_buffer: [64]u8 = undefined;
                     if (list.bindingText(index, &binding_buffer)) |binding| {
@@ -488,12 +524,45 @@ pub const Minibuffer = struct {
                     if (list.bindingText(index, &binding_buffer)) |binding| length += 1 + binding.len;
                 },
                 .prompt => unreachable,
+                .line_search => {},
             }
             longest_name_length = @max(longest_name_length, length);
         }
         return @min(longest_name_length, max_name_column_count - 4) + 4;
     }
 };
+
+/// One line of a line search: its number, dimmed, then the line with every match
+/// behind a highlight.
+///
+///     21   const bonus_consecutive = 8;
+fn drawSearchLine(renderer: *kit.Renderer, font: *const kit.Font, search: *const LineSearch, line_index: usize, left: f32, y: f32, right_edge: f32) void {
+    var number_buffer: [16]u8 = undefined;
+    const number_text = std.fmt.bufPrint(&number_buffer, "{d}", .{line_index + 1}) catch "";
+    const character_width = draw_helpers.characterWidth(font);
+    draw_helpers.drawRightAligned(renderer, font, number_text, left, 6, y, theme.title_text);
+    const text_x = left + 8 * character_width;
+    const line = search.lines[line_index];
+
+    renderer.setClip(.{ .x = text_x, .y = y, .width = @max(0, right_edge - text_x), .height = font.line_height_in_points });
+    defer renderer.setClip(null);
+    if (search.pattern) |*pattern| {
+        const Highlighter = struct {
+            renderer: *kit.Renderer,
+            font: *const kit.Font,
+            line: []const u8,
+            x: f32,
+            y: f32,
+            fn highlight(self: @This(), match: pattern_module.Match) void {
+                const start_x = self.x + self.font.measureLineWidth(self.line[0..match.start]);
+                const width = self.font.measureLineWidth(self.line[match.start..match.end]);
+                self.renderer.drawRect(.{ .x = start_x, .y = self.y, .width = width, .height = self.font.line_height_in_points }, .{ .fill_color = theme.search_other_match });
+            }
+        };
+        pattern.findAll(line, Highlighter{ .renderer = renderer, .font = font, .line = line, .x = text_x, .y = y }, Highlighter.highlight);
+    }
+    renderer.drawText(font, line, text_x, y, theme.text);
+}
 
 fn columns(count: usize) f32 {
     return @floatFromInt(count);
@@ -514,7 +583,13 @@ pub const commands = struct {
     }
 
     fn next_(context: *Context) !void {
-        (minibuffer(context) orelse return).selectNext();
+        const open_minibuffer = minibuffer(context) orelse return;
+        // C-s C-s: an empty line search searches for the last thing searched for.
+        if (open_minibuffer.source == .line_search and open_minibuffer.input().len == 0) {
+            const last = context.editor.lastLineSearch();
+            if (last.len > 0) return open_minibuffer.setInput(last);
+        }
+        open_minibuffer.selectNext();
     }
 
     fn previous_(context: *Context) !void {
@@ -558,6 +633,12 @@ pub const commands = struct {
                 editor.closeMinibuffer();
                 if (editor.focusedTextView()) |text_view| text_view.goToLine(line_number);
             },
+            .go_to_position => |position| {
+                // Closing puts the cursor back where the search started; that's where the
+                // mark goes, so C-x C-x jumps back there.
+                editor.closeMinibuffer();
+                if (editor.focusedTextView()) |text_view| text_view.goToPosition(position);
+            },
             .run_command => |chosen| {
                 // Close first, so the command acts on whatever had focus before M-x.
                 editor.closeMinibuffer();
@@ -571,6 +652,8 @@ pub const commands = struct {
 /// The minibuffer's own keys first, then the text editing keys for one line (C-a, C-e,
 /// M-f, M-b, C-k, M-d, C-w, M-w, C-y, C-SPC, C-/, ...), which act on what's typed.
 pub const keymap = [_]command.Binding{
+    bind("C-s", &commands.next),
+    bind("C-r", &commands.previous),
     bind("C-n", &commands.next),
     bind("<down>", &commands.next),
     bind("C-p", &commands.previous),

@@ -10,3 +10,5 @@
 #include <time.h>
 #include <stdlib.h>
 #include <limits.h>
+// Regular expressions (regcomp/regexec), for searching.
+#include <regex.h>
