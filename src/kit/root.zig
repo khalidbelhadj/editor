@@ -26,6 +26,7 @@ pub const Key = input.Key;
 pub const Mouse = input.Mouse;
 pub const Pointer = input.Pointer;
 pub const glideTowards = animation.glideTowards;
+pub const glideTowardsWithin = animation.glideTowardsWithin;
 pub const fitText = fit.fitText;
 pub const fitPath = fit.fitPath;
 pub const Icon = icons.Icon;

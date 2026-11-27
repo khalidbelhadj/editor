@@ -140,6 +140,10 @@ pub const Edge = struct {
 /// An arrow crossing a column: it runs level across it, at `y`.
 const Waypoint = struct { left_x: f32 = 0, right_x: f32 = 0, y: f32 = 0 };
 
+/// A zoom gliding to `zoom`, keeping the canvas point at (`canvas_x`, `canvas_y`) on the
+/// screen at (`screen_x`, `screen_y`): the point that was under the mouse.
+const ZoomGoal = struct { zoom: f32, screen_x: f32, screen_y: f32, canvas_x: f32, canvas_y: f32 };
+
 /// What a popover is for: a box's port (the calls leaving from one of its lines, or its
 /// header), or a closed box itself.
 const PopoverAnchor = struct {
@@ -222,6 +226,8 @@ const drag_threshold = 3;
 const min_zoom = 0.25;
 const max_zoom = 2;
 const zoom_per_point = 0.006;
+/// How fast the zoom glides to where the wheel has taken it (see `glideZoom`).
+const zoom_glide_speed = 16;
 /// The furthest a graph starts zoomed out (it's hard to read beyond this).
 const readable_zoom = 0.6;
 
@@ -317,6 +323,8 @@ pub const GraphView = struct {
     needs_arranging: bool = false,
     /// Where the view is gliding to (after Cmd-click went to a box), if anywhere.
     pan_goal: ?[2]f32 = null,
+    /// Where the wheel is zooming to, while the zoom glides there.
+    zoom_goal: ?ZoomGoal = null,
     /// The project's code, indexed (the boxes' sources point into its files), and which
     /// box shows each of its functions.
     index: ?*code_index.Index = null,
@@ -647,6 +655,7 @@ pub const GraphView = struct {
         target.is_selected = true;
         // Centre it (or, if it's taller than the view, its top).
         const shown_height = @min(target.height, area.height / self.zoom - 2 * view_margin);
+        self.zoom_goal = null;
         self.pan_goal = .{
             target.x + target.width / 2 - area.width / (2 * self.zoom),
             target.y + shown_height / 2 - area.height / (2 * self.zoom),
@@ -1034,6 +1043,7 @@ pub const GraphView = struct {
             self.pan_y = kit.glideTowards(self.pan_y, goal[1], glide_speed, seconds);
             if (self.pan_x == goal[0] and self.pan_y == goal[1]) self.pan_goal = null;
         }
+        self.glideZoom(area, seconds);
         const view = View.of(self, area);
         const dragging = if (self.press) |press| press.is_drag else false;
         self.updatePopover(view, code_font, title_font, mouse, seconds);
@@ -1377,6 +1387,7 @@ pub const GraphView = struct {
 
         if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
             self.pan_goal = null;
+            self.zoom_goal = null;
             self.popover = null;
             // A box's corner: a drag resizes it; a double-click goes between the usual
             // size and the whole function.
@@ -1540,15 +1551,39 @@ pub const GraphView = struct {
         return .arrow;
     }
 
-    /// Zooms in (scrolling up) or out, keeping the canvas point under the mouse where it is.
+    /// Zooms in (scrolling up) or out, around the mouse: the wheel moves where the zoom is
+    /// going, and it glides there (`glideZoom`), so it eases in rather than stepping.
     fn zoomAround(self: *GraphView, view: View, mouse_x: f32, mouse_y: f32, scroll_delta_y: f32) void {
-        const canvas_x = (mouse_x - view.origin_x) / self.zoom;
-        const canvas_y = (mouse_y - view.origin_y) / self.zoom;
-        self.zoom = std.math.clamp(self.zoom * @exp(scroll_delta_y * zoom_per_point), min_zoom, max_zoom);
-        // Back to 1 exactly when it's close, so text is at its sharpest there.
-        if (@abs(self.zoom - 1) < 0.02) self.zoom = 1;
-        self.pan_x = canvas_x - (mouse_x - view.area.x) / self.zoom;
-        self.pan_y = canvas_y - (mouse_y - view.area.y) / self.zoom;
+        const going_to = if (self.zoom_goal) |goal| goal.zoom else self.zoom;
+        self.zoom_goal = .{
+            .zoom = std.math.clamp(going_to * @exp(scroll_delta_y * zoom_per_point), min_zoom, max_zoom),
+            .screen_x = mouse_x,
+            .screen_y = mouse_y,
+            // What's under the mouse now (part way through a glide, as it's drawn).
+            .canvas_x = (mouse_x - view.origin_x) / self.zoom,
+            .canvas_y = (mouse_y - view.origin_y) / self.zoom,
+        };
+    }
+
+    /// Each frame: moves the zoom part of the way to where the wheel took it, fast at
+    /// first then slowing, with the point that was under the mouse staying put. It glides
+    /// in proportion (0.5 to 1 feels like 1 to 2), so it glides the zoom's logarithm.
+    fn glideZoom(self: *GraphView, area: kit.Rect, seconds: f32) void {
+        if (self.zoom_goal == null) return;
+        const goal = &self.zoom_goal.?;
+        // Landing within 0.05% of it: closer than anyone could see the last step.
+        const log_zoom = kit.glideTowardsWithin(@log(self.zoom), @log(goal.zoom), zoom_glide_speed, seconds, 0.0005);
+        const arrived = log_zoom == @log(goal.zoom);
+        self.zoom = if (arrived) goal.zoom else @exp(log_zoom);
+        self.pan_x = goal.canvas_x - (goal.screen_x - area.x) / self.zoom;
+        self.pan_y = goal.canvas_y - (goal.screen_y - area.y) / self.zoom;
+        if (!arrived) return;
+        // Coming to rest near 1: carry on to 1 exactly, where text is at its sharpest.
+        if (goal.zoom != 1 and @abs(goal.zoom - 1) < 0.02) {
+            goal.zoom = 1;
+        } else {
+            self.zoom_goal = null;
+        }
     }
 
     fn clampScroll(node: *const Node, scroll: f32, line_height: f32) f32 {
@@ -2122,6 +2157,7 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         // Only for the moment: a drag, a glide, a popover, the mouse.
         "press",
         "pan_goal",
+        "zoom_goal",
         "popover",
         "popover_pending",
         "seconds_pending",
