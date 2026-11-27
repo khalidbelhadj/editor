@@ -54,6 +54,17 @@ pub const TextView = struct {
     /// How wide an overlay over the right edge is (the minimap), which takes the
     /// scrollbar's place and its clicks. 0: none, so the scrollbar shows.
     overlay_width: f32 = 0,
+    /// Long lines wrap onto more rows, to fit the view's width (Emacs's visual-line-mode).
+    /// Like `overlay_width`, set by the editor before each draw.
+    wraps_lines: bool = false,
+    /// Line numbers down the left edge (Emacs's display-line-numbers-mode).
+    shows_line_numbers: bool = false,
+    /// The screen rows the lines are drawn as (see "Rows" below).
+    rows: Rows = .{},
+    /// From the last draw: how wide the line numbers' column is, and how wide a row of
+    /// text can be before it wraps (0 before the first draw: nothing wraps).
+    gutter_width: f32 = 0,
+    wrap_width: f32 = 0,
     /// Set when the cursor moves, so the next draw scrolls it into view.
     cursor_moved: bool = false,
     /// From the last draw, for paging with C-v and M-v.
@@ -115,6 +126,7 @@ pub const TextView = struct {
         self.file.buffer.removeMarker(self.cursor_marker);
         self.file.buffer.removeMarker(self.mark_marker);
         if (self.tree_panel) |*panel| panel.deinit();
+        self.rows.deinit(self.allocator);
         self.layout_text.deinit(self.allocator);
         self.layout_x_offsets.deinit(self.allocator);
     }
@@ -161,18 +173,23 @@ pub const TextView = struct {
     }
 
     // ---- Rows ----
-    // The text is drawn as screen rows. Without wrapping (for now) each buffer line is one
-    // row, all the font's line height. Everything that turns rows into heights or heights
-    // into rows goes through these few functions, so wrapping, or lines of different
-    // heights, only has to change them. Heights are in content coordinates: 0 is the top
-    // of the content, before scrolling.
+    // The text is drawn as screen rows, all the font's line height. Without wrapping, each
+    // line is one row. With it, a line too wide for the view carries on onto more rows,
+    // broken after a space where it can be. Everything that turns rows into heights or
+    // heights into rows goes through these few functions. Heights are in content
+    // coordinates: 0 is the top of the content, before scrolling.
+    //
+    //   line 12: "pub fn draw(self: *TextView, renderer: *kit.Renderer, area: kit.Rect) bool {"
+    //   row 14:  "pub fn draw(self: *TextView, renderer: *kit.Renderer, "
+    //   row 15:  "area: kit.Rect) bool {"
 
     fn lineHeight(self: *const TextView) f32 {
         return self.font.line_height_in_points;
     }
 
-    fn rowCount(self: *const TextView) usize {
-        return self.file.buffer.lineCount();
+    fn rowCount(self: *TextView) usize {
+        self.updateRows();
+        return if (self.rows.wraps) self.rows.starts.items.len else self.file.buffer.lineCount();
     }
 
     fn rowTop(self: *const TextView, row: usize) f32 {
@@ -185,41 +202,130 @@ pub const TextView = struct {
     }
 
     /// The row at a height (rows above or below the text clamp to the first or last).
-    fn rowAt(self: *const TextView, content_y: f32) usize {
+    fn rowAt(self: *TextView, content_y: f32) usize {
         const row_float = (content_y - theme.top_padding) / self.lineHeight();
         if (row_float <= 0) return 0;
         return @min(@as(usize, @intFromFloat(row_float)), self.rowCount() - 1);
     }
 
-    /// The row a text position is drawn in.
-    fn rowOfPosition(self: *const TextView, position: usize) usize {
-        return self.file.buffer.lineOf(position);
+    /// The row a text position is drawn in: the last of its line's rows that starts at
+    /// or before it.
+    fn rowOfPosition(self: *TextView, position: usize) usize {
+        self.updateRows();
+        const line = self.file.buffer.lineOf(position);
+        if (!self.rows.wraps) return line;
+        const line_rows = self.rows.starts.items[self.rows.line_first_rows.items[line]..self.rows.line_first_rows.items[line + 1]];
+        // Binary search: the first of the line's rows starting after `position`, minus one.
+        var low: usize = 1;
+        var high: usize = line_rows.len;
+        while (low < high) {
+            const middle = (low + high) / 2;
+            if (line_rows[middle] <= position) low = middle + 1 else high = middle;
+        }
+        return self.rows.line_first_rows.items[line] + low - 1;
     }
 
     /// The text a row shows, as buffer positions [start, end), not including a line break.
-    fn rowRange(self: *const TextView, row: usize) Range {
-        return .{ .start = self.file.buffer.lineStart(row), .end = self.file.buffer.lineEnd(row) };
+    /// A row that wraps onto the next ends where the next starts.
+    fn rowRange(self: *TextView, row: usize) Range {
+        self.updateRows();
+        const buffer = &self.file.buffer;
+        if (!self.rows.wraps) return .{ .start = buffer.lineStart(row), .end = buffer.lineEnd(row) };
+        const start = self.rows.starts.items[row];
+        const line = buffer.lineOf(start);
+        const is_last_of_line = row + 1 == self.rows.line_first_rows.items[line + 1];
+        return .{ .start = start, .end = if (is_last_of_line) buffer.lineEnd(line) else self.rows.starts.items[row + 1] };
     }
 
-    fn contentHeight(self: *const TextView) f32 {
+    /// Whether a row is the first of its line (where its line number goes).
+    fn isFirstRowOfLine(self: *TextView, row: usize) bool {
+        const start = self.rowRange(row).start;
+        return start == self.file.buffer.lineStart(self.file.buffer.lineOf(start));
+    }
+
+    /// Works the rows out again if the text or the width has changed since last time.
+    /// While wrapping is off (or before the first draw), rows are just lines.
+    fn updateRows(self: *TextView) void {
+        const width: f32 = if (self.wraps_lines and self.wrap_width > 0) self.wrap_width else 0;
+        if (width == 0) {
+            self.rows.wraps = false;
+            return;
+        }
+        const edit_count = self.file.buffer.edit_count;
+        if (self.rows.wraps and self.rows.edit_count == edit_count and self.rows.width == width) return;
+        // When only the width changes (a resize), keep the text at the top of the view in
+        // place, rather than the scroll distance.
+        const keeps_top = self.rows.wraps and self.rows.edit_count == edit_count;
+        const top_row = if (keeps_top) self.rowAtUnchecked(self.scroll.offset_in_points) else 0;
+        const top_position = if (keeps_top) self.rows.starts.items[top_row] else 0;
+
+        self.rows.rebuild(self.allocator, &self.file.buffer, self.font, width) catch {
+            self.rows.wraps = false; // out of memory: show unwrapped lines instead
+            return;
+        };
+        self.rows.edit_count = edit_count;
+        self.rows.width = width;
+        self.rows.wraps = true;
+        if (keeps_top) {
+            const moved_by = self.rowTop(self.rowOfPosition(top_position)) - self.rowTop(top_row);
+            self.scroll.offset_in_points += moved_by;
+            self.scroll.target_offset_in_points += moved_by;
+        }
+    }
+
+    /// `rowAt`, using the rows as they are (for `updateRows`, before it changes them).
+    fn rowAtUnchecked(self: *const TextView, content_y: f32) usize {
+        const row_float = (content_y - theme.top_padding) / self.lineHeight();
+        if (row_float <= 0) return 0;
+        return @min(@as(usize, @intFromFloat(row_float)), self.rows.starts.items.len - 1);
+    }
+
+    fn contentHeight(self: *TextView) f32 {
         return self.rowTop(self.rowCount()) + theme.top_padding;
     }
 
     /// What the minimap shows for this file, and which part of it is on screen.
     pub fn minimapColumn(self: *TextView, minimap_font: *const kit.Font) minimap.Column {
-        const line_height = self.lineHeight();
+        // The minimap shows lines, not rows: which lines are on screen.
+        const offset = self.scroll.offset_in_points;
+        const first_line = self.lineAtHeight(offset);
+        const last_line = self.lineAtHeight(offset + self.visible_height_in_points);
         return .{
             .lines = .{ .text_and_line_starts = .{ .text = self.file.buffer.contiguousText(), .line_starts = self.file.buffer.line_starts.items } },
             .syntax = if (self.file.syntax_tree) |*tree| .{ .tree = tree, .buffer = &self.file.buffer } else null,
             .font = minimap_font,
-            .view_first_line = (self.scroll.offset_in_points - theme.top_padding) / line_height,
-            .view_line_count = self.visible_height_in_points / line_height,
+            .view_first_line = first_line,
+            .view_line_count = last_line - first_line,
         };
     }
 
-    /// Scrolls (gliding) so `line` is in the middle of the view. For the minimap.
+    /// Which line is at a height, as a fraction (2.5: halfway down line 2's rows).
+    fn lineAtHeight(self: *TextView, content_y: f32) f32 {
+        const row_float = @max(0, (content_y - theme.top_padding) / self.lineHeight());
+        const row_count = self.rowCount();
+        if (row_float >= @as(f32, @floatFromInt(row_count))) return @floatFromInt(self.file.buffer.lineCount());
+        const row: usize = @intFromFloat(row_float);
+        const line = self.file.buffer.lineOf(self.rowRange(row).start);
+        const first_row = self.rowOfPosition(self.file.buffer.lineStart(line));
+        const next_line_first_row = if (line + 1 < self.file.buffer.lineCount()) self.rowOfPosition(self.file.buffer.lineStart(line + 1)) else row_count;
+        const line_rows: f32 = @floatFromInt(next_line_first_row - first_row);
+        return @as(f32, @floatFromInt(line)) + (row_float - @as(f32, @floatFromInt(first_row))) / line_rows;
+    }
+
+    /// Scrolls (gliding) so `line` (a fraction, as from the minimap) is in the middle of
+    /// the view.
     pub fn centerOnLine(self: *TextView, line: f32) void {
-        self.scroll.target_offset_in_points = theme.top_padding + line * self.lineHeight() - self.visible_height_in_points / 2;
+        const line_count = self.file.buffer.lineCount();
+        const whole_line: usize = @min(@as(usize, @intFromFloat(@max(0, line))), line_count - 1);
+        const first_row = self.rowOfPosition(self.file.buffer.lineStart(whole_line));
+        const next_line_first_row = if (whole_line + 1 < line_count) self.rowOfPosition(self.file.buffer.lineStart(whole_line + 1)) else self.rowCount();
+        const row = @as(f32, @floatFromInt(first_row)) + (line - @as(f32, @floatFromInt(whole_line))) * @as(f32, @floatFromInt(next_line_first_row - first_row));
+        self.scroll.target_offset_in_points = theme.top_padding + row * self.lineHeight() - self.visible_height_in_points / 2;
+    }
+
+    /// Where a row's text starts across the view: past the padding and line numbers.
+    fn textLeft(self: *const TextView, area: kit.Rect) f32 {
+        return area.x + theme.side_padding + self.gutter_width;
     }
 
     /// Lays out one row with the font: its text, and where each byte of it is drawn. Valid
@@ -344,6 +450,10 @@ pub const TextView = struct {
         cursor_look: CursorLook,
     ) bool {
         self.visible_height_in_points = area.height;
+        // Line numbers take a column on the left; rows wrap at the scrollbar (or minimap).
+        self.gutter_width = if (self.shows_line_numbers) self.lineNumberColumnWidth() else 0;
+        const right_edge_width = if (self.overlay_width > 0) self.overlay_width else theme.scrollbar_width;
+        self.wrap_width = @max(self.font.measureLineWidth("m"), area.x + area.width - right_edge_width - theme.side_padding - self.textLeft(area));
         const content_height = self.contentHeight();
 
         // The scrollbar gets the mouse first; then the text.
@@ -364,8 +474,9 @@ pub const TextView = struct {
         const first_row = self.rowAt(offset);
         const last_row = self.rowAt(offset + area.height);
         const region = self.activeRegion();
-        // Where the text starts: the pane's left edge, plus padding.
-        const text_left = area.x + theme.side_padding;
+        // Where the text starts: the pane's left edge, plus padding and line numbers.
+        const text_left = self.textLeft(area);
+        const cursor_line = self.file.buffer.lineOf(self.cursor());
         // With a syntax tree: bring it up to date, then the colour of every byte on screen.
         var visible_kinds: []const syntax.TokenKind = &.{};
         var kinds_start: usize = 0;
@@ -378,11 +489,12 @@ pub const TextView = struct {
             const layout = self.layoutRow(row) catch continue;
             const row_y = area.y + self.rowTop(row) - offset;
             const row_height = self.rowHeight(row);
+            if (self.shows_line_numbers and self.isFirstRowOfLine(row)) self.drawLineNumber(renderer, layout.start, cursor_line, text_left, row_y);
             // With the tree panel open: the node the cursor is in, faintly.
             if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
-                drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, row_y, row_height, area, theme.hover_background);
+                drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.hover_background);
             };
-            if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, row_y, row_height, area);
+            if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, text_left, row_y, row_height, area);
             if (self.search != null) self.drawSearchMatches(renderer, layout, text_left, row_y, row_height);
             if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, text_left, row_y, row_height);
             if (visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len) {
@@ -397,6 +509,23 @@ pub const TextView = struct {
         return clicked;
     }
 
+    /// How wide the line numbers' column is: room for the biggest number (at least three
+    /// digits, so it doesn't jump about in small files), and a gap before the text.
+    fn lineNumberColumnWidth(self: *const TextView) f32 {
+        const digit_count = @max(3, std.math.log10_int(self.file.buffer.lineCount()) + 1);
+        return @as(f32, @floatFromInt(digit_count + line_number_gap_columns)) * self.font.measureLineWidth("0");
+    }
+
+    /// A line's number, right-aligned in its column, faint unless it's the cursor's line.
+    fn drawLineNumber(self: *const TextView, renderer: *kit.Renderer, line_start: usize, cursor_line: usize, text_left: f32, y: f32) void {
+        const line = self.file.buffer.lineOf(line_start);
+        var number_buffer: [24]u8 = undefined;
+        const number = std.fmt.bufPrint(&number_buffer, "{d}", .{line + 1}) catch return;
+        const right = text_left - @as(f32, line_number_gap_columns) * self.font.measureLineWidth("0");
+        const color = if (line == cursor_line) theme.line_number_current else theme.line_number;
+        renderer.drawText(self.font, number, right - self.font.measureLineWidth(number), y, color);
+    }
+
     /// A block over the character at the cursor, like Emacs. When solid, the character is
     /// drawn again in the background colour so it shows through.
     fn drawCursor(self: *TextView, renderer: *kit.Renderer, area: kit.Rect, cursor_look: CursorLook) void {
@@ -407,7 +536,7 @@ pub const TextView = struct {
         // As wide as the character under it; at the end of a line, as wide as a space.
         const character_width = layout.x_offsets[@min(index + 1, layout.text.len)] - layout.x_offsets[index];
         const width = if (character_width > 0) character_width else self.font.measureLineWidth(" ");
-        const x = area.x + theme.side_padding + layout.x_offsets[index];
+        const x = self.textLeft(area) + layout.x_offsets[index];
         const y = area.y + self.rowTop(row) - self.scroll.offset_in_points;
         const block: kit.Rect = .{ .x = x, .y = y, .width = width, .height = self.rowHeight(row) };
         switch (cursor_look) {
@@ -494,7 +623,7 @@ pub const TextView = struct {
     }
 
     /// Whether the I-beam pointer should show (the mouse is over the text).
-    pub fn wantsTextPointer(self: *const TextView, mouse: kit.Mouse, area: kit.Rect) bool {
+    pub fn wantsTextPointer(self: *TextView, mouse: kit.Mouse, area: kit.Rect) bool {
         return self.isInTextArea(mouse, area, self.contentHeight());
     }
 
@@ -503,7 +632,7 @@ pub const TextView = struct {
     /// and the row's ends.
     fn positionUnderMouse(self: *TextView, mouse: kit.Mouse, area: kit.Rect) usize {
         const row = self.rowAt(mouse.y_in_points - area.y + self.scroll.offset_in_points);
-        return self.positionAtX(row, mouse.x_in_points - area.x - theme.side_padding);
+        return self.positionAtX(row, mouse.x_in_points - self.textLeft(area));
     }
 
     /// Press: a click places the cursor (and the mark, for dragging); a double click selects
@@ -580,6 +709,84 @@ pub const TextView = struct {
 
 /// One row, laid out by the font: its text, and the x of each byte's left edge (from the
 /// row's left edge), plus one more for the row's end.
+/// The gap between the line numbers and the text, in digits.
+const line_number_gap_columns = 2;
+
+/// Where each screen row starts, for wrapped lines (see "Rows" in TextView).
+const Rows = struct {
+    /// The buffer position each row starts at.
+    starts: std.ArrayList(usize) = .empty,
+    /// Each line's first row, then one more number: the row count.
+    line_first_rows: std.ArrayList(usize) = .empty,
+    /// What they were worked out for: when the text or the width changes, they're redone.
+    edit_count: ?u64 = null,
+    width: f32 = 0,
+    /// Whether they're in use (wrapping is on and they're worked out).
+    wraps: bool = false,
+    /// Room for measuring a line.
+    x_offsets: std.ArrayList(f32) = .empty,
+
+    fn deinit(self: *Rows, allocator: std.mem.Allocator) void {
+        self.starts.deinit(allocator);
+        self.line_first_rows.deinit(allocator);
+        self.x_offsets.deinit(allocator);
+    }
+
+    /// Breaks every line into rows no wider than `width`. Only lines that could be too
+    /// wide get measured (most lines are short), so this stays quick in big files.
+    fn rebuild(self: *Rows, allocator: std.mem.Allocator, buffer: *Buffer, font: *const kit.Font, width: f32) !void {
+        self.starts.clearRetainingCapacity();
+        self.line_first_rows.clearRetainingCapacity();
+        const widest_character = font.widestCharacterInPoints();
+        for (0..buffer.lineCount()) |line| {
+            try self.line_first_rows.append(allocator, self.starts.items.len);
+            const line_start = buffer.lineStart(line);
+            const line_end = buffer.lineEnd(line);
+            try self.starts.append(allocator, line_start);
+            if (@as(f32, @floatFromInt(line_end - line_start)) * widest_character <= width) continue;
+
+            const text = try buffer.read(line_start, line_end);
+            try self.x_offsets.resize(allocator, text.len + 1);
+            font.layoutLine(text, self.x_offsets.items);
+            var row_start: usize = 0;
+            while (true) {
+                const row_start_x = self.x_offsets.items[row_start];
+                if (self.x_offsets.items[text.len] - row_start_x <= width) break;
+                const row_end = breakPoint(text, self.x_offsets.items, row_start, row_start_x + width);
+                if (row_end >= text.len) break; // only spaces left: they hang off this row
+                try self.starts.append(allocator, line_start + row_end);
+                row_start = row_end;
+            }
+        }
+        try self.line_first_rows.append(allocator, self.starts.items.len);
+    }
+
+    /// Where a row starting at `row_start` ends, when the text runs past `right_x`: after
+    /// the last space that fits (so words aren't split), or, in a word longer than the
+    /// row, at the last character that fits. Always at least one character on.
+    fn breakPoint(text: []const u8, x_offsets: []const f32, row_start: usize, right_x: f32) usize {
+        // The last byte boundary that fits, by binary search.
+        var low = row_start + 1;
+        var high = text.len;
+        while (low < high) {
+            const middle = (low + high + 1) / 2;
+            if (x_offsets[middle] <= right_x) low = middle else high = middle - 1;
+        }
+        var fits = low;
+        while (fits < text.len and isContinuationByte(text[fits])) fits += 1;
+        // Spaces can hang past the edge: a row ends after them, not before.
+        if (fits < text.len and text[fits] == ' ') {
+            while (fits < text.len and text[fits] == ' ') fits += 1;
+            return fits;
+        }
+        var space_end = fits;
+        while (space_end > row_start + 1) : (space_end -= 1) {
+            if (text[space_end - 1] == ' ' or text[space_end - 1] == '\t') return space_end;
+        }
+        return fits;
+    }
+};
+
 pub const RowLayout = struct {
     /// The buffer position the row starts at.
     start: usize,
@@ -625,17 +832,17 @@ pub const SearchPreview = struct {
 
 /// The region's background on one row. A row whose line break is in the region is
 /// highlighted to the window's edge, like Emacs.
-fn drawRegionOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, y: f32, row_height: f32, area: kit.Rect) void {
-    drawRangeOnRow(renderer, region, layout, row_end, y, row_height, area, theme.region);
+fn drawRegionOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, text_left: f32, y: f32, row_height: f32, area: kit.Rect) void {
+    drawRangeOnRow(renderer, region, layout, row_end, text_left, y, row_height, area, theme.region);
 }
 
 /// A background behind the part of `range` on this row (to the window's edge when the
 /// range carries on past the end of the line).
-fn drawRangeOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, y: f32, row_height: f32, area: kit.Rect, color: kit.Color) void {
+fn drawRangeOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, text_left: f32, y: f32, row_height: f32, area: kit.Rect, color: kit.Color) void {
     if (region.end <= layout.start or region.start > row_end or region.start == region.end) return;
-    const left = area.x + theme.side_padding + layout.xOf(@max(region.start, layout.start));
+    const left = text_left + layout.xOf(@max(region.start, layout.start));
     const includes_line_break = region.end > row_end;
-    const right = if (includes_line_break) area.x + area.width else area.x + theme.side_padding + layout.xOf(@min(region.end, row_end));
+    const right = if (includes_line_break) area.x + area.width else text_left + layout.xOf(@min(region.end, row_end));
     if (right <= left) return;
     renderer.drawRect(.{ .x = left, .y = y, .width = right - left, .height = row_height }, .{ .fill_color = color });
 }
@@ -808,16 +1015,23 @@ pub const commands = struct {
         text_view.moveRows(-@as(isize, @intCast(context.repeatCount())));
     }
 
+    /// C-a: to the start of the row (with wrapping, a long line's rows each have a start,
+    /// like Emacs's visual-line-mode).
     fn moveBeginningOfLine(context: *Context) !void {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
-        text_view.setCursor(text_view.file.buffer.lineStart(text_view.file.buffer.lineOf(text_view.cursor())));
+        text_view.setCursor(text_view.rowRange(text_view.rowOfPosition(text_view.cursor())).start);
     }
 
+    /// C-e: to the end of the row. A row that wraps onto the next ends on its last
+    /// character (the space it broke after), since its end is where the next row starts.
     fn moveEndOfLine(context: *Context) !void {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
-        text_view.setCursor(text_view.file.buffer.lineEnd(text_view.file.buffer.lineOf(text_view.cursor())));
+        const buffer = &text_view.file.buffer;
+        const range = text_view.rowRange(text_view.rowOfPosition(text_view.cursor()));
+        const wraps_onto_next_row = range.end != buffer.lineEnd(buffer.lineOf(range.start));
+        text_view.setCursor(if (wraps_onto_next_row) text_view.previousCharacter(range.end) else range.end);
     }
 
     /// C-v: moves the cursor (and so the view) down a screenful, keeping the column.
@@ -1539,4 +1753,17 @@ test "search, forward and backward, with smart case" {
     try std.testing.expectEqual(@as(?usize, 0), findBackward("one two one", "one", 7));
     try std.testing.expectEqual(@as(?usize, null), findForward("one two", "Two", 0));
     try std.testing.expectEqual(@as(?usize, 4), findForward("one Two", "two", 0));
+}
+
+test "rows break after the last space that fits" {
+    // Every byte one point wide: "hello world foo" in rows 8 wide.
+    const text = "hello world foo";
+    var x_offsets: [text.len + 1]f32 = undefined;
+    for (&x_offsets, 0..) |*x, index| x.* = @floatFromInt(index);
+    try std.testing.expectEqual(6, Rows.breakPoint(text, &x_offsets, 0, 8)); // "hello " | "world foo"
+    try std.testing.expectEqual(12, Rows.breakPoint(text, &x_offsets, 6, 14)); // "world " | "foo"
+    // A word longer than the row is split where it stops fitting.
+    try std.testing.expectEqual(4, Rows.breakPoint("abcdefgh", &x_offsets, 0, 4));
+    // Spaces at the edge hang off it rather than starting the next row.
+    try std.testing.expectEqual(8, Rows.breakPoint("abcde   fgh", &x_offsets, 0, 5));
 }

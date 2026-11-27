@@ -64,6 +64,8 @@ pub const commands = struct {
     pub const next_result = Command{ .name = "next-error", .description = "Open the next search result", .run = nextResult };
     pub const previous_result = Command{ .name = "previous-error", .description = "Open the previous search result", .run = previousResult };
     pub const go_back = Command{ .name = "go-back", .description = "Go back to the view you came from (like search results)", .run = goBack_ };
+    pub const visual_line_mode = Command{ .name = "visual-line-mode", .description = "Wrap long lines to fit, or don't", .run = toggleLineWrapping };
+    pub const display_line_numbers_mode = Command{ .name = "display-line-numbers-mode", .description = "Show or hide line numbers", .run = toggleLineNumbers };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
@@ -181,6 +183,16 @@ pub const commands = struct {
 
     fn toggleMinimap(context: *Context) !void {
         context.editor.show_minimap = !context.editor.show_minimap;
+    }
+
+    /// M-x visual-line-mode: long lines wrap onto more rows (on), or run off the edge.
+    fn toggleLineWrapping(context: *Context) !void {
+        context.editor.wrap_lines = !context.editor.wrap_lines;
+    }
+
+    /// M-x display-line-numbers-mode: line numbers down the left of files.
+    fn toggleLineNumbers(context: *Context) !void {
+        context.editor.show_line_numbers = !context.editor.show_line_numbers;
     }
 
     /// C-x g: the status of the repository the current file or directory is in.
@@ -411,6 +423,10 @@ pub const Editor = struct {
 
     /// The minimap on the right of files and diffs (M-x minimap-mode).
     show_minimap: bool = true,
+    /// Whether long lines wrap (M-x visual-line-mode), and whether files show line numbers
+    /// (M-x display-line-numbers-mode), in every pane.
+    wrap_lines: bool = true,
+    show_line_numbers: bool = true,
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
     main_area_height: f32 = 0,
@@ -1385,6 +1401,8 @@ pub const Editor = struct {
             const shows_minimap = self.show_minimap and text_area.width > 6 * theme.minimap_width;
             const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
             text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
+            text_view.wraps_lines = self.wrap_lines;
+            text_view.shows_line_numbers = self.show_line_numbers;
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
                 if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |line| text_view.centerOnLine(line);

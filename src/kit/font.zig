@@ -184,6 +184,14 @@ pub const Font = struct {
         x_offsets[text.len] = pen_in_pixels / self.pixels_per_point;
     }
 
+    /// The widest any one byte of text can be drawn, in points (the widest character, or a
+    /// tab): a line of n bytes is never wider than n of these.
+    pub fn widestCharacterInPoints(self: *const Font) f32 {
+        var widest_in_pixels = self.tabWidthInPixels();
+        for (self.glyphs) |glyph| widest_in_pixels = @max(widest_in_pixels, glyph.advance_in_pixels);
+        return widest_in_pixels / self.pixels_per_point;
+    }
+
     /// Width of one line of text, in points. Useful for centering.
     pub fn measureLineWidth(self: *const Font, text: []const u8) f32 {
         var width_in_pixels: f32 = 0;

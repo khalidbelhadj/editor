@@ -17,6 +17,9 @@ pub const background = hex(0x171717);
 pub const modeline_background = hex(0x272727);
 /// The modelines of the panes that aren't selected.
 pub const modeline_inactive_background = hex(0x1e1e1e);
+/// Line numbers, and the cursor's line's number.
+pub const line_number = hex(0x4a4a4a);
+pub const line_number_current = hex(0x9a9a9a);
 /// The line between two panes.
 pub const pane_divider = hex(0x272727);
 /// The line between two panes while it's under the mouse or being dragged.
