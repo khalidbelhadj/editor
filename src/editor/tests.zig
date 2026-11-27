@@ -23,4 +23,5 @@ test {
     _ = @import("file_buffer.zig");
     _ = @import("definitions.zig");
     _ = @import("definition_list.zig");
+    _ = @import("structure.zig");
 }

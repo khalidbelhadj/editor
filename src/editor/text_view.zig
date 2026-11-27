@@ -24,6 +24,7 @@ const Context = command.Context;
 const bind = command.bind;
 const CursorLook = @import("editor.zig").CursorLook;
 const session = @import("session.zig");
+const structure = @import("structure.zig");
 
 pub const TextView = struct {
     allocator: std.mem.Allocator,
@@ -92,6 +93,25 @@ pub const TextView = struct {
     last_query_length: usize = 0,
     /// A line lit up for a moment, fading: where M-. landed.
     flash: ?Flash = null,
+    /// Folded parts of the file (C-c C-f): each hides the lines after its first, down to
+    /// its last. Markers, so they move with edits. See "Rows" for how lines are hidden.
+    folds: std.ArrayList(Fold) = .empty,
+    /// Changed whenever a fold is added or removed, so the rows are worked out again.
+    folds_version: u64 = 0,
+    /// From the last draw: where each folded line's "..." is, so a click can unfold it.
+    fold_markers: std.ArrayList(FoldMarker) = .empty,
+    /// C-='s steps: the selection before each, so C-- can go back down them. Only while
+    /// the selection is still the one C= made (`last_expansion`).
+    expansions: std.ArrayList(structure.Range) = .empty,
+    last_expansion: ?structure.Range = null,
+    /// The lines pinned along the top as you scroll (the first lines of what the top of
+    /// the view is inside: its struct, function, loop), from the last draw.
+    sticky_lines: [max_sticky_lines]usize = undefined,
+    sticky_line_count: usize = 0,
+
+    const Fold = struct { start: Marker, end: Marker };
+    const FoldMarker = struct { rect: kit.Rect, line: usize };
+    const max_sticky_lines = 4;
 
     const Flash = struct { line: usize, seconds_left: f32 };
     const flash_seconds = 0.7;
@@ -119,6 +139,287 @@ pub const TextView = struct {
         self.scrollLineTo(line, .middle);
     }
 
+    // ---- Structure: selecting, moving and folding by the syntax tree (structure.zig) ----
+
+    /// The syntax tree's top node, up to date with the text, or null without a grammar.
+    fn syntaxRoot(self: *TextView) ?kit.c.TSNode {
+        const tree = if (self.file.syntax_tree) |*tree| tree else return null;
+        tree.update(&self.file.buffer);
+        return tree.root();
+    }
+
+    /// The selection, or just the cursor (an empty range there).
+    fn selectionOrCursor(self: *const TextView) structure.Range {
+        const region = self.activeRegion() orelse return .{ .start = self.cursor(), .end = self.cursor() };
+        return .{ .start = region.start, .end = region.end };
+    }
+
+    /// Selects `range`, with the cursor at its start (so a big selection shows its top).
+    fn selectRange(self: *TextView, range: structure.Range) void {
+        if (range.start == range.end) {
+            self.deactivateMark();
+            self.setCursor(range.start);
+            return;
+        }
+        self.setMark(range.end);
+        self.setCursor(range.start);
+        self.mark_active = true;
+        self.mark_is_temporary = false;
+    }
+
+    /// C-=: selects the next bigger thing around the selection. False if there's nothing
+    /// bigger (the whole file is selected).
+    pub fn expandSelection(self: *TextView, root: kit.c.TSNode) !bool {
+        const current = self.selectionOrCursor();
+        if (!std.meta.eql(self.last_expansion, current)) self.expansions.clearRetainingCapacity();
+        const next = structure.expand(root, current) orelse return false;
+        try self.expansions.append(self.allocator, current);
+        self.selectRange(next);
+        self.last_expansion = next;
+        return true;
+    }
+
+    /// C--: back down one of C-='s steps. False if the selection isn't one C-= made.
+    pub fn shrinkSelection(self: *TextView) bool {
+        const current = self.selectionOrCursor();
+        if (!std.meta.eql(self.last_expansion, current)) {
+            self.expansions.clearRetainingCapacity();
+            return false;
+        }
+        const previous = self.expansions.pop() orelse return false;
+        self.selectRange(previous);
+        self.last_expansion = if (previous.start == previous.end) null else previous;
+        return true;
+    }
+
+    /// The file's functions, in order (allocated in `memory`).
+    fn functionRanges(self: *TextView, memory: std.mem.Allocator, root: kit.c.TSNode) ![]structure.Range {
+        const tree = self.file.syntax_tree orelse return &.{};
+        return structure.functions(memory, tree.grammar, self.file.buffer.contiguousText(), root);
+    }
+
+    /// The folded lines, sorted and merged (the caller frees them). Folds that no longer
+    /// span lines (their text was deleted) are dropped on the way.
+    fn hiddenLines(self: *TextView) ![]LineRange {
+        var ranges: std.ArrayList(LineRange) = .empty;
+        errdefer ranges.deinit(self.allocator);
+        var index: usize = self.folds.items.len;
+        while (index > 0) {
+            index -= 1;
+            const fold = self.folds.items[index];
+            const first_line = self.file.buffer.lineOf(self.file.buffer.markerPosition(fold.start));
+            const last_line = self.file.buffer.lineOf(self.file.buffer.markerPosition(fold.end));
+            if (last_line <= first_line) {
+                self.removeFold(index);
+                continue;
+            }
+            try ranges.append(self.allocator, .{ .first = first_line + 1, .last = last_line });
+        }
+        std.mem.sort(LineRange, ranges.items, {}, struct {
+            fn before(_: void, left: LineRange, right: LineRange) bool {
+                return left.first < right.first;
+            }
+        }.before);
+        // Merge overlapping ones (a fold inside a fold).
+        var merged: usize = 0;
+        for (ranges.items) |range| {
+            if (merged > 0 and range.first <= ranges.items[merged - 1].last + 1) {
+                ranges.items[merged - 1].last = @max(ranges.items[merged - 1].last, range.last);
+            } else {
+                ranges.items[merged] = range;
+                merged += 1;
+            }
+        }
+        ranges.shrinkRetainingCapacity(merged);
+        return ranges.toOwnedSlice(self.allocator);
+    }
+
+    fn removeFold(self: *TextView, index: usize) void {
+        const fold = self.folds.orderedRemove(index);
+        self.file.buffer.removeMarker(fold.start);
+        self.file.buffer.removeMarker(fold.end);
+        self.folds_version += 1;
+    }
+
+    /// Folds `range`: the lines after its first, down to its last, are hidden.
+    fn addFold(self: *TextView, range: structure.Range) !void {
+        const start = try self.file.buffer.addMarker(range.start);
+        const end = try self.file.buffer.addMarker(range.end);
+        try self.folds.append(self.allocator, .{ .start = start, .end = end });
+        self.folds_version += 1;
+    }
+
+    /// The fold whose first line is `line`, if there is one.
+    fn foldStartingOn(self: *const TextView, line: usize) ?usize {
+        for (self.folds.items, 0..) |fold, index| {
+            if (self.file.buffer.lineOf(self.file.buffer.markerPosition(fold.start)) == line) return index;
+        }
+        return null;
+    }
+
+    /// C-c C-f: unfolds the fold on the cursor's line, or folds what starts on it (or the
+    /// block the cursor's in). Returns what happened.
+    pub fn toggleFold(self: *TextView, root: kit.c.TSNode) !enum { folded, unfolded, nothing_to_fold } {
+        const cursor_line = self.file.buffer.lineOf(self.cursor());
+        if (self.foldStartingOn(cursor_line)) |index| {
+            self.removeFold(index);
+            return .unfolded;
+        }
+        const range = structure.foldAt(root, self.file.buffer.contiguousText(), self.cursor()) orelse return .nothing_to_fold;
+        // Folding the block the cursor's in from inside it: unfold one that's already there.
+        if (self.foldStartingOn(self.file.buffer.lineOf(range.start))) |index| {
+            self.removeFold(index);
+            return .unfolded;
+        }
+        try self.addFold(range);
+        // The cursor moves up out of what's now hidden.
+        if (cursor_line > self.file.buffer.lineOf(range.start)) self.setCursor(range.start);
+        return .folded;
+    }
+
+    /// Folds every function's body (its lines after the first). Returns how many.
+    pub fn foldAllFunctions(self: *TextView, root: kit.c.TSNode) !usize {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var count: usize = 0;
+        for (try self.functionRanges(arena.allocator(), root)) |function| {
+            const first_line = self.file.buffer.lineOf(function.start);
+            if (self.file.buffer.lineOf(function.end) <= first_line or self.foldStartingOn(first_line) != null) continue;
+            try self.addFold(function);
+            count += 1;
+        }
+        // The cursor moves out of what's now hidden.
+        self.updateRows();
+        const visible = self.rowRange(self.rowOfPosition(self.cursor()));
+        if (self.cursor() > visible.end) self.setCursor(visible.start);
+        return count;
+    }
+
+    pub fn unfoldAll(self: *TextView) void {
+        while (self.folds.items.len > 0) self.removeFold(self.folds.items.len - 1);
+    }
+
+    /// Opens any fold that hides the cursor's line.
+    fn revealCursor(self: *TextView) void {
+        if (self.folds.items.len == 0) return;
+        const line = self.file.buffer.lineOf(self.cursor());
+        var index: usize = self.folds.items.len;
+        while (index > 0) {
+            index -= 1;
+            const fold = self.folds.items[index];
+            const first_line = self.file.buffer.lineOf(self.file.buffer.markerPosition(fold.start));
+            const last_line = self.file.buffer.lineOf(self.file.buffer.markerPosition(fold.end));
+            if (line > first_line and line <= last_line) self.removeFold(index);
+        }
+    }
+
+    /// After a folded line's text: "..." and how the fold ends (`}` or `};`), in a pill
+    /// a click opens.
+    fn drawFoldMarker(self: *TextView, renderer: *kit.Renderer, row: usize, layout: RowLayout, text_left: f32, y: f32) void {
+        const line = self.file.buffer.lineOf(layout.start);
+        const is_last_row = row + 1 == self.rows.line_first_rows.items[line + 1];
+        if (!is_last_row or line + 2 >= self.rows.line_first_rows.items.len) return;
+        if (self.rows.line_first_rows.items[line + 1] != self.rows.line_first_rows.items[line + 2]) return; // the next line isn't folded
+        // The last folded line, trimmed: how the fold ends.
+        var last_line = line + 1;
+        while (last_line + 2 < self.rows.line_first_rows.items.len and self.rows.line_first_rows.items[last_line + 1] == self.rows.line_first_rows.items[last_line + 2]) last_line += 1;
+        var ending_buffer: [64]u8 = undefined;
+        const ending_text = std.mem.trim(u8, self.file.buffer.read(self.file.buffer.lineStart(last_line), self.file.buffer.lineEnd(last_line)) catch "", " \t\r");
+        const ending = if (ending_text.len <= 12) ending_text else "";
+        const label = std.fmt.bufPrint(&ending_buffer, "... {s}", .{ending}) catch "...";
+        const trimmed_label = std.mem.trimEnd(u8, label, " ");
+        const padding = self.font.measureLineWidth(" ") / 2;
+        const x = text_left + layout.x_offsets[layout.text.len] + self.font.measureLineWidth(" ");
+        const rect: kit.Rect = .{ .x = x, .y = y + 1, .width = self.font.measureLineWidth(trimmed_label) + 2 * padding, .height = self.lineHeight() - 2 };
+        renderer.drawRect(rect, .{ .fill_color = theme.fold_marker_background, .corner_radii = kit.draw.allCornerRadii(4) });
+        renderer.drawText(self.font, trimmed_label, x + padding, y, theme.title_text);
+        self.fold_markers.append(self.allocator, .{ .rect = rect, .line = line }) catch {};
+    }
+
+    /// The first lines of what the top of the view is inside (its struct, its function,
+    /// its loop), outermost first, up to `max_sticky_lines`.
+    fn findStickyLines(self: *TextView, lines: *[max_sticky_lines]usize) usize {
+        const tree = if (self.file.syntax_tree) |*tree| tree else return 0;
+        const root = tree.root() orelse return 0;
+        const buffer = &self.file.buffer;
+        var count: usize = 0;
+        // Twice: the pinned lines cover rows, so what's under them is a little further down.
+        for (0..2) |_| {
+            const top_row = self.rowAt(self.scroll.offset_in_points + @as(f32, @floatFromInt(count)) * self.lineHeight());
+            const top_line = buffer.lineOf(self.rowRange(top_row).start);
+            if (top_line == 0 or self.scroll.offset_in_points <= 0) return 0;
+            const position = buffer.lineStart(top_line);
+            // Inner to outer, then reversed.
+            var found: [16]usize = undefined;
+            var found_count: usize = 0;
+            var node = kit.c.ts_node_named_descendant_for_byte_range(root, @intCast(position), @intCast(position));
+            while (!kit.c.ts_node_is_null(node) and !kit.c.ts_node_is_null(kit.c.ts_node_parent(node))) : (node = kit.c.ts_node_parent(node)) {
+                const start_line = buffer.lineOf(kit.c.ts_node_start_byte(node));
+                const end_line = buffer.lineOf(kit.c.ts_node_end_byte(node));
+                if (start_line >= top_line or end_line <= top_line) continue;
+                if (found_count > 0 and found[found_count - 1] == start_line) continue;
+                if (found_count == found.len) break;
+                found[found_count] = start_line;
+                found_count += 1;
+            }
+            count = @min(found_count, max_sticky_lines);
+            for (0..count) |index| lines[index] = found[found_count - 1 - index];
+        }
+        return count;
+    }
+
+    /// The pinned lines along the top, over the text, each as it looks in the file.
+    fn drawStickyLines(self: *TextView, renderer: *kit.Renderer, area: kit.Rect, cursor_line: usize) void {
+        self.sticky_line_count = self.findStickyLines(&self.sticky_lines);
+        if (self.sticky_line_count == 0) return;
+        const line_height = self.lineHeight();
+        // Down to the first whole row under the pinned lines, so no half-hidden row
+        // peeks out between them.
+        var height = @as(f32, @floatFromInt(self.sticky_line_count)) * line_height;
+        const row_under = self.rowAt(self.scroll.offset_in_points + height);
+        const row_under_top = self.rowTop(row_under) - self.scroll.offset_in_points;
+        if (row_under_top < height) height = row_under_top + self.rowHeight(row_under);
+        const width = area.width - self.overlay_width;
+        renderer.setClip(area);
+        renderer.drawRect(.{ .x = area.x, .y = area.y, .width = width, .height = height }, .{ .fill_color = theme.background });
+        renderer.drawRect(.{ .x = area.x, .y = area.y + height, .width = width, .height = 1 }, .{ .fill_color = theme.sticky_divider });
+        for (self.sticky_lines[0..self.sticky_line_count], 0..) |line, index| {
+            const y = area.y + @as(f32, @floatFromInt(index)) * line_height;
+            const line_start = self.file.buffer.lineStart(line);
+            if (self.shows_line_numbers) self.drawLineNumber(renderer, line_start, cursor_line, self.textLeft(area), y);
+            renderer.setClip(self.textRegion(area));
+            const layout = self.layoutRow(self.rowOfPosition(line_start)) catch continue;
+            const kinds = if (self.file.syntax_tree) |*tree| tree.highlight(&self.file.buffer, layout.start, layout.start + layout.text.len) else &[_]syntax.TokenKind{};
+            if (kinds.len == layout.text.len) {
+                drawRowWithKinds(renderer, self.font, layout, kinds, self.contentLeft(area), y);
+            } else {
+                renderer.drawText(self.font, layout.text, self.contentLeft(area), y, theme.text);
+            }
+            renderer.setClip(area);
+        }
+    }
+
+    /// A click on a pinned line goes to that line; on a fold's "...", opens the fold.
+    /// Returns whether the click was one of those.
+    fn clickOnStickyOrFold(self: *TextView, mouse: kit.Mouse, area: kit.Rect) bool {
+        if (!mouse.left_button_was_pressed or !mouse.isOver(area)) return false;
+        const sticky_bottom = area.y + @as(f32, @floatFromInt(self.sticky_line_count)) * self.lineHeight();
+        if (self.sticky_line_count > 0 and mouse.y_in_points < sticky_bottom) {
+            const index: usize = @intFromFloat((mouse.y_in_points - area.y) / self.lineHeight());
+            const line = self.sticky_lines[@min(index, self.sticky_line_count - 1)];
+            self.setMark(self.cursor());
+            self.deactivateMark();
+            self.setCursor(self.file.buffer.lineStart(line));
+            return true;
+        }
+        for (self.fold_markers.items) |marker| {
+            if (!mouse.isOver(marker.rect)) continue;
+            if (self.foldStartingOn(marker.line)) |index| self.removeFold(index);
+            return true;
+        }
+        return false;
+    }
+
     /// Lights `line` up for a moment, so the eye finds it.
     pub fn flashLine(self: *TextView, line: usize) void {
         self.flash = .{ .line = line, .seconds_left = flash_seconds };
@@ -144,6 +445,13 @@ pub const TextView = struct {
         self.file.last_scroll = self.scroll.target_offset_in_points;
         self.file.buffer.removeMarker(self.cursor_marker);
         self.file.buffer.removeMarker(self.mark_marker);
+        for (self.folds.items) |fold| {
+            self.file.buffer.removeMarker(fold.start);
+            self.file.buffer.removeMarker(fold.end);
+        }
+        self.folds.deinit(self.allocator);
+        self.fold_markers.deinit(self.allocator);
+        self.expansions.deinit(self.allocator);
         if (self.tree_panel) |*panel| panel.deinit();
         self.rows.deinit(self.allocator);
         self.layout_text.deinit(self.allocator);
@@ -224,6 +532,9 @@ pub const TextView = struct {
     //   line 12: "pub fn draw(self: *TextView, renderer: *kit.Renderer, area: kit.Rect) bool {"
     //   row 14:  "pub fn draw(self: *TextView, renderer: *kit.Renderer, "
     //   row 15:  "area: kit.Rect) bool {"
+    //
+    // A folded line has no rows at all: a position on it is drawn on the last row of the
+    // line before (the fold's first line, which shows "..." where the rest would be).
 
     fn lineHeight(self: *const TextView) f32 {
         return self.font.line_height_in_points;
@@ -256,6 +567,8 @@ pub const TextView = struct {
         self.updateRows();
         const line = self.file.buffer.lineOf(position);
         if (!self.rows.wraps) return line;
+        const first_row = self.rows.line_first_rows.items[line];
+        if (first_row == self.rows.line_first_rows.items[line + 1]) return first_row -| 1; // folded away
         const line_rows = self.rows.starts.items[self.rows.line_first_rows.items[line]..self.rows.line_first_rows.items[line + 1]];
         // Binary search: the first of the line's rows starting after `position`, minus one.
         var low: usize = 1;
@@ -285,27 +598,31 @@ pub const TextView = struct {
         return start == self.file.buffer.lineStart(self.file.buffer.lineOf(start));
     }
 
-    /// Works the rows out again if the text or the width has changed since last time.
-    /// While wrapping is off (or before the first draw), rows are just lines.
+    /// Works the rows out again if the text, the width or the folds have changed since
+    /// last time. While wrapping is off with nothing folded (or before the first draw),
+    /// rows are just lines.
     fn updateRows(self: *TextView) void {
         const width: f32 = if (self.wraps_lines and self.wrap_width > 0) self.wrap_width else 0;
-        if (width == 0) {
+        if (width == 0 and self.folds.items.len == 0) {
             self.rows.wraps = false;
             return;
         }
         const edit_count = self.file.buffer.edit_count;
-        if (self.rows.wraps and self.rows.edit_count == edit_count and self.rows.width == width) return;
+        if (self.rows.wraps and self.rows.edit_count == edit_count and self.rows.width == width and self.rows.folds_version == self.folds_version) return;
         // When only the width changes (a resize), keep the text at the top of the view in
         // place, rather than the scroll distance.
         const keeps_top = self.rows.wraps and self.rows.edit_count == edit_count;
         const top_row = if (keeps_top) self.rowAtUnchecked(self.scroll.offset_in_points) else 0;
         const top_position = if (keeps_top) self.rows.starts.items[top_row] else 0;
 
-        self.rows.rebuild(self.allocator, &self.file.buffer, self.font, width) catch {
+        const hidden = self.hiddenLines() catch &.{};
+        defer self.allocator.free(hidden);
+        self.rows.rebuild(self.allocator, &self.file.buffer, self.font, width, hidden) catch {
             self.rows.wraps = false; // out of memory: show unwrapped lines instead
             return;
         };
         self.rows.edit_count = edit_count;
+        self.rows.folds_version = self.folds_version;
         self.rows.width = width;
         self.rows.wraps = true;
         if (keeps_top) {
@@ -350,7 +667,7 @@ pub const TextView = struct {
         const line = self.file.buffer.lineOf(self.rowRange(row).start);
         const first_row = self.rowOfPosition(self.file.buffer.lineStart(line));
         const next_line_first_row = if (line + 1 < self.file.buffer.lineCount()) self.rowOfPosition(self.file.buffer.lineStart(line + 1)) else row_count;
-        const line_rows: f32 = @floatFromInt(next_line_first_row - first_row);
+        const line_rows: f32 = @floatFromInt(@max(1, next_line_first_row -| first_row));
         return @as(f32, @floatFromInt(line)) + (row_float - @as(f32, @floatFromInt(first_row))) / line_rows;
     }
 
@@ -361,7 +678,7 @@ pub const TextView = struct {
         const whole_line: usize = @min(@as(usize, @intFromFloat(@max(0, line))), line_count - 1);
         const first_row = self.rowOfPosition(self.file.buffer.lineStart(whole_line));
         const next_line_first_row = if (whole_line + 1 < line_count) self.rowOfPosition(self.file.buffer.lineStart(whole_line + 1)) else self.rowCount();
-        const row = @as(f32, @floatFromInt(first_row)) + (line - @as(f32, @floatFromInt(whole_line))) * @as(f32, @floatFromInt(next_line_first_row - first_row));
+        const row = @as(f32, @floatFromInt(first_row)) + (line - @as(f32, @floatFromInt(whole_line))) * @as(f32, @floatFromInt(next_line_first_row -| first_row));
         self.scroll.target_offset_in_points = theme.top_padding + row * self.lineHeight() - self.visible_height_in_points / 2;
     }
 
@@ -526,14 +843,26 @@ pub const TextView = struct {
         if (self.overlay_width == 0) self.scrollbar.handleMouse(&self.scroll, area, content_height, mouse);
         if (self.scrolls_sideways) self.horizontal_scrollbar.handleMouse(&self.horizontal_scroll, text_region, content_width, mouse);
         const is_dragging_a_bar = self.scrollbar.isDragging() or self.horizontal_scrollbar.isDragging();
-        const clicked = if (is_dragging_a_bar) false else self.handleMouse(mouse, area, content_height) catch false;
+        // A click on a pinned line goes to it; on a fold's "...", unfolds it. Otherwise
+        // it's an ordinary click in the text.
+        const clicked = if (is_dragging_a_bar)
+            false
+        else if (self.clickOnStickyOrFold(mouse, area))
+            true
+        else
+            self.handleMouse(mouse, area, content_height) catch false;
+        // The cursor never sits in folded lines: moving into them (a search, C-f off the
+        // end of the first line) opens the fold.
+        self.revealCursor();
 
         if (self.cursor_moved) {
             // Keep a row of context above and below the cursor. (While dragging past the
             // top or bottom edge, this is also what scrolls the view along.) Sideways, a
             // couple of characters either side.
             const row = self.rowOfPosition(self.cursor());
-            self.scroll.keepInView(self.rowTop(row) - self.rowHeight(row), 3 * self.rowHeight(row), area.height);
+            // Not under the lines pinned along the top, either.
+            const sticky_height = @as(f32, @floatFromInt(self.sticky_line_count)) * self.lineHeight();
+            self.scroll.keepInView(self.rowTop(row) - self.rowHeight(row) - sticky_height, 3 * self.rowHeight(row) + sticky_height, area.height);
             if (!self.wraps_lines) self.horizontal_scroll.keepInView(self.xOfPosition(self.cursor()) - 2 * character_width, 4 * character_width, text_width);
             self.cursor_moved = false;
         }
@@ -564,6 +893,7 @@ pub const TextView = struct {
             kinds_start = self.rowRange(first_row).start;
             visible_kinds = tree.highlight(&self.file.buffer, kinds_start, self.rowRange(last_row).end);
         }
+        self.fold_markers.clearRetainingCapacity();
         for (first_row..last_row + 1) |row| {
             const layout = self.layoutRow(row) catch continue;
             const row_y = area.y + self.rowTop(row) - offset;
@@ -586,10 +916,12 @@ pub const TextView = struct {
             } else {
                 renderer.drawText(self.font, layout.text, text_left, row_y, theme.text);
             }
+            if (self.rows.wraps) self.drawFoldMarker(renderer, row, layout, text_left, row_y);
         }
 
         self.widest_row = widest_row;
         self.drawCursor(renderer, area, cursor_look);
+        self.drawStickyLines(renderer, area, cursor_line);
         renderer.setClip(area);
         if (self.overlay_width == 0) self.scrollbar.draw(renderer, area, content_height, offset);
         if (self.scrolls_sideways) self.horizontal_scrollbar.draw(renderer, text_region, content_width, self.horizontal_scroll.offset_in_points);
@@ -807,7 +1139,10 @@ pub const TextView = struct {
 /// The gap between the line numbers and the text, in digits.
 const line_number_gap_columns = 2;
 
-/// Where each screen row starts, for wrapped lines (see "Rows" in TextView).
+/// Lines `first` to `last`, both included.
+const LineRange = struct { first: usize, last: usize };
+
+/// Where each screen row starts, for wrapped or folded lines (see "Rows" in TextView).
 const Rows = struct {
     /// The buffer position each row starts at.
     starts: std.ArrayList(usize) = .empty,
@@ -816,7 +1151,8 @@ const Rows = struct {
     /// What they were worked out for: when the text or the width changes, they're redone.
     edit_count: ?u64 = null,
     width: f32 = 0,
-    /// Whether they're in use (wrapping is on and they're worked out).
+    folds_version: u64 = 0,
+    /// Whether they're in use (wrapping is on, or lines are folded, and they're worked out).
     wraps: bool = false,
     /// Room for measuring a line.
     x_offsets: std.ArrayList(f32) = .empty,
@@ -827,18 +1163,22 @@ const Rows = struct {
         self.x_offsets.deinit(allocator);
     }
 
-    /// Breaks every line into rows no wider than `width`. Only lines that could be too
+    /// Breaks every line into rows no wider than `width` (0: no wrapping, a row a line).
+    /// `hidden` (sorted) are folded lines: they get no rows. Only lines that could be too
     /// wide get measured (most lines are short), so this stays quick in big files.
-    fn rebuild(self: *Rows, allocator: std.mem.Allocator, buffer: *Buffer, font: *const kit.Font, width: f32) !void {
+    fn rebuild(self: *Rows, allocator: std.mem.Allocator, buffer: *Buffer, font: *const kit.Font, width: f32, hidden: []const LineRange) !void {
         self.starts.clearRetainingCapacity();
         self.line_first_rows.clearRetainingCapacity();
         const widest_character = font.widestCharacterInPoints();
+        var next_hidden: usize = 0;
         for (0..buffer.lineCount()) |line| {
             try self.line_first_rows.append(allocator, self.starts.items.len);
+            while (next_hidden < hidden.len and hidden[next_hidden].last < line) next_hidden += 1;
+            if (next_hidden < hidden.len and hidden[next_hidden].first <= line) continue;
             const line_start = buffer.lineStart(line);
             const line_end = buffer.lineEnd(line);
             try self.starts.append(allocator, line_start);
-            if (@as(f32, @floatFromInt(line_end - line_start)) * widest_character <= width) continue;
+            if (width == 0 or @as(f32, @floatFromInt(line_end - line_start)) * widest_character <= width) continue;
 
             const text = try buffer.read(line_start, line_end);
             try self.x_offsets.resize(allocator, text.len + 1);
@@ -996,6 +1336,18 @@ pub const commands = struct {
     pub const yank = Command{ .name = "yank", .description = "Paste the last cut or copy", .run = yankCommand };
     pub const save_buffer = Command{ .name = "save-buffer", .description = "Save the file", .run = saveBuffer };
     pub const undo = Command{ .name = "undo", .description = "Undo the last change (again to keep going)", .run = undoCommand };
+    pub const expand_region = Command{ .name = "expand-region", .description = "Select the next bigger thing: a name, its call, the statement, the block, the function...", .run = expandRegion };
+    pub const contract_region = Command{ .name = "contract-region", .description = "Back down a step of expand-region", .run = contractRegion };
+    pub const forward_sexp = Command{ .name = "forward-sexp", .description = "Move over the next thing (a statement, a call, a function)", .run = forwardSexp };
+    pub const backward_sexp = Command{ .name = "backward-sexp", .description = "Move back over the previous thing", .run = backwardSexp };
+    pub const backward_up_list = Command{ .name = "backward-up-list", .description = "Move up to the start of what the cursor's in", .run = backwardUpList };
+    pub const down_list = Command{ .name = "down-list", .description = "Move down into the thing at the cursor", .run = downList };
+    pub const beginning_of_defun = Command{ .name = "beginning-of-defun", .description = "Move to the start of this function, or the one before", .run = beginningOfDefun };
+    pub const next_defun = Command{ .name = "next-defun", .description = "Move to the start of the next function", .run = nextDefun };
+    pub const mark_defun = Command{ .name = "mark-defun", .description = "Select the function the cursor's in", .run = markDefun };
+    pub const fold_toggle = Command{ .name = "fold-toggle", .description = "Fold what starts on this line (or the block the cursor's in), or unfold it", .run = foldToggle };
+    pub const fold_all = Command{ .name = "fold-all", .description = "Fold every function's body", .run = foldAll };
+    pub const unfold_all = Command{ .name = "unfold-all", .description = "Unfold everything", .run = unfoldAll_ };
     pub const treesit_explore = Command{ .name = "treesit-explore", .description = "Show the file's syntax tree beside it, following the cursor", .run = treesitExplore };
     pub const swiper = Command{ .name = "swiper", .description = "Search the file's lines (a regex), jumping between matches", .run = swiperCommand };
     pub const swiper_thing_at_point = Command{ .name = "swiper-thing-at-point", .description = "Search the file for the word under the cursor", .run = swiperThingAtPoint };
@@ -1449,6 +1801,115 @@ pub const commands = struct {
         context.editor.showMessage("Undo", .{});
     }
 
+    // ---- Structure (see structure.zig) ----
+
+    /// The tree to move by, or null (having said so) without one.
+    fn syntaxRootFor(context: *Context, text_view: *TextView) ?kit.c.TSNode {
+        return text_view.syntaxRoot() orelse {
+            context.editor.showMessage("No syntax tree for this file: M-x install-grammar first", .{});
+            return null;
+        };
+    }
+
+    /// C-=
+    fn expandRegion(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        if (!try text_view.expandSelection(root)) context.editor.showMessage("Everything's selected", .{});
+    }
+
+    /// C--
+    fn contractRegion(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        if (!text_view.shrinkSelection()) context.editor.showMessage("Nothing to go back to: C-= first", .{});
+    }
+
+    /// Moves the cursor to `target` (if there is one), extending a Shift selection.
+    fn moveByStructure(context: *Context, text_view: *TextView, target: ?usize, nothing_message: []const u8) void {
+        const position = target orelse return context.editor.showMessage("{s}", .{nothing_message});
+        handleShiftSelection(context, text_view);
+        text_view.setCursor(position);
+    }
+
+    /// C-M-f
+    fn forwardSexp(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        moveByStructure(context, text_view, structure.forward(root, text_view.file.buffer.contiguousText(), text_view.cursor()), "Nothing after this");
+    }
+
+    /// C-M-b
+    fn backwardSexp(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        moveByStructure(context, text_view, structure.backward(root, text_view.file.buffer.contiguousText(), text_view.cursor()), "Nothing before this");
+    }
+
+    /// C-M-u
+    fn backwardUpList(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        moveByStructure(context, text_view, structure.up(root, text_view.cursor()), "At the top");
+    }
+
+    /// C-M-d
+    fn downList(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        moveByStructure(context, text_view, structure.down(root, text_view.file.buffer.contiguousText(), text_view.cursor()), "Nothing inside");
+    }
+
+    /// C-M-a
+    fn beginningOfDefun(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        var arena = std.heap.ArenaAllocator.init(text_view.allocator);
+        defer arena.deinit();
+        const all = try text_view.functionRanges(arena.allocator(), root);
+        moveByStructure(context, text_view, structure.previousFunction(all, text_view.cursor()), "No function before this");
+    }
+
+    /// C-M-e
+    fn nextDefun(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        var arena = std.heap.ArenaAllocator.init(text_view.allocator);
+        defer arena.deinit();
+        const all = try text_view.functionRanges(arena.allocator(), root);
+        moveByStructure(context, text_view, structure.nextFunction(all, text_view.cursor()), "No function after this");
+    }
+
+    /// C-M-h
+    fn markDefun(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        var arena = std.heap.ArenaAllocator.init(text_view.allocator);
+        defer arena.deinit();
+        const all = try text_view.functionRanges(arena.allocator(), root);
+        const function = structure.functionAround(all, text_view.cursor()) orelse return context.editor.showMessage("Not in a function", .{});
+        text_view.selectRange(function);
+    }
+
+    /// C-c C-f
+    fn foldToggle(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        if (try text_view.toggleFold(root) == .nothing_to_fold) context.editor.showMessage("Nothing here spans more than one line", .{});
+    }
+
+    /// C-c C-h
+    fn foldAll(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const root = syntaxRootFor(context, text_view) orelse return;
+        if (try text_view.foldAllFunctions(root) == 0) context.editor.showMessage("No functions to fold", .{});
+    }
+
+    /// C-c C-s
+    fn unfoldAll_(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        text_view.unfoldAll();
+    }
+
     // ---- Incremental search ----
 
     /// C-c t: shows or hides the syntax tree panel.
@@ -1590,12 +2051,17 @@ pub const commands = struct {
 /// keymap below without the keys that only make sense for a whole file (new lines,
 /// moving between lines, paging, searching, saving, commenting).
 pub const single_line_keymap = single_line: {
+    @setEvalBranchQuota(20_000);
     const multi_line_only = [_]*const Command{
         &commands.newline_and_indent,  &commands.newline,           &commands.indent,
         &commands.next_line,           &commands.previous_line,     &commands.scroll_up,
         &commands.scroll_down,         &commands.forward_paragraph, &commands.backward_paragraph,
         &commands.recenter_top_bottom, &commands.goto_line,         &commands.comment_line,
         &commands.save_buffer,         &commands.isearch_forward,   &commands.isearch_backward,
+        &commands.expand_region,       &commands.contract_region,   &commands.forward_sexp,
+        &commands.backward_sexp,       &commands.backward_up_list,  &commands.down_list,
+        &commands.beginning_of_defun,  &commands.next_defun,        &commands.mark_defun,
+        &commands.fold_toggle,         &commands.fold_all,          &commands.unfold_all,
     };
     var bindings: [keymap.len]command.Binding = undefined;
     var count: usize = 0;
@@ -1661,6 +2127,18 @@ pub const keymap = [_]command.Binding{
     bind("C-r", &commands.swiper),
     bind("M-s .", &commands.swiper_thing_at_point),
     bind("C-c t", &commands.treesit_explore),
+    bind("C-=", &commands.expand_region),
+    bind("C--", &commands.contract_region),
+    bind("C-M-f", &commands.forward_sexp),
+    bind("C-M-b", &commands.backward_sexp),
+    bind("C-M-u", &commands.backward_up_list),
+    bind("C-M-d", &commands.down_list),
+    bind("C-M-a", &commands.beginning_of_defun),
+    bind("C-M-e", &commands.next_defun),
+    bind("C-M-h", &commands.mark_defun),
+    bind("C-c C-f", &commands.fold_toggle),
+    bind("C-c C-h", &commands.fold_all),
+    bind("C-c C-s", &commands.unfold_all),
 };
 
 /// While searching. Keys not here (except typed characters) end the search, then do
@@ -1877,6 +2355,15 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "layout_x_offsets",
         "rows",
         "flash",
+        // Where things were drawn, and C-='s steps: only for the moment.
+        "fold_markers",
+        "expansions",
+        "last_expansion",
+        "sticky_lines",
+        "sticky_line_count",
+        // Folds aren't kept in a session (yet).
+        "folds",
+        "folds_version",
         "gutter_width",
         "wrap_width",
         "widest_row",
