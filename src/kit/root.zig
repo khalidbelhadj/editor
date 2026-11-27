@@ -29,3 +29,4 @@ pub const fitPath = fit.fitPath;
 pub const Icon = icons.Icon;
 pub const IconSize = icons.Size;
 pub const drawIcon = icons.drawIcon;
+pub const drawIconInPoints = icons.drawIconInPoints;

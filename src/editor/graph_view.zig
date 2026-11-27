@@ -22,6 +22,7 @@ const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
 const highlightText = @import("syntax_tree.zig").highlightText;
 const code_line = @import("code_line.zig");
+const text_view_colors = @import("text_view.zig");
 const command = @import("command.zig");
 const Command = command.Command;
 const Context = command.Context;
@@ -94,6 +95,54 @@ pub const Edge = struct {
 /// An arrow crossing a column: it runs level across it, at `y`.
 const Waypoint = struct { left_x: f32 = 0, right_x: f32 = 0, y: f32 = 0 };
 
+/// A mouse press: where it started, and what it grabbed.
+const Press = struct {
+    mouse_x: f32,
+    mouse_y: f32,
+    grabbed: union(enum) {
+        /// The canvas, to pan it: where the pan was.
+        canvas: struct { pan_x: f32, pan_y: f32 },
+        /// A box, to move it: where it was, and whether the press was on its header (a
+        /// click there, without dragging, opens or closes it).
+        node: struct { index: usize, x: f32, y: f32, on_header: bool },
+    },
+    /// It's moved far enough to be a drag, not a click.
+    is_drag: bool = false,
+};
+
+/// How far (in points) a press has to move to be a drag rather than a click.
+const drag_threshold = 3;
+/// How far the zoom goes either way, and how fast the wheel changes it.
+const min_zoom = 0.25;
+const max_zoom = 2;
+const zoom_per_point = 0.006;
+
+/// Where the canvas is on screen: canvas points to screen points.
+const View = struct {
+    area: kit.Rect,
+    /// Where the canvas's origin is on screen (on a whole point, so at zoom 1 the boxes'
+    /// edges are crisp).
+    origin_x: f32,
+    origin_y: f32,
+    zoom: f32,
+
+    fn of(graph: *const GraphView, area: kit.Rect) View {
+        return .{ .area = area, .origin_x = @round(area.x - graph.pan_x * graph.zoom), .origin_y = @round(area.y - graph.pan_y * graph.zoom), .zoom = graph.zoom };
+    }
+    fn x(self: View, canvas_x: f32) f32 {
+        return self.origin_x + canvas_x * self.zoom;
+    }
+    fn y(self: View, canvas_y: f32) f32 {
+        return self.origin_y + canvas_y * self.zoom;
+    }
+    fn size(self: View, length: f32) f32 {
+        return length * self.zoom;
+    }
+    fn rect(self: View, canvas_x: f32, canvas_y: f32, width: f32, height: f32) kit.Rect {
+        return .{ .x = self.x(canvas_x), .y = self.y(canvas_y), .width = self.size(width), .height = self.size(height) };
+    }
+};
+
 /// Something taking a place in a column while laying out: a box, or a waypoint.
 const Slot = struct { column: usize, width: f32, height: f32, x: f32 = 0, y: f32 = 0 };
 
@@ -138,8 +187,13 @@ pub const GraphView = struct {
     is_laid_out: bool = false,
     /// The first layout centres the view; later ones leave it where it is.
     has_placed_view: bool = false,
-    /// A drag on the canvas, panning it: where the mouse and the pan were when it started.
-    drag: ?struct { mouse_x: f32, mouse_y: f32, pan_x: f32, pan_y: f32 } = null,
+    /// How big the canvas is drawn: 1 is actual size. The wheel zooms.
+    zoom: f32 = 1,
+    /// A mouse press, while the button's down: dragging a box or the canvas.
+    press: ?Press = null,
+    /// Boxes have been moved by hand: opening or closing one then resizes it where it is,
+    /// rather than laying everything out again.
+    has_moved_nodes: bool = false,
 
     pub fn initSample(allocator: std.mem.Allocator, directory_path: []const u8) !GraphView {
         var self: GraphView = .{ .allocator = allocator, .directory_path = try allocator.dupe(u8, directory_path) };
@@ -225,6 +279,11 @@ pub const GraphView = struct {
     /// which takes a place there like a thin, invisible box: so the arrow gets a lane of
     /// its own, rather than running under a box.
     fn layOut(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) !void {
+        // Once boxes have been moved by hand, they stay where they were put.
+        if (self.has_moved_nodes) {
+            for (self.nodes.items) |*node| sizeNode(node, code_font, title_font);
+            return;
+        }
         const allocator = self.allocator;
         const columns = try self.assignColumns();
         defer allocator.free(columns);
@@ -363,8 +422,10 @@ pub const GraphView = struct {
     }
 
     // ---- Drawing ----
+    // Everything is laid out in canvas points; `View` turns those into screen points, with
+    // the pan and the zoom.
 
-    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) void {
+    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_y: f32, mouse: kit.Mouse) void {
         const line_height = code_font.line_height_in_points;
         if (!self.is_laid_out) {
             self.layOut(code_font, title_font) catch return;
@@ -383,14 +444,11 @@ pub const GraphView = struct {
                 node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(resting_first)) * line_height, line_height);
             }
         }
-        // Canvas to screen: shift by the area's corner and the pan (on whole points, so
-        // the boxes' edges are crisp).
-        var origin_x = @round(area.x - self.pan_x);
-        var origin_y = @round(area.y - self.pan_y);
-        const hovered = if (self.drag == null) self.nodeAt(mouse, area, origin_x, origin_y) else null;
-        if (self.handleMouse(area, code_font, hovered, origin_x, origin_y, scroll_delta_x, scroll_delta_y, mouse)) return; // laid out again next frame
-        origin_x = @round(area.x - self.pan_x);
-        origin_y = @round(area.y - self.pan_y);
+        self.handleMouse(View.of(self, area), code_font, scroll_delta_y, mouse);
+        if (!self.is_laid_out) return; // a box opened or closed: drawn next frame
+        const view = View.of(self, area);
+        const dragging = if (self.press) |press| press.is_drag else false;
+        const hovered = if (dragging) null else self.nodeAt(view, mouse);
 
         renderer.setClip(area);
         defer renderer.setClip(null);
@@ -400,56 +458,105 @@ pub const GraphView = struct {
                 const is_lit = hovered != null and (edge.from == hovered.? or edge.to == hovered.?);
                 if (is_lit != (pass == 1)) continue;
                 const waypoints = self.waypoints.items[edge.first_waypoint..][0..edge.waypoint_count];
-                const start_x, const start_y = self.arrowStart(edge, code_font, origin_x, origin_y);
-                drawArrow(renderer, start_x, start_y, self.nodes.items[edge.to], waypoints, code_font, origin_x, origin_y, if (is_lit) theme.graph_edge_lit else theme.graph_edge);
+                const start_x, const start_y = self.arrowStart(edge, code_font);
+                drawArrow(renderer, view, start_x, start_y, self.nodes.items[edge.to], waypoints, code_font, if (is_lit) theme.graph_edge_lit else theme.graph_edge);
             }
         }
         for (self.nodes.items, 0..) |*node, index| {
-            self.drawNode(renderer, code_font, title_font, area, node, index, hovered, origin_x, origin_y);
+            self.drawNode(renderer, view, code_font, title_font, node, index, hovered);
         }
     }
 
-    /// The box under the mouse, if any.
-    fn nodeAt(self: *const GraphView, mouse: kit.Mouse, area: kit.Rect, origin_x: f32, origin_y: f32) ?usize {
-        if (!mouse.isOver(area)) return null;
+    /// The box under the mouse, if any (the topmost: the last drawn).
+    fn nodeAt(self: *const GraphView, view: View, mouse: kit.Mouse) ?usize {
+        if (!mouse.isOver(view.area)) return null;
         var found: ?usize = null;
         for (self.nodes.items, 0..) |node, index| {
-            if (mouse.isOver(kit.Rect{ .x = origin_x + node.x, .y = origin_y + node.y, .width = node.width, .height = node.height })) found = index;
+            if (mouse.isOver(view.rect(node.x, node.y, node.width, node.height))) found = index;
         }
         return found;
     }
 
-    /// A click on a box's header opens or closes it; dragging anywhere else pans. Scrolling
-    /// over an open box's code scrolls the code; anywhere else, it pans. Returns whether
-    /// the graph needs laying out again (before it's drawn).
-    fn handleMouse(self: *GraphView, area: kit.Rect, code_font: *const kit.Font, hovered: ?usize, origin_x: f32, origin_y: f32, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) bool {
-        _ = origin_x;
+    /// Where an open box's code is, in canvas points.
+    fn codeArea(node: *const Node, code_font: *const kit.Font) kit.Rect {
+        return .{
+            .x = node.x,
+            .y = node.y + headerHeight(code_font) + header_padding,
+            .width = node.width,
+            .height = @as(f32, @floatFromInt(node.visibleLineCount())) * code_font.line_height_in_points,
+        };
+    }
+
+    /// The wheel zooms (around the mouse), or, over an open box's code, scrolls the code.
+    /// A press on a box grabs it, to move it (or, a click on its header, to open or close
+    /// it); a press anywhere else grabs the canvas, to pan it.
+    fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, scroll_delta_y: f32, mouse: kit.Mouse) void {
         const line_height = code_font.line_height_in_points;
-        if (hovered) |index| {
-            const node = &self.nodes.items[index];
-            const header_bottom = origin_y + node.y + headerHeight(code_font);
-            if (mouse.left_button_was_pressed and mouse.y_in_points < header_bottom) {
+        const hovered = self.nodeAt(view, mouse);
+        if (scroll_delta_y != 0 and mouse.isOver(view.area) and self.press == null) {
+            const scrolls_code = if (hovered) |index| over_code: {
+                const node = &self.nodes.items[index];
+                const code = codeArea(node, code_font);
+                break :over_code node.is_open and mouse.isOver(view.rect(code.x, code.y, code.width, code.height));
+            } else false;
+            if (scrolls_code) {
+                const node = &self.nodes.items[hovered.?];
+                node.code_scroll = clampScroll(node, node.code_scroll - scroll_delta_y / self.zoom, line_height);
+            } else {
+                self.zoomAround(view, mouse.x_in_points, mouse.y_in_points, scroll_delta_y);
+            }
+        }
+
+        if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
+            self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = if (hovered) |index| .{ .node = .{
+                .index = index,
+                .x = self.nodes.items[index].x,
+                .y = self.nodes.items[index].y,
+                .on_header = mouse.y_in_points < view.y(self.nodes.items[index].y + headerHeight(code_font)),
+            } } else .{ .canvas = .{ .pan_x = self.pan_x, .pan_y = self.pan_y } } };
+        }
+        const press = &(self.press orelse return);
+        const moved_x = mouse.x_in_points - press.mouse_x;
+        const moved_y = mouse.y_in_points - press.mouse_y;
+        if (@abs(moved_x) + @abs(moved_y) > drag_threshold) press.is_drag = true;
+        if (!mouse.left_button_is_down) {
+            // Released: a click on a header (that didn't drag) opens or closes the box.
+            if (!press.is_drag and press.grabbed == .node and press.grabbed.node.on_header) {
+                const node = &self.nodes.items[press.grabbed.node.index];
                 node.is_open = !node.is_open;
                 self.is_laid_out = false;
-                return true;
             }
-            if (node.is_open and mouse.y_in_points >= header_bottom and scroll_delta_y != 0) {
-                node.code_scroll = clampScroll(node, node.code_scroll - scroll_delta_y, line_height);
-                self.pan_x -= scroll_delta_x;
-                return false;
-            }
+            self.press = null;
+            return;
         }
-        if (mouse.left_button_was_pressed and mouse.isOver(area)) {
-            self.drag = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .pan_x = self.pan_x, .pan_y = self.pan_y };
+        if (!press.is_drag) return;
+        switch (press.grabbed) {
+            .canvas => |start| {
+                self.pan_x = start.pan_x - moved_x / self.zoom;
+                self.pan_y = start.pan_y - moved_y / self.zoom;
+            },
+            .node => |start| {
+                const node = &self.nodes.items[start.index];
+                node.x = @round(start.x + moved_x / self.zoom);
+                node.y = @round(start.y + moved_y / self.zoom);
+                self.has_moved_nodes = true;
+                // Its arrows' lanes were for where it was: they go straight to it now.
+                for (self.edges.items) |*edge| {
+                    if (edge.from == start.index or edge.to == start.index) edge.waypoint_count = 0;
+                }
+            },
         }
-        if (!mouse.left_button_is_down) self.drag = null;
-        if (self.drag) |drag| {
-            self.pan_x = drag.pan_x - (mouse.x_in_points - drag.mouse_x);
-            self.pan_y = drag.pan_y - (mouse.y_in_points - drag.mouse_y);
-        }
-        self.pan_x -= scroll_delta_x;
-        self.pan_y -= scroll_delta_y;
-        return false;
+    }
+
+    /// Zooms in (scrolling up) or out, keeping the canvas point under the mouse where it is.
+    fn zoomAround(self: *GraphView, view: View, mouse_x: f32, mouse_y: f32, scroll_delta_y: f32) void {
+        const canvas_x = (mouse_x - view.origin_x) / self.zoom;
+        const canvas_y = (mouse_y - view.origin_y) / self.zoom;
+        self.zoom = std.math.clamp(self.zoom * @exp(scroll_delta_y * zoom_per_point), min_zoom, max_zoom);
+        // Back to 1 exactly when it's close, so text is at its sharpest there.
+        if (@abs(self.zoom - 1) < 0.02) self.zoom = 1;
+        self.pan_x = canvas_x - (mouse_x - view.area.x) / self.zoom;
+        self.pan_y = canvas_y - (mouse_y - view.area.y) / self.zoom;
     }
 
     fn clampScroll(node: *const Node, scroll: f32, line_height: f32) f32 {
@@ -457,82 +564,78 @@ pub const GraphView = struct {
         return std.math.clamp(scroll, lowest, highest);
     }
 
-    /// Where an arrow leaves its box: the calling line's right end, when the box is open
-    /// (kept within the code that's in view), or the header's.
-    fn arrowStart(self: *const GraphView, edge: Edge, code_font: *const kit.Font, origin_x: f32, origin_y: f32) struct { f32, f32 } {
+    /// Where an arrow leaves its box, in canvas points: the calling line's right end, when
+    /// the box is open (kept within the code that's in view), or the header's.
+    fn arrowStart(self: *const GraphView, edge: Edge, code_font: *const kit.Font) struct { f32, f32 } {
         const node = &self.nodes.items[edge.from];
         const line_height = code_font.line_height_in_points;
-        const x = origin_x + node.x + node.width;
-        const header_height = headerHeight(code_font);
-        const call_line = edge.call_line orelse return .{ x, origin_y + node.y + header_height / 2 };
-        if (!node.is_open) return .{ x, origin_y + node.y + header_height / 2 };
-        const code_top = origin_y + node.y + header_height + header_padding;
-        const code_bottom = code_top + @as(f32, @floatFromInt(node.visibleLineCount())) * line_height;
-        const line_middle = code_top + @as(f32, @floatFromInt(call_line)) * line_height - node.code_scroll + line_height / 2;
-        return .{ x, std.math.clamp(line_middle, code_top + line_height / 2, code_bottom - line_height / 2) };
+        const x = node.x + node.width;
+        const header_middle = node.y + headerHeight(code_font) / 2;
+        const call_line = edge.call_line orelse return .{ x, header_middle };
+        if (!node.is_open) return .{ x, header_middle };
+        const code = codeArea(node, code_font);
+        const line_middle = code.y + @as(f32, @floatFromInt(call_line)) * line_height - node.code_scroll + line_height / 2;
+        return .{ x, std.math.clamp(line_middle, code.y + line_height / 2, code.y + code.height - line_height / 2) };
     }
 
-    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, node: *const Node, index: usize, hovered: ?usize, origin_x: f32, origin_y: f32) void {
-        const box: kit.Rect = .{ .x = origin_x + node.x, .y = origin_y + node.y, .width = node.width, .height = node.height };
+    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *const Node, index: usize, hovered: ?usize) void {
+        const area = view.area;
+        const box = view.rect(node.x, node.y, node.width, node.height);
         if (box.x > area.x + area.width or box.y > area.y + area.height or box.x + box.width < area.x or box.y + box.height < area.y) return;
+        const zoom = view.zoom;
         renderer.drawRect(box, .{
             .fill_color = theme.graph_node_background,
-            .corner_radii = @splat(corner_radius),
+            .corner_radii = @splat(view.size(corner_radius)),
             .border_width = 1,
             .border_color = if (hovered == index) theme.graph_edge_lit else theme.graph_node_border,
         });
 
         // The header: a chevron, "Type.name", and the file on the right.
         const header_height = headerHeight(code_font);
-        const icon_size = kit.IconSize.small;
-        kit.drawIcon(renderer, if (node.is_open) .chevron_down else .chevron_right, box.x + side_padding - 2, box.y + @round((header_height - icon_size.points()) / 2), icon_size, theme.title_text);
-        var x = box.x + side_padding + icon_size.points() + 2;
-        const text_y = box.y + header_padding;
+        const icon_size = kit.IconSize.small.points();
+        kit.drawIconInPoints(renderer, if (node.is_open) .chevron_down else .chevron_right, view.x(node.x + side_padding - 2), view.y(node.y + (header_height - icon_size) / 2), view.size(icon_size), theme.title_text);
+        var x = node.x + side_padding + icon_size + 2;
+        const text_y = view.y(node.y + header_padding);
         if (node.function.type_name) |type_name| {
-            renderer.drawText(code_font, type_name, x, text_y, theme.syntax_type);
+            renderer.drawTextScaled(code_font, type_name, view.x(x), text_y, zoom, theme.syntax_type);
             x += code_font.measureLineWidth(type_name);
-            renderer.drawText(code_font, ".", x, text_y, theme.text);
+            renderer.drawTextScaled(code_font, ".", view.x(x), text_y, zoom, theme.text);
             x += code_font.measureLineWidth(".");
         }
-        renderer.drawText(code_font, node.function.name, x, text_y, theme.syntax_function_name);
-        const file_width = title_font.measureLineWidth(node.function.file);
-        const file_y = text_y + @round((code_font.line_height_in_points - title_font.line_height_in_points) / 2);
-        renderer.drawText(title_font, node.function.file, box.x + box.width - side_padding - file_width, file_y, theme.title_text);
+        renderer.drawTextScaled(code_font, node.function.name, view.x(x), text_y, zoom, theme.syntax_function_name);
+        const file_x = node.x + node.width - side_padding - title_font.measureLineWidth(node.function.file);
+        const file_y = node.y + header_padding + (code_font.line_height_in_points - title_font.line_height_in_points) / 2;
+        renderer.drawTextScaled(title_font, node.function.file, view.x(file_x), view.y(file_y), zoom, theme.title_text);
         if (!node.is_open) return;
 
         // The code: the function in colour, the lines around it greyed out, and the lines
         // making calls marked.
-        renderer.drawRect(.{ .x = box.x, .y = box.y + header_height, .width = box.width, .height = 1 }, .{ .fill_color = theme.graph_node_border });
+        renderer.drawRect(view.rect(node.x, node.y + header_height, node.width, 1 / zoom), .{ .fill_color = theme.graph_node_border });
         const line_height = code_font.line_height_in_points;
-        const code_area: kit.Rect = .{
-            .x = box.x + 1,
-            .y = box.y + header_height + header_padding,
-            .width = box.width - 2,
-            .height = @as(f32, @floatFromInt(node.visibleLineCount())) * line_height,
-        };
-        renderer.setClip(intersect(code_area, area));
+        const code = codeArea(node, code_font);
+        renderer.setClip(intersect(view.rect(code.x + 1, code.y, code.width - 2, code.height), area));
         defer renderer.setClip(area);
         const gutter = gutterWidth(node, code_font);
         const digit_width = code_font.measureLineWidth("0");
         const first_line: usize = @intFromFloat(@max(0, node.code_scroll / line_height));
         const last_line = @min(node.lineCount(), first_line + node.visibleLineCount() + 1);
         for (first_line..last_line) |line| {
-            const y = code_area.y + @as(f32, @floatFromInt(line)) * line_height - node.code_scroll;
+            const line_y = code.y + @as(f32, @floatFromInt(line)) * line_height - node.code_scroll;
             const is_in_function = line >= node.function.first_line and line <= node.function.last_line;
             if (self.callFrom(index, line)) |call| {
                 const is_lit = hovered != null and (hovered.? == index or hovered.? == call.to);
-                renderer.drawRect(.{ .x = code_area.x, .y = y, .width = code_area.width, .height = line_height }, .{ .fill_color = if (is_lit) theme.graph_call_line_lit else theme.graph_call_line });
+                renderer.drawRect(view.rect(code.x + 1, line_y, code.width - 2, line_height), .{ .fill_color = if (is_lit) theme.graph_call_line_lit else theme.graph_call_line });
             }
             var number_buffer: [24]u8 = undefined;
             const number = std.fmt.bufPrint(&number_buffer, "{d}", .{node.function.first_line_number + line}) catch "";
-            const number_right = box.x + side_padding + gutter - line_number_gap_columns * digit_width;
-            renderer.drawText(code_font, number, number_right - code_font.measureLineWidth(number), y, theme.line_number);
+            const number_right = node.x + side_padding + gutter - line_number_gap_columns * digit_width;
+            renderer.drawTextScaled(code_font, number, view.x(number_right - code_font.measureLineWidth(number)), view.y(line_y), zoom, theme.line_number);
             const text = node.lines.items[line];
-            const text_x = box.x + side_padding + gutter;
+            const text_x = view.x(node.x + side_padding + gutter);
             if (is_in_function) {
-                code_line.draw(renderer, code_font, code_line.kindsForLine(node.kinds, node.function.source, text), text, text_x, y, &.{}, theme.graph_call_line);
+                drawCodeLine(renderer, code_font, code_line.kindsForLine(node.kinds, node.function.source, text), text, text_x, view.y(line_y), zoom);
             } else {
-                renderer.drawText(code_font, text, text_x, y, theme.graph_context_text);
+                renderer.drawTextScaled(code_font, text, text_x, view.y(line_y), zoom, theme.graph_context_text);
             }
         }
     }
@@ -545,6 +648,20 @@ pub const GraphView = struct {
         return null;
     }
 };
+
+/// One line of code, syntax-coloured, at a zoom.
+fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, zoom: f32) void {
+    const colours = kinds orelse return renderer.drawTextScaled(font, text, x, y, zoom, theme.text);
+    // One piece of text per run of bytes with the same colour.
+    var run_start: usize = 0;
+    while (run_start < text.len) {
+        var run_end = run_start + 1;
+        while (run_end < text.len and colours[run_end] == colours[run_start]) run_end += 1;
+        const run_x = x + font.measureLineWidth(text[0..run_start]) * zoom;
+        renderer.drawTextScaled(font, text[run_start..run_end], run_x, y, zoom, text_view_colors.colorFor(colours[run_start]));
+        run_start = run_end;
+    }
+}
 
 /// How many spaces a line starts with.
 fn indentationOf(line: []const u8) usize {
@@ -560,20 +677,20 @@ fn intersect(a: kit.Rect, b: kit.Rect) kit.Rect {
 }
 
 /// An arrow from (start_x, start_y) to the left end of a box's header, through its
-/// waypoints: smooth S-curves between columns (each leaving and arriving level), level
-/// lines across the columns it skips, and an arrowhead at the end.
-fn drawArrow(renderer: *kit.Renderer, start_x: f32, start_y: f32, to: Node, waypoints: []const Waypoint, code_font: *const kit.Font, origin_x: f32, origin_y: f32, color: kit.Color) void {
-    var x = start_x;
-    var y = start_y;
+/// waypoints (all in canvas points): smooth S-curves between columns (each leaving and
+/// arriving level), level lines across the columns it skips, and an arrowhead at the end.
+fn drawArrow(renderer: *kit.Renderer, view: View, start_x: f32, start_y: f32, to: Node, waypoints: []const Waypoint, code_font: *const kit.Font, color: kit.Color) void {
+    var x = view.x(start_x);
+    var y = view.y(start_y);
     for (waypoints) |waypoint| {
-        const lane_y = origin_y + waypoint.y;
-        drawCurve(renderer, x, y, origin_x + waypoint.left_x, lane_y, color);
-        renderer.drawLine(origin_x + waypoint.left_x, lane_y, origin_x + waypoint.right_x, lane_y, edge_thickness, color);
-        x = origin_x + waypoint.right_x;
+        const lane_y = view.y(waypoint.y);
+        drawCurve(renderer, x, y, view.x(waypoint.left_x), lane_y, color);
+        renderer.drawLine(view.x(waypoint.left_x), lane_y, view.x(waypoint.right_x), lane_y, edge_thickness, color);
+        x = view.x(waypoint.right_x);
         y = lane_y;
     }
-    const tip_x = origin_x + to.x - 1; // the arrowhead's tip just touches the box
-    const tip_y = origin_y + to.y + GraphView.headerHeight(code_font) / 2;
+    const tip_x = view.x(to.x) - 1; // the arrowhead's tip just touches the box
+    const tip_y = view.y(to.y + GraphView.headerHeight(code_font) / 2);
     drawCurve(renderer, x, y, tip_x - arrow_length, tip_y, color);
     // The arrowhead: two strokes meeting at the tip, and the shaft between them.
     renderer.drawLine(tip_x - arrow_length, tip_y - arrow_half_width, tip_x, tip_y, edge_thickness, color);
@@ -581,9 +698,9 @@ fn drawArrow(renderer: *kit.Renderer, start_x: f32, start_y: f32, to: Node, wayp
     renderer.drawLine(tip_x - arrow_length, tip_y, tip_x, tip_y, edge_thickness, color);
 }
 
-/// An S-curve from one point to another, leaving and arriving level: a cubic Bézier,
-/// drawn as short straight pieces. Going backwards (right to left), it loops out
-/// further, so it still leaves and arrives the right way.
+/// An S-curve from one point to another (in screen points), leaving and arriving level: a
+/// cubic Bézier, drawn as short straight pieces. Going backwards (right to left), it loops
+/// out further, so it still leaves and arrives the right way.
 fn drawCurve(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: kit.Color) void {
     if (start_y == end_y and end_x >= start_x) return renderer.drawLine(start_x, start_y, end_x, end_y, edge_thickness, color);
     const pull = @max(@abs(end_x - start_x) / 2, 20);

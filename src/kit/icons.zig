@@ -41,7 +41,12 @@ const stroke_width = 2;
 
 /// Draws `icon` in a square of `size` points with its top-left corner at (x, y).
 pub fn drawIcon(renderer: *draw.Renderer, icon: Icon, x: f32, y: f32, size: Size, color: draw.Color) void {
-    const scale = size.points() / grid_size;
+    drawIconInPoints(renderer, icon, x, y, size.points(), color);
+}
+
+/// `drawIcon` at any size, for zoomed views (elsewhere, use the standard sizes).
+pub fn drawIconInPoints(renderer: *draw.Renderer, icon: Icon, x: f32, y: f32, size_in_points: f32, color: draw.Color) void {
+    const scale = size_in_points / grid_size;
     for (linesOf(icon)) |line| {
         renderer.drawLine(
             x + line[0] * scale,

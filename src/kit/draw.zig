@@ -384,6 +384,45 @@ pub const Renderer = struct {
         }
     }
 
+    /// One line of text at `scale` times its size, for zoomed views: the font's letters,
+    /// stretched. Away from scale 1 it's a little softer than `drawText` (the letters
+    /// aren't drawn for that size, or snapped to pixels).
+    pub fn drawTextScaled(self: *Renderer, font: *const Font, line: []const u8, x: f32, y: f32, scale: f32, color: Color) void {
+        if (scale == 1) return self.drawText(font, line, x, y, color);
+        const drawable = self.drawableArea();
+        if (y > drawable.y + drawable.height or y + font.line_height_in_points * scale < drawable.y) return;
+        // Font measurements are in pixels: this turns them into points at this scale.
+        const pixels_to_points = scale / font.pixels_per_point;
+        const baseline = y + font.ascent_in_points * scale;
+        var pen_x = x;
+        var previous_character: ?u8 = null;
+        for (line) |character| {
+            if (pen_x > drawable.x + drawable.width) break; // the rest is off the right edge
+            if (character == '\t') {
+                pen_x += font.tabWidthInPixels() * pixels_to_points;
+                previous_character = null;
+                continue;
+            }
+            const glyph = font.glyphFor(character) orelse continue;
+            if (previous_character) |previous| pen_x += font.kerningBetween(previous, character) * pixels_to_points;
+            previous_character = character;
+            if (glyph.size_in_pixels[0] > 0) {
+                const left = pen_x + glyph.offset_from_pen_in_pixels[0] * pixels_to_points;
+                const top = baseline + glyph.offset_from_pen_in_pixels[1] * pixels_to_points;
+                self.appendRect(font.atlas.texture, .{
+                    .bounds = .{ left, top, left + glyph.size_in_pixels[0] * pixels_to_points, top + glyph.size_in_pixels[1] * pixels_to_points },
+                    .fill_color = color,
+                    .border_color = .{ 0, 0, 0, 0 },
+                    .corner_radii = .{ 0, 0, 0, 0 },
+                    .border_width = 0,
+                    .edge_softness = 0,
+                    .texture_region = glyph.atlas_region,
+                });
+            }
+            pen_x += glyph.advance_in_pixels * pixels_to_points;
+        }
+    }
+
     /// Draws one line of text whose baseline (the line the letters sit on) is at `baseline_y_in_pixels`.
     /// Each letter is a small rect showing that letter's spot in the font's atlas.
     fn drawTextLine(self: *Renderer, font: *const Font, line: []const u8, start_x_in_pixels: f32, baseline_y_in_pixels: f32, color: Color) void {
