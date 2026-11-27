@@ -79,6 +79,23 @@ pub const TextView = struct {
         };
     }
 
+    /// A text view of `text` that isn't a file, like the minibuffer's input.
+    pub fn initWithText(allocator: std.mem.Allocator, text: []const u8, font: *const kit.Font) !TextView {
+        var buffer = try Buffer.initWithText(allocator, text);
+        errdefer buffer.deinit();
+        const cursor_marker = try buffer.addMarker(text.len);
+        const mark_marker = try buffer.addMarker(0);
+        return .{
+            .allocator = allocator,
+            .buffer = buffer,
+            .cursor_marker = cursor_marker,
+            .mark_marker = mark_marker,
+            .font = font,
+            .language = .plain,
+            .comment_prefix = "//",
+        };
+    }
+
     /// M-g g: jumps to a line (counting from 1), leaving the mark where you were so
     /// C-x C-x jumps back, and puts the line in the middle of the view.
     pub fn goToLine(self: *TextView, line_number: usize) void {
@@ -119,9 +136,22 @@ pub const TextView = struct {
         return self.buffer.markerPosition(self.cursor_marker);
     }
 
-    fn setCursor(self: *TextView, position: usize) void {
+    pub fn setCursor(self: *TextView, position: usize) void {
         self.buffer.setMarker(self.cursor_marker, position);
         self.cursor_moved = true;
+    }
+
+    /// Types `text` at the cursor, leaving the cursor after it.
+    pub fn insertAtCursor(self: *TextView, text: []const u8) !void {
+        try self.buffer.replace(self.cursor(), self.cursor(), text);
+        self.setCursor(self.cursor() + text.len);
+    }
+
+    /// Replaces all the text, leaving the cursor at the end and no region.
+    pub fn replaceAllText(self: *TextView, text: []const u8) !void {
+        try self.buffer.replace(0, self.buffer.length(), text);
+        self.setCursor(self.buffer.length());
+        self.deactivateMark();
     }
 
     /// The position after the character at `position`, stepping over a whole UTF-8 character.
@@ -1118,6 +1148,27 @@ pub const commands = struct {
         endSearch(text_view);
         text_view.setCursor(start_cursor);
     }
+};
+
+/// The text editing keys for a single line of text, like the minibuffer's input: the
+/// keymap below without the keys that only make sense for a whole file (new lines,
+/// moving between lines, paging, searching, saving, commenting).
+pub const single_line_keymap = single_line: {
+    const multi_line_only = [_]*const Command{
+        &commands.newline_and_indent,  &commands.newline,         &commands.indent,
+        &commands.next_line,           &commands.previous_line,   &commands.scroll_up,
+        &commands.scroll_down,         &commands.forward_paragraph, &commands.backward_paragraph,
+        &commands.recenter_top_bottom, &commands.goto_line,       &commands.comment_line,
+        &commands.save_buffer,         &commands.isearch_forward, &commands.isearch_backward,
+    };
+    var bindings: [keymap.len]command.Binding = undefined;
+    var count: usize = 0;
+    for (keymap) |binding| {
+        if (std.mem.indexOfScalar(*const Command, &multi_line_only, binding.command) != null) continue;
+        bindings[count] = binding;
+        count += 1;
+    }
+    break :single_line bindings[0..count].*;
 };
 
 pub const keymap = [_]command.Binding{

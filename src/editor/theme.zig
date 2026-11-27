@@ -18,6 +18,8 @@ pub const modeline_background = hex(0x272727);
 /// Behind the selected candidate in the minibuffer, the current line in dired, and the
 /// minibuffer's path when it names something that exists.
 pub const selection_background = hex(0x444444);
+/// Behind the row under the mouse in lists (dired, git status): fainter than the selection.
+pub const hover_background = kit.Color{ 1, 1, 1, 0.06 };
 pub const scrollbar = kit.Color{ 1, 1, 1, 0.18 };
 /// The scrollbar while you're dragging it.
 pub const scrollbar_dragging = kit.Color{ 1, 1, 1, 0.32 };
@@ -41,6 +43,7 @@ pub const warning = hex(0xccaa8f); // messages shown inside the minibuffer (Womb
 pub const annotation = hex(0x99968b); // the descriptions next to M-x's commands
 pub const match = blue; // the characters in a candidate that matched what you typed
 pub const region = hex(0x444444); // the text between the cursor and the mark (Wombat's region)
+pub const minibuffer_region = hex(0x606060); // the same in the minibuffer, brighter so it shows over the path's highlight
 pub const search_current_match = hex(0x5b98c2); // the match C-s is on
 pub const search_other_match = hex(0x384048); // every other match on screen (Wombat's lazy-highlight)
 pub const directory_name = blue; // directory names in dired

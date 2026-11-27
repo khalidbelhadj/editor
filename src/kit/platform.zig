@@ -250,7 +250,10 @@ pub const App = struct {
             if (event.type == c.SDL_EVENT_MOUSE_MOTION) {
                 self.mouse.x_in_points = event.motion.x;
                 self.mouse.y_in_points = event.motion.y;
+                self.mouse.is_in_window = true;
             }
+            if (event.type == c.SDL_EVENT_WINDOW_MOUSE_ENTER) self.mouse.is_in_window = true;
+            if (event.type == c.SDL_EVENT_WINDOW_MOUSE_LEAVE) self.mouse.is_in_window = false;
             if (event.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN and event.button.button == c.SDL_BUTTON_LEFT) {
                 self.mouse.x_in_points = event.button.x;
                 self.mouse.y_in_points = event.button.y;

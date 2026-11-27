@@ -21,6 +21,8 @@ const CursorLook = @import("editor.zig").CursorLook;
 const FileBrowser = @import("file_browser.zig").FileBrowser;
 const FileList = @import("file_list.zig").FileList;
 const CommandList = @import("command_list.zig").CommandList;
+const text_view_module = @import("text_view.zig");
+const TextView = text_view_module.TextView;
 const Prompt = @import("prompt.zig").Prompt;
 const command = @import("command.zig");
 const Command = command.Command;
@@ -96,6 +98,10 @@ pub const Action = union(enum) {
 pub const Minibuffer = struct {
     allocator: std.mem.Allocator,
     source: Source,
+    /// What's typed, as an ordinary one-line text buffer: while the minibuffer is open,
+    /// the text editing commands (C-a, M-f, C-k, C-SPC, C-y, C-/, ...) act on it.
+    input_view: TextView,
+    /// A copy of what's typed, for matching and drawing. Kept in step by `syncInput`.
     input_buffer: [max_input_length]u8 = undefined,
     input_length: usize = 0,
     /// Positions (in the source) of the candidates that match the input, best first.
@@ -107,9 +113,14 @@ pub const Minibuffer = struct {
     /// The first candidate shown, so the selection can move past the bottom of the list.
     first_visible_match: usize = 0,
 
-    /// Takes ownership of `source`.
-    pub fn open(allocator: std.mem.Allocator, source: Source) !Minibuffer {
-        var self: Minibuffer = .{ .allocator = allocator, .source = source };
+    /// Takes ownership of `source`. `font` is what the input is drawn (and measured) in.
+    pub fn open(allocator: std.mem.Allocator, source: Source, font: *const kit.Font) !Minibuffer {
+        var source_to_own = source;
+        const input_view = TextView.initWithText(allocator, "", font) catch |err| {
+            source_to_own.deinit();
+            return err;
+        };
+        var self: Minibuffer = .{ .allocator = allocator, .source = source_to_own, .input_view = input_view };
         errdefer self.deinit();
         try self.refilter();
         return self;
@@ -117,7 +128,24 @@ pub const Minibuffer = struct {
 
     pub fn deinit(self: *Minibuffer) void {
         self.matching_entry_indices.deinit(self.allocator);
+        self.input_view.deinit();
         self.source.deinit();
+    }
+
+    /// Call after any command: if what's typed changed (say, C-k or C-y on the input),
+    /// copies it and filters the list again. Line breaks (from yanking several lines)
+    /// become spaces, since the input is one line.
+    pub fn syncInput(self: *Minibuffer) !void {
+        const buffer = &self.input_view.buffer;
+        while (std.mem.indexOfScalar(u8, buffer.contiguousText(), '\n')) |line_break| {
+            try buffer.replace(line_break, line_break + 1, " ");
+        }
+        const text = buffer.contiguousText();
+        const length = @min(text.len, max_input_length);
+        if (std.mem.eql(u8, text[0..length], self.input())) return;
+        @memcpy(self.input_buffer[0..length], text[0..length]);
+        self.input_length = length;
+        try self.refilter();
     }
 
     /// Whether there's a list under the prompt (a plain question has none, and the
@@ -153,29 +181,26 @@ pub const Minibuffer = struct {
     // ---- Editing ----
 
     /// A printable character was typed. Sources can handle some themselves
-    /// (the file browser's "/" enters a directory); the rest are added to the input.
+    /// (the file browser's "/" enters a directory); the rest are typed at the cursor.
     pub fn typeCharacter(self: *Minibuffer, character: u8, home_path: []const u8) !void {
         const handled = switch (self.source) {
             .file_browser => |*browser| try browser.handleCharacter(self, character, home_path),
             .file_list, .command_list, .prompt => false,
         };
         if (handled or self.input_length == max_input_length) return;
-        self.input_buffer[self.input_length] = character;
-        self.input_length += 1;
-        try self.refilter();
+        try self.input_view.insertAtCursor(&.{character});
+        try self.syncInput();
     }
 
-    /// Backspace: deletes a character, or with nothing typed, lets the source decide
-    /// (the file browser goes up a directory).
-    pub fn deleteBackward(self: *Minibuffer) !void {
-        if (self.input_length > 0) {
-            self.input_length -= 1;
-            return self.refilter();
-        }
+    /// Backspace with nothing typed: the source decides (the file browser goes up a
+    /// directory). Returns false when there's text, so it's deleted as usual instead.
+    pub fn deleteBackwardFromEmpty(self: *Minibuffer) !bool {
+        if (self.input_length > 0) return false;
         switch (self.source) {
             .file_browser => |*browser| try browser.goUpDirectory(self),
             .file_list, .command_list, .prompt => {},
         }
+        return true;
     }
 
     /// Tab: fills in the selected candidate.
@@ -197,9 +222,11 @@ pub const Minibuffer = struct {
         };
     }
 
+    /// Replaces what's typed (the cursor goes to the end) and filters the list again.
     pub fn setInput(self: *Minibuffer, text: []const u8) !void {
-        const length = @min(text.len, max_input_length);
-        @memcpy(self.input_buffer[0..length], text[0..length]);
+        try self.input_view.replaceAllText(text[0..@min(text.len, max_input_length)]);
+        const length = self.input_view.buffer.length();
+        @memcpy(self.input_buffer[0..length], self.input_view.buffer.contiguousText());
         self.input_length = length;
         try self.refilter();
     }
@@ -330,8 +357,16 @@ pub const Minibuffer = struct {
         if (self.selected_match == null and self.promptIsSelectable()) {
             renderer.drawRect(.{ .x = path_x, .y = area.y, .width = cursor_x - path_x, .height = line_height }, .{ .fill_color = theme.selection_background });
         }
+        // The region (C-SPC, or Shift with a movement key), behind what's typed.
+        const typed = self.input();
+        if (self.input_view.activeRegion()) |region| {
+            const region_start = @min(region.start, typed.len);
+            const region_end = @min(region.end, typed.len);
+            const region_x = input_x + bold_font.measureLineWidth(typed[0..region_start]);
+            renderer.drawRect(.{ .x = region_x, .y = area.y, .width = bold_font.measureLineWidth(typed[region_start..region_end]), .height = line_height }, .{ .fill_color = theme.minibuffer_region });
+        }
         renderer.drawText(bold_font, path_text, path_x, area.y, theme.text);
-        renderer.drawText(bold_font, self.input(), input_x, area.y, theme.text);
+        renderer.drawText(bold_font, typed, input_x, area.y, theme.text);
 
         // A message (say, why Return didn't work) goes after the input, in brackets, until
         // the next key press. The echo area it would normally use is covered right now.
@@ -350,9 +385,16 @@ pub const Minibuffer = struct {
             renderer.drawText(font, bracketed, message_x, area.y, theme.warning);
         }
 
-        const cursor: kit.Rect = .{ .x = cursor_x, .y = area.y, .width = bold_character_width, .height = line_height };
+        // The cursor sits where it is in what's typed (not always at the end).
+        const cursor_index = @min(self.input_view.cursor(), typed.len);
+        const text_cursor_x = input_x + bold_font.measureLineWidth(typed[0..cursor_index]);
+        const cursor: kit.Rect = .{ .x = text_cursor_x, .y = area.y, .width = bold_character_width, .height = line_height };
         switch (cursor_look) {
-            .solid => renderer.drawRect(cursor, .{ .fill_color = theme.cursor }),
+            .solid => {
+                renderer.drawRect(cursor, .{ .fill_color = theme.cursor });
+                // The character under it shows through, like in the text view.
+                if (cursor_index < typed.len) renderer.drawText(bold_font, typed[cursor_index .. cursor_index + 1], text_cursor_x, area.y, theme.background);
+            },
             .outline => renderer.drawRect(cursor, .{
                 .fill_color = .{ 0, 0, 0, 0 },
                 .border_width = theme.cursor_outline_width,
@@ -463,7 +505,7 @@ pub const commands = struct {
     pub const next = Command{ .name = "minibuffer-next", .description = "Select the next candidate", .run = next_ };
     pub const previous = Command{ .name = "minibuffer-previous", .description = "Select the previous candidate (or the prompt)", .run = previous_ };
     pub const complete = Command{ .name = "minibuffer-complete", .description = "Fill in the selected candidate", .run = complete_ };
-    pub const delete_backward = Command{ .name = "minibuffer-delete-backward", .description = "Delete a character, or go up a directory", .run = deleteBackward };
+    pub const delete_backward = Command{ .name = "minibuffer-delete-backward", .description = "Delete a character (or the region), or go up a directory", .run = deleteBackward };
     pub const exit = Command{ .name = "exit-minibuffer", .description = "Choose the selection", .run = exit_ };
     pub const self_insert = Command{ .name = "minibuffer-self-insert", .description = "Type into the minibuffer", .run = selfInsert };
 
@@ -484,7 +526,10 @@ pub const commands = struct {
     }
 
     fn deleteBackward(context: *Context) !void {
-        try (minibuffer(context) orelse return).deleteBackward();
+        const open_minibuffer = minibuffer(context) orelse return;
+        if (try open_minibuffer.deleteBackwardFromEmpty()) return;
+        // Otherwise the usual DEL: the character before the cursor, or the region.
+        try text_view_module.commands.delete_backward_char.run(context);
     }
 
     fn selfInsert(context: *Context) !void {
@@ -523,6 +568,8 @@ pub const commands = struct {
     }
 };
 
+/// The minibuffer's own keys first, then the text editing keys for one line (C-a, C-e,
+/// M-f, M-b, C-k, M-d, C-w, M-w, C-y, C-SPC, C-/, ...), which act on what's typed.
 pub const keymap = [_]command.Binding{
     bind("C-n", &commands.next),
     bind("<down>", &commands.next),
@@ -531,4 +578,4 @@ pub const keymap = [_]command.Binding{
     bind("TAB", &commands.complete),
     bind("DEL", &commands.delete_backward),
     bind("RET", &commands.exit),
-};
+} ++ text_view_module.single_line_keymap;

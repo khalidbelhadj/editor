@@ -100,7 +100,7 @@ pub const commands = struct {
     /// Asks for a second C-x C-c before throwing away unsaved changes.
     fn quit_(context: *Context) !void {
         const editor = context.editor;
-        if (editor.focusedTextView()) |text_view| {
+        if (editor.mainTextView()) |text_view| {
             if (text_view.buffer.is_modified and context.previous_command != &quit) {
                 return editor.showMessage("{s} has unsaved changes: C-x C-c again to quit anyway", .{directory.lastPathComponent(text_view.path())});
             }
@@ -377,11 +377,14 @@ pub const Editor = struct {
             .shift_selected = options.shift_selected,
             .previous_command = self.last_command,
         };
-        const edit_count_before = if (self.focusedTextView()) |text_view| text_view.buffer.edit_count else 0;
+        const view_before = self.focusedTextView();
+        const edit_count_before = if (view_before) |text_view| text_view.buffer.edit_count else 0;
         to_run.run(&context) catch |err| switch (err) {
             error.UnsavedChanges => {}, // openPath already said so
             else => self.showError(err),
         };
+        // Any edit to what's typed in the minibuffer filters its list again.
+        if (self.minibuffer) |*open_minibuffer| open_minibuffer.syncInput() catch |err| self.showError(err);
         if (self.focusedTextView()) |text_view| {
             const text_commands = text_view_module.commands;
             const kind: @TypeOf(text_view.buffer.undo_log).CommandKind = if (to_run == &text_commands.self_insert)
@@ -392,7 +395,7 @@ pub const Editor = struct {
                 .other;
             text_view.buffer.undo_log.finishCommand(kind);
             // Any edit ends the highlighted region (the mark itself stays), like Emacs.
-            if (text_view.buffer.edit_count != edit_count_before) text_view.deactivateMark();
+            if (text_view == view_before and text_view.buffer.edit_count != edit_count_before) text_view.deactivateMark();
         }
         self.last_command = to_run;
     }
@@ -430,7 +433,15 @@ pub const Editor = struct {
         self.command_history.insert(self.allocator, 0, used) catch {};
     }
 
+    /// Where text commands act: what's typed in the minibuffer while it's open (like
+    /// Emacs, the minibuffer is a buffer too), otherwise the file in the main view.
     pub fn focusedTextView(self: *Editor) ?*TextView {
+        if (self.minibuffer) |*open_minibuffer| return &open_minibuffer.input_view;
+        return self.mainTextView();
+    }
+
+    /// The file in the main view, if it's showing one (even while the minibuffer is open).
+    pub fn mainTextView(self: *Editor) ?*TextView {
         return if (self.main_view == .text) &self.main_view.text else null;
     }
 
@@ -447,12 +458,12 @@ pub const Editor = struct {
     }
 
     pub fn openMinibuffer(self: *Editor, source: minibuffer_module.Source) !void {
-        self.minibuffer = try Minibuffer.open(self.allocator, source);
+        self.minibuffer = try Minibuffer.open(self.allocator, source, self.code_bold_font);
     }
 
     /// Swaps what the open minibuffer shows, without it sliding closed and open again.
     pub fn replaceMinibuffer(self: *Editor, source: minibuffer_module.Source) !void {
-        const new_minibuffer = try Minibuffer.open(self.allocator, source);
+        const new_minibuffer = try Minibuffer.open(self.allocator, source, self.code_bold_font);
         if (self.minibuffer) |*old| old.deinit();
         self.minibuffer = new_minibuffer;
     }
@@ -462,7 +473,7 @@ pub const Editor = struct {
     /// Refuses (with a message) while the open file has unsaved changes, since there's only
     /// one buffer for now and switching would lose them.
     pub fn openPath(self: *Editor, path: []const u8, name_to_select: ?[]const u8) !void {
-        if (self.focusedTextView()) |text_view| {
+        if (self.mainTextView()) |text_view| {
             if (text_view.buffer.is_modified) {
                 self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
                 return error.UnsavedChanges;
@@ -484,7 +495,7 @@ pub const Editor = struct {
     /// C-x g: shows the git status of the repository around the current directory
     /// (the one kept from before a diff, refreshed, if there is one).
     pub fn openStatus(self: *Editor) !void {
-        if (self.focusedTextView()) |text_view| {
+        if (self.mainTextView()) |text_view| {
             if (text_view.buffer.is_modified) {
                 return self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
             }

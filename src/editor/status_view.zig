@@ -250,7 +250,12 @@ pub const StatusView = struct {
                 .file => {
                     const id: FileId = .{ .section = row.section, .index = row.file_index };
                     const is_selected = if (selected) |current| current.section == id.section and current.index == id.index else false;
-                    if (is_selected) renderer.drawRect(.{ .x = area.x, .y = y, .width = area.width, .height = row.height }, .{ .fill_color = theme.selection_background });
+                    const row_rect: kit.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = row.height };
+                    if (is_selected) {
+                        renderer.drawRect(row_rect, .{ .fill_color = theme.selection_background });
+                    } else if (mouse.isOver(row_rect) and mouse.isOver(area) and !self.scrollbar.isDragging()) {
+                        renderer.drawRect(row_rect, .{ .fill_color = theme.hover_background });
+                    }
                     self.drawFileRow(renderer, id, left, right_edge, y);
                 },
             }

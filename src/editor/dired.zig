@@ -128,8 +128,11 @@ pub const Dired = struct {
             const entry = self.listing.entries[row_index];
             const row_y = content_top + first_row_top + @as(f32, @floatFromInt(row_index)) * line_height;
 
+            const row_rect: kit.Rect = .{ .x = area.x, .y = row_y, .width = area.width, .height = line_height };
             if (row_index == self.selected_index) {
-                renderer.drawRect(.{ .x = 0, .y = row_y, .width = area.width, .height = line_height }, .{ .fill_color = theme.selection_background });
+                renderer.drawRect(row_rect, .{ .fill_color = theme.selection_background });
+            } else if (mouse.isOver(row_rect) and mouse.isOver(area) and !self.scrollbar.isDragging()) {
+                renderer.drawRect(row_rect, .{ .fill_color = theme.hover_background });
             }
 
             draw_helpers.drawPermissions(renderer, font, left, row_y, entry);

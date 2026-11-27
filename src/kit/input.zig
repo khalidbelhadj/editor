@@ -37,6 +37,15 @@ pub const Mouse = struct {
     click_count: u8 = 0,
     /// Shift was held for the last press (Shift+click usually extends a selection).
     shift_held: bool = false,
+    /// The pointer is over the window (so things under it can show they're hovered).
+    is_in_window: bool = false,
+
+    /// Whether the pointer is over `rect` (and the window).
+    pub fn isOver(self: Mouse, rect: anytype) bool {
+        return self.is_in_window and
+            self.x_in_points >= rect.x and self.x_in_points < rect.x + rect.width and
+            self.y_in_points >= rect.y and self.y_in_points < rect.y + rect.height;
+    }
 };
 
 /// The mouse pointer's shape.
