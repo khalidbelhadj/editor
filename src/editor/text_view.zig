@@ -313,8 +313,8 @@ pub const TextView = struct {
         }
     }
 
-    /// After a folded line's text: "..." and how the fold ends (`}` or `};`), in a pill
-    /// a click opens.
+    /// After a folded line's text: "..." in a pill a click opens, then how the fold ends
+    /// (`}` or `};`).
     fn drawFoldMarker(self: *TextView, renderer: *kit.Renderer, row: usize, layout: RowLayout, text_left: f32, y: f32) void {
         const line = self.file.buffer.lineOf(layout.start);
         const is_last_row = row + 1 == self.rows.line_first_rows.items[line + 1];
@@ -323,16 +323,18 @@ pub const TextView = struct {
         // The last folded line, trimmed: how the fold ends.
         var last_line = line + 1;
         while (last_line + 2 < self.rows.line_first_rows.items.len and self.rows.line_first_rows.items[last_line + 1] == self.rows.line_first_rows.items[last_line + 2]) last_line += 1;
-        var ending_buffer: [64]u8 = undefined;
         const ending_text = std.mem.trim(u8, self.file.buffer.read(self.file.buffer.lineStart(last_line), self.file.buffer.lineEnd(last_line)) catch "", " \t\r");
         const ending = if (ending_text.len <= 12) ending_text else "";
-        const label = std.fmt.bufPrint(&ending_buffer, "... {s}", .{ending}) catch "...";
-        const trimmed_label = std.mem.trimEnd(u8, label, " ");
-        const padding = self.font.measureLineWidth(" ") / 2;
-        const x = text_left + layout.x_offsets[layout.text.len] + self.font.measureLineWidth(" ");
-        const rect: kit.Rect = .{ .x = x, .y = y + 1, .width = self.font.measureLineWidth(trimmed_label) + 2 * padding, .height = self.lineHeight() - 2 };
+        // `{ ... }`: the pill stands for the hidden lines, between the brackets either side
+        // of it, which are drawn as ordinary text.
+        const label = "...";
+        const space = self.font.measureLineWidth(" ");
+        const padding = space / 2;
+        const x = text_left + layout.x_offsets[layout.text.len] + space;
+        const rect: kit.Rect = .{ .x = x, .y = y + 1, .width = self.font.measureLineWidth(label) + 2 * padding, .height = self.lineHeight() - 2 };
         renderer.drawRect(rect, .{ .fill_color = theme.fold_marker_background, .corner_radii = kit.draw.allCornerRadii(4) });
-        renderer.drawText(self.font, trimmed_label, x + padding, y, theme.title_text);
+        renderer.drawText(self.font, label, x + padding, y, theme.title_text);
+        if (ending.len > 0) renderer.drawText(self.font, ending, rect.x + rect.width + space, y, theme.text);
         self.fold_markers.append(self.allocator, .{ .rect = rect, .line = line }) catch {};
     }
 
@@ -373,12 +375,9 @@ pub const TextView = struct {
         self.sticky_line_count = self.findStickyLines(&self.sticky_lines);
         if (self.sticky_line_count == 0) return;
         const line_height = self.lineHeight();
-        // Down to the first whole row under the pinned lines, so no half-hidden row
-        // peeks out between them.
-        var height = @as(f32, @floatFromInt(self.sticky_line_count)) * line_height;
-        const row_under = self.rowAt(self.scroll.offset_in_points + height);
-        const row_under_top = self.rowTop(row_under) - self.scroll.offset_in_points;
-        if (row_under_top < height) height = row_under_top + self.rowHeight(row_under);
+        // Always a row per pinned line: the text scrolls under them, like off the top of
+        // the view.
+        const height = @as(f32, @floatFromInt(self.sticky_line_count)) * line_height;
         const width = area.width - self.overlay_width;
         renderer.setClip(area);
         renderer.drawRect(.{ .x = area.x, .y = area.y, .width = width, .height = height }, .{ .fill_color = theme.background });
