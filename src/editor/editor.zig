@@ -1286,13 +1286,20 @@ pub const Editor = struct {
             if (is_dragged or (self.dragged_divider == null and self.pane_pressed == null and mouse.isOver(divider.grabRect()))) active_divider = divider;
         }
         if (active_divider) |divider| {
-            if (mouse.left_button_was_pressed) self.dragged_divider = divider.split_node;
+            // A double click evens out the two halves; a single click starts a drag.
+            const evens_out = mouse.left_button_was_pressed and mouse.click_count == 2;
+            if (evens_out) {
+                divider.split_node.split.ratio = 0.5;
+                self.dragged_divider = null;
+            } else if (mouse.left_button_was_pressed) {
+                self.dragged_divider = divider.split_node;
+            }
             const is_side_by_side = divider.split_node.split.direction == .side_by_side;
             app.setPointer(if (is_side_by_side) .resize_left_right else .resize_up_down);
-            if (self.dragged_divider != null) {
+            if (evens_out or self.dragged_divider != null) {
                 // Each half keeps room for a few columns, or a few lines and its modeline.
                 const minimum = if (is_side_by_side) 12 * font.measureLineWidth("m") else 3 * line_height + modeline_height;
-                divider.dragTo(if (is_side_by_side) mouse.x_in_points else mouse.y_in_points, minimum);
+                if (!evens_out) divider.dragTo(if (is_side_by_side) mouse.x_in_points else mouse.y_in_points, minimum);
                 placed.clearRetainingCapacity();
                 dividers.clearRetainingCapacity();
                 panes.place(self.layout, panes_area, &placed, &dividers, self.allocator) catch {};
