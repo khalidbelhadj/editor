@@ -185,6 +185,43 @@ pub const Index = struct {
         return self.calls.items[f.first_call..][0..f.call_count];
     }
 
+    /// The functions calling `function` (each once, leaving out the function itself), in
+    /// the order they're in the project: by file path, then by line. The caller frees it.
+    pub fn callersOf(self: *const Index, allocator: std.mem.Allocator, function: usize) ![]usize {
+        var found: std.ArrayList(usize) = .empty;
+        errdefer found.deinit(allocator);
+        for (0..self.functions.items.len) |caller| {
+            if (caller != function and self.makesCallTo(caller, function)) try found.append(allocator, caller);
+        }
+        std.mem.sort(usize, found.items, self, isEarlierInProject);
+        return found.toOwnedSlice(allocator);
+    }
+
+    /// How many functions call `function` (as `callersOf` would list them).
+    pub fn callerCount(self: *const Index, function: usize) usize {
+        var count: usize = 0;
+        for (0..self.functions.items.len) |caller| {
+            if (caller != function and self.makesCallTo(caller, function)) count += 1;
+        }
+        return count;
+    }
+
+    /// Whether `caller` makes a call that can be to `function`.
+    fn makesCallTo(self: *const Index, caller: usize, function: usize) bool {
+        for (self.callsOf(caller)) |call| {
+            if (std.mem.indexOfScalar(usize, call.targets, function) != null) return true;
+        }
+        return false;
+    }
+
+    fn isEarlierInProject(self: *const Index, a: usize, b: usize) bool {
+        const function_a = self.functions.items[a];
+        const function_b = self.functions.items[b];
+        const order = std.mem.order(u8, self.files.items[function_a.file].path, self.files.items[function_b.file].path);
+        if (order != .eq) return order == .lt;
+        return function_a.first_line < function_b.first_line;
+    }
+
     /// The function's type, if it's a method (null for one at a file's top level).
     pub fn typeNameOf(self: *const Index, function: usize) ?[]const u8 {
         const container = self.containers.items[self.functions.items[function].container];
@@ -812,4 +849,14 @@ test "indexing this project resolves its calls" {
     try std.testing.expectEqualStrings("replace", index.functions.items[replace].name);
     try std.testing.expect(index.findFunction("src/editor/buffer.zig", null, "adjustForEdit") != null);
     try std.testing.expect(index.findFunction("src/editor/buffer.zig", null, "replace") == null);
+
+    // Who calls a function: commands.insert calls Buffer.replace, in file order.
+    const callers = try index.callersOf(allocator, replace);
+    defer allocator.free(callers);
+    try std.testing.expectEqual(callers.len, index.callerCount(replace));
+    const insert = for (callers) |caller| {
+        if (std.mem.eql(u8, index.functions.items[caller].name, "insert")) break caller;
+    } else return error.CallerNotFound;
+    try std.testing.expectEqualStrings("commands", index.typeNameOf(insert).?);
+    for (callers[1..], callers[0 .. callers.len - 1]) |later, earlier| try std.testing.expect(index.isEarlierInProject(earlier, later));
 }

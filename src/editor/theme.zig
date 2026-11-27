@@ -37,6 +37,8 @@ pub const graph_call_line_lit = hex(0x333333);
 pub const graph_port = hex(0x6e6e6e);
 /// Selected boxes' borders, and the region dragged out with Shift to select them.
 pub const graph_selected_border = hex(0x7fa7d4);
+/// Over the graph while the ring of callers is out, so the ring stands out.
+pub const graph_ring_backdrop = kit.Color{ 0.07, 0.07, 0.07, 0.6 };
 pub const graph_region_fill = kit.Color{ 0.498, 0.655, 0.831, 0.08 }; // the border colour, faint
 /// The line between two panes.
 pub const pane_divider = hex(0x272727);
