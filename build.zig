@@ -17,6 +17,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     c_headers.addIncludePath(.{ .cwd_relative = sdl_include });
+    // tree-sitter's core library, fetched into deps/tree-sitter by scripts/fetch-tree-sitter.sh.
+    // Grammars aren't built in: they're installed at runtime (see src/editor/grammars.zig).
+    const tree_sitter = "deps/tree-sitter/lib";
+    c_headers.addIncludePath(b.path(tree_sitter ++ "/include"));
 
     // The reusable kit: window, GPU, drawing, animation. Apps import it as "kit".
     const kit = b.addModule("kit", .{
@@ -36,6 +40,13 @@ pub fn build(b: *std.Build) void {
     kit.addCSourceFile(.{
         .file = b.path("src/kit/vendor/stb_truetype.c"),
         .flags = &.{ "-O2", "-fno-sanitize=undefined" },
+    });
+    // tree-sitter's core, as one C file. Always optimized; it's not our code.
+    kit.addIncludePath(b.path(tree_sitter ++ "/include"));
+    kit.addIncludePath(b.path(tree_sitter ++ "/src"));
+    kit.addCSourceFile(.{
+        .file = b.path(tree_sitter ++ "/src/lib.c"),
+        .flags = &.{ "-O2", "-std=c11", "-fno-sanitize=undefined" },
     });
     // A little Objective-C for window tweaks SDL doesn't offer (like the custom title bar).
     kit.addCSourceFile(.{ .file = b.path("src/kit/macos/title_bar.m") });

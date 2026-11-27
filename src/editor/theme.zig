@@ -90,6 +90,9 @@ pub const lane_added = kit.Color{ 0.31, 0.56, 0.36, 0.9 };
 pub const lane_scrollbar_box = kit.Color{ 0.47, 0.47, 0.47, 0.3 }; // over the part on screen
 pub const lane_scrollbar_box_dragging = kit.Color{ 0.6, 0.6, 0.6, 0.45 };
 
+// The syntax tree panel (C-c t), a little darker than the file beside it.
+pub const tree_panel_background = hex(0x141414);
+
 // Search results: the bar naming each file.
 pub const results_header = hex(0x222222);
 

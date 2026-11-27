@@ -1,0 +1,381 @@
+//! tree-sitter grammars: one per language, installed when you ask for them rather than
+//! built into the editor, like Neovim's :TSInstall or Emacs's treesit-install-language-grammar.
+//!
+//! M-x install-grammar clones a grammar at a known version, compiles its parser into a
+//! shared library, and keeps it with its highlighting query:
+//!
+//!   ~/Library/Application Support/kit/grammars/zig/zig.dylib
+//!   ~/Library/Application Support/kit/grammars/zig/highlights.scm
+//!
+//! The editor loads an installed grammar the first time a file in its language opens.
+//! Until then, the hand-written highlighters (zig_highlight.zig, ...) are used.
+
+const std = @import("std");
+const kit = @import("kit");
+const c = kit.c;
+const syntax = @import("syntax.zig");
+const TokenKind = syntax.TokenKind;
+const Pattern = @import("pattern.zig").Pattern;
+
+/// A grammar the editor knows how to install.
+pub const Known = struct {
+    /// Also the name of its function: tree_sitter_<name>.
+    name: []const u8,
+    language: syntax.Language,
+    repository: []const u8,
+    /// A tag, so every install builds the same thing.
+    version: []const u8,
+    /// Highlighting patterns added after the grammar's own (later patterns win), to keep
+    /// the editor's colours where the grammar's query is less specific.
+    extra_highlights: []const u8 = "",
+};
+
+pub const known = [_]Known{
+    .{
+        .name = "zig",
+        .language = .zig,
+        .repository = "https://github.com/tree-sitter-grammars/tree-sitter-zig",
+        .version = "v1.1.2",
+        // The name after `const` / `var`, like `std` in `const std = ...`, as before.
+        .extra_highlights = "(variable_declaration (identifier) @variable.declaration)\n",
+    },
+    .{
+        .name = "bash",
+        .language = .shell,
+        .repository = "https://github.com/tree-sitter/tree-sitter-bash",
+        .version = "v0.25.1",
+    },
+};
+
+pub fn knownByName(name: []const u8) ?*const Known {
+    for (&known) |*grammar| {
+        if (std.mem.eql(u8, grammar.name, name)) return grammar;
+    }
+    return null;
+}
+
+fn knownForLanguage(language: syntax.Language) ?*const Known {
+    for (&known) |*grammar| {
+        if (grammar.language == language) return grammar;
+    }
+    return null;
+}
+
+// ---- Loaded grammars ----
+
+/// A text check on a pattern's captures, like (#eq? @x "_") or (#lua-match? @type "^[A-Z]").
+/// tree-sitter finds the matches; these checks are the editor's job.
+const Predicate = struct {
+    capture_id: u32,
+    kind: enum { equal, any_of, match },
+    negated: bool,
+    strings: []const []const u8,
+    pattern: ?Pattern = null,
+};
+
+/// An installed grammar, loaded: the language, and its highlighting query, compiled.
+pub const Grammar = struct {
+    language: *const c.TSLanguage,
+    query: *c.TSQuery,
+    /// What colour each of the query's captures (by id) is, or null to leave it alone.
+    capture_kinds: []?TokenKind,
+    /// Each pattern's text checks (by pattern index).
+    predicates: [][]Predicate,
+
+    /// Whether a match passes its pattern's text checks. `textOf` reads a node's text.
+    pub fn passes(self: *const Grammar, match: *const c.TSQueryMatch, context: anytype, comptime textOf: fn (@TypeOf(context), c.TSNode) []const u8) bool {
+        for (self.predicates[match.pattern_index]) |predicate| {
+            const captures = match.captures[0..match.capture_count];
+            for (captures) |capture| {
+                if (capture.index != predicate.capture_id) continue;
+                const text = textOf(context, capture.node);
+                const holds = switch (predicate.kind) {
+                    .equal => std.mem.eql(u8, text, predicate.strings[0]),
+                    .any_of => for (predicate.strings) |string| {
+                        if (std.mem.eql(u8, text, string)) break true;
+                    } else false,
+                    .match => if (predicate.pattern) |*pattern| pattern.find(text, 0) != null else true,
+                };
+                if (holds == predicate.negated) return false;
+            }
+        }
+        return true;
+    }
+};
+
+/// Loaded grammars, by language: loaded the first time they're asked for.
+pub const Registry = struct {
+    allocator: std.mem.Allocator,
+    /// Everything a loaded grammar keeps (its tables), freed with the registry.
+    arena: std.heap.ArenaAllocator,
+    /// ~/Library/Application Support/kit/grammars
+    directory: []const u8,
+    loaded: [known.len]?Grammar = @splat(null),
+    tried: [known.len]bool = @splat(false),
+
+    pub fn init(allocator: std.mem.Allocator, home_path: []const u8) !Registry {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const directory = try std.fmt.allocPrint(arena.allocator(), "{s}/Library/Application Support/kit/grammars", .{home_path});
+        return .{ .allocator = allocator, .arena = arena, .directory = directory };
+    }
+
+    pub fn deinit(self: *Registry) void {
+        for (&self.loaded) |*maybe_grammar| {
+            const grammar = maybe_grammar.* orelse continue;
+            for (grammar.predicates) |predicates| {
+                for (predicates) |*predicate| if (predicate.pattern) |*pattern| pattern.deinit();
+            }
+            c.ts_query_delete(grammar.query);
+        }
+        self.arena.deinit();
+    }
+
+    /// The grammar for `language`, if it's installed (loading it the first time).
+    pub fn forLanguage(self: *Registry, language: syntax.Language) ?*const Grammar {
+        const grammar = knownForLanguage(language) orelse return null;
+        const index = @as(usize, @intCast(@intFromPtr(grammar) - @intFromPtr(&known[0]))) / @sizeOf(Known);
+        if (!self.tried[index]) {
+            self.tried[index] = true;
+            self.loaded[index] = self.load(grammar) catch null;
+        }
+        return if (self.loaded[index]) |*loaded| loaded else null;
+    }
+
+    /// Forgets that a grammar wasn't there, so the next request tries again (after
+    /// installing it).
+    pub fn retry(self: *Registry, name: []const u8) void {
+        for (&known, 0..) |*grammar, index| {
+            if (std.mem.eql(u8, grammar.name, name) and self.loaded[index] == null) self.tried[index] = false;
+        }
+    }
+
+    pub fn grammarDirectory(self: *const Registry, buffer: []u8, name: []const u8) []const u8 {
+        return std.fmt.bufPrint(buffer, "{s}/{s}", .{ self.directory, name }) catch "";
+    }
+
+    fn load(self: *Registry, grammar: *const Known) !Grammar {
+        const memory = self.arena.allocator();
+        var directory_buffer: [1024]u8 = undefined;
+        const directory = self.grammarDirectory(&directory_buffer, grammar.name);
+
+        // The parser: a shared library with one function, tree_sitter_<name>.
+        const library_path = try std.fmt.allocPrintSentinel(memory, "{s}/{s}.dylib", .{ directory, grammar.name }, 0);
+        const handle = c.dlopen(library_path.ptr, c.RTLD_NOW | c.RTLD_LOCAL) orelse return error.GrammarNotInstalled;
+        const symbol_name = try std.fmt.allocPrintSentinel(memory, "tree_sitter_{s}", .{grammar.name}, 0);
+        const symbol = c.dlsym(handle, symbol_name.ptr) orelse return error.GrammarNotInstalled;
+        const languageFunction: *const fn () callconv(.c) ?*const c.TSLanguage = @ptrCast(@alignCast(symbol));
+        const language = languageFunction() orelse return error.GrammarNotInstalled;
+
+        // The highlighting query, with the editor's own patterns after it.
+        const query_path = try std.fmt.allocPrint(memory, "{s}/highlights.scm", .{directory});
+        const grammar_query = try readFile(memory, query_path);
+        const query_source = try std.mem.concat(memory, u8, &.{ grammar_query, "\n", grammar.extra_highlights });
+        var error_offset: u32 = 0;
+        var error_type: c.TSQueryError = c.TSQueryErrorNone;
+        const query = c.ts_query_new(language, query_source.ptr, @intCast(query_source.len), &error_offset, &error_type) orelse {
+            std.debug.print("{s} highlights.scm: query error {d} at byte {d}\n", .{ grammar.name, error_type, error_offset });
+            return error.InvalidQuery;
+        };
+
+        const capture_count = c.ts_query_capture_count(query);
+        const capture_kinds = try memory.alloc(?TokenKind, capture_count);
+        for (capture_kinds, 0..) |*kind, id| {
+            var length: u32 = 0;
+            const name = c.ts_query_capture_name_for_id(query, @intCast(id), &length);
+            kind.* = kindForCapture(name[0..length]);
+        }
+        return .{
+            .language = language,
+            .query = query,
+            .capture_kinds = capture_kinds,
+            .predicates = try readPredicates(memory, query),
+        };
+    }
+};
+
+/// What colour a highlighting capture gets. The names are the ones grammars share
+/// (Neovim's): "keyword.return" is a kind of "keyword", and so on.
+fn kindForCapture(name: []const u8) ?TokenKind {
+    const Rule = struct { prefix: []const u8, kind: ?TokenKind };
+    const rules = [_]Rule{
+        .{ .prefix = "variable.declaration", .kind = .variable_name },
+        // @import and @cImport stay the builtin colour, like the other @functions.
+        .{ .prefix = "keyword.import", .kind = .builtin },
+        .{ .prefix = "keyword", .kind = .keyword },
+        .{ .prefix = "type", .kind = .type },
+        .{ .prefix = "function.builtin", .kind = .builtin },
+        .{ .prefix = "function.call", .kind = .plain },
+        .{ .prefix = "function", .kind = .function_name },
+        .{ .prefix = "string", .kind = .string },
+        .{ .prefix = "character", .kind = .string },
+        .{ .prefix = "number", .kind = .number },
+        .{ .prefix = "boolean", .kind = .constant },
+        .{ .prefix = "constant", .kind = .constant }, // and constant.builtin; in shell, flags like -la
+        .{ .prefix = "property", .kind = .variable_name }, // shell variables, like $HOME
+        .{ .prefix = "comment", .kind = .comment },
+        // Everything else (variables, operators, punctuation, ...) is plain text, and
+        // markers that aren't colours (like @spell) are left alone.
+        .{ .prefix = "spell", .kind = null },
+    };
+    for (rules) |rule| {
+        if (std.mem.eql(u8, name, rule.prefix) or (std.mem.startsWith(u8, name, rule.prefix) and name.len > rule.prefix.len and name[rule.prefix.len] == '.')) return rule.kind;
+    }
+    return .plain;
+}
+
+/// Reads each pattern's predicates out of the query: a predicate is a run of steps (its
+/// name, then captures and strings) ending in a "done" step.
+fn readPredicates(allocator: std.mem.Allocator, query: *c.TSQuery) ![][]Predicate {
+    const pattern_count = c.ts_query_pattern_count(query);
+    const all = try allocator.alloc([]Predicate, pattern_count);
+    for (all, 0..) |*pattern_predicates, pattern_index| {
+        var step_count: u32 = 0;
+        const steps_pointer = c.ts_query_predicates_for_pattern(query, @intCast(pattern_index), &step_count);
+        const steps = if (step_count > 0) steps_pointer[0..step_count] else &[_]c.TSQueryPredicateStep{};
+        var predicates: std.ArrayList(Predicate) = .empty;
+        var start: usize = 0;
+        while (start < steps.len) {
+            var end = start;
+            while (end < steps.len and steps[end].type != c.TSQueryPredicateStepTypeDone) end += 1;
+            if (try readPredicate(allocator, query, steps[start..end])) |predicate| try predicates.append(allocator, predicate);
+            start = end + 1;
+        }
+        pattern_predicates.* = predicates.items;
+    }
+    return all;
+}
+
+fn readPredicate(allocator: std.mem.Allocator, query: *c.TSQuery, steps: []const c.TSQueryPredicateStep) !?Predicate {
+    if (steps.len < 3 or steps[0].type != c.TSQueryPredicateStepTypeString or steps[1].type != c.TSQueryPredicateStepTypeCapture) return null;
+    const name = stringValue(query, steps[0].value_id);
+    var strings: std.ArrayList([]const u8) = .empty;
+    for (steps[2..]) |step| {
+        if (step.type == c.TSQueryPredicateStepTypeString) try strings.append(allocator, stringValue(query, step.value_id));
+    }
+    if (strings.items.len == 0) return null;
+    const negated = std.mem.startsWith(u8, name, "not-");
+    const base = if (negated) name[4..] else name;
+    var predicate: Predicate = .{ .capture_id = steps[1].value_id, .kind = .equal, .negated = negated, .strings = strings.items };
+    if (std.mem.eql(u8, base, "eq?")) {
+        predicate.kind = .equal;
+    } else if (std.mem.eql(u8, base, "any-of?")) {
+        predicate.kind = .any_of;
+    } else if (std.mem.eql(u8, base, "match?") or std.mem.eql(u8, base, "lua-match?")) {
+        predicate.kind = .match;
+        // Lua patterns escape with % where regexes use \.
+        const source = try allocator.dupe(u8, strings.items[0]);
+        if (std.mem.eql(u8, base, "lua-match?")) std.mem.replaceScalar(u8, source, '%', '\\');
+        predicate.pattern = Pattern.compileExact(allocator, source) catch null;
+    } else {
+        return null; // like #set!, which isn't a check
+    }
+    return predicate;
+}
+
+fn stringValue(query: *c.TSQuery, id: u32) []const u8 {
+    var length: u32 = 0;
+    const value = c.ts_query_string_value_for_id(query, id, &length);
+    return value[0..length];
+}
+
+fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const path_z = try allocator.dupeZ(u8, path);
+    var length: usize = 0;
+    const data = c.SDL_LoadFile(path_z, &length) orelse return error.GrammarNotInstalled;
+    defer c.SDL_free(data);
+    return allocator.dupe(u8, @as([*]const u8, @ptrCast(data))[0..length]);
+}
+
+// ---- Installing ----
+
+/// Installing one grammar in the background (cloning and compiling take a while), so the
+/// editor stays responsive. The editor checks `isDone` each frame.
+pub const Installation = struct {
+    allocator: std.mem.Allocator,
+    thread: std.Thread,
+    grammar: *const Known,
+    done: std.atomic.Value(bool) = .init(false),
+    /// What went wrong, if anything (owned).
+    failure: ?[]u8 = null,
+
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, registry: *const Registry, grammar: *const Known) !*Installation {
+        const self = try allocator.create(Installation);
+        errdefer allocator.destroy(self);
+        self.* = .{ .allocator = allocator, .thread = undefined, .grammar = grammar };
+        var directory_buffer: [1024]u8 = undefined;
+        const directory = try allocator.dupe(u8, registry.grammarDirectory(&directory_buffer, grammar.name));
+        errdefer allocator.free(directory);
+        self.thread = try std.Thread.spawn(.{}, run, .{ self, io, directory });
+        return self;
+    }
+
+    pub fn isDone(self: *const Installation) bool {
+        return self.done.load(.acquire);
+    }
+
+    /// Call once it's done: waits for the thread and frees everything.
+    pub fn finish(self: *Installation) void {
+        self.thread.join();
+        if (self.failure) |failure| self.allocator.free(failure);
+        self.allocator.destroy(self);
+    }
+
+    /// The steps, as a shell script: clone the version, compile the parser (and the
+    /// grammar's own scanner, if it has one) into a shared library, keep the query.
+    const script =
+        \\set -e
+        \\directory="$1"; repository="$2"; version="$3"; name="$4"
+        \\mkdir -p "$directory"
+        \\rm -rf "$directory/source"
+        \\git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$version" "$repository" "$directory/source"
+        \\source="$directory/source/src"
+        \\# The files to compile, as the script's arguments, so paths with spaces stay whole
+        \\# ("Application Support").
+        \\set -- "$source/parser.c"
+        \\if [ -f "$source/scanner.c" ]; then set -- "$@" "$source/scanner.c"; fi
+        \\# Xcode's compiler and SDK when Xcode is installed: the standalone command line tools
+        \\# can be out of step with their own SDK (a linker that can't read it).
+        \\if [ -d /Applications/Xcode.app/Contents/Developer ]; then export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer; fi
+        \\compiler="$(xcrun --sdk macosx -f clang 2>/dev/null || echo cc)"
+        \\export SDKROOT="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+        \\"$compiler" -O2 -std=c11 -shared -fPIC -I "$source" "$@" -o "$directory/$name.dylib.new"
+        \\mv "$directory/$name.dylib.new" "$directory/$name.dylib"
+        \\cp "$directory/source/queries/highlights.scm" "$directory/highlights.scm"
+        \\rm -rf "$directory/source"
+    ;
+
+    fn run(self: *Installation, io: std.Io, directory: []u8) void {
+        defer self.allocator.free(directory);
+        defer self.done.store(true, .release);
+        const result = std.process.run(self.allocator, io, .{
+            .argv = &.{ "/bin/sh", "-c", script, "install-grammar", directory, self.grammar.repository, self.grammar.version, self.grammar.name },
+        }) catch |err| {
+            self.failure = std.fmt.allocPrint(self.allocator, "{s}", .{@errorName(err)}) catch null;
+            return;
+        };
+        defer self.allocator.free(result.stdout);
+        defer self.allocator.free(result.stderr);
+        const succeeded = switch (result.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!succeeded) {
+            // The last line git or the compiler printed says what went wrong.
+            const output = std.mem.trimEnd(u8, result.stderr, "\n");
+            const last_line = output[(std.mem.lastIndexOfScalar(u8, output, '\n') orelse 0)..];
+            self.failure = self.allocator.dupe(u8, std.mem.trim(u8, last_line, "\n ")) catch null;
+        }
+    }
+};
+
+test "capture names map to colours" {
+    try std.testing.expectEqual(TokenKind.keyword, kindForCapture("keyword.return").?);
+    try std.testing.expectEqual(TokenKind.keyword, kindForCapture("keyword").?);
+    try std.testing.expectEqual(TokenKind.function_name, kindForCapture("function").?);
+    try std.testing.expectEqual(TokenKind.plain, kindForCapture("function.call").?);
+    try std.testing.expectEqual(TokenKind.builtin, kindForCapture("function.builtin").?);
+    try std.testing.expectEqual(TokenKind.plain, kindForCapture("variable.member").?);
+    try std.testing.expectEqual(TokenKind.plain, kindForCapture("keywordish").?); // not "keyword."
+    try std.testing.expectEqual(@as(?TokenKind, null), kindForCapture("spell"));
+}

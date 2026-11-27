@@ -17,10 +17,20 @@ pub const Pattern = struct {
 
     /// Fails with `error.InvalidPattern` for a malformed regex (like an unclosed "(").
     pub fn compile(allocator: std.mem.Allocator, source: []const u8) !Pattern {
+        return compileWithCase(allocator, source, !hasUppercase(source));
+    }
+
+    /// Always case-sensitive (no smart case), for patterns written by programs rather
+    /// than typed, like a grammar's (#match? ...) checks.
+    pub fn compileExact(allocator: std.mem.Allocator, source: []const u8) !Pattern {
+        return compileWithCase(allocator, source, false);
+    }
+
+    fn compileWithCase(allocator: std.mem.Allocator, source: []const u8, ignore_case: bool) !Pattern {
         const source_z = try allocator.dupeZ(u8, source);
         defer allocator.free(source_z);
         var flags: c_int = c.REG_EXTENDED | c.REG_ENHANCED;
-        if (!hasUppercase(source)) flags |= c.REG_ICASE;
+        if (ignore_case) flags |= c.REG_ICASE;
         var self: Pattern = undefined;
         if (c.regcomp(&self.regex, source_z.ptr, flags) != 0) return error.InvalidPattern;
         return self;

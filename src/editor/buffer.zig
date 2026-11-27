@@ -20,6 +20,19 @@ pub fn adjustForEdit(position: usize, start: usize, end: usize, inserted_length:
     return start + inserted_length;
 }
 
+pub const Point = struct { row: usize, column: usize };
+
+/// One edit, as a syntax tree needs to hear about it: bytes [start, old_end) became
+/// [start, new_end), with each position's row and column.
+pub const SyntaxEdit = struct {
+    start_byte: usize,
+    old_end_byte: usize,
+    new_end_byte: usize,
+    start_point: Point,
+    old_end_point: Point,
+    new_end_point: Point,
+};
+
 pub const Buffer = struct {
     allocator: std.mem.Allocator,
     text: GapBuffer,
@@ -37,6 +50,10 @@ pub const Buffer = struct {
     /// Every marker's position, indexed by the Marker's number. `replace` keeps them all
     /// in step with the text.
     marker_positions: std.ArrayList(usize) = .empty,
+    /// Edits since the syntax tree last caught up, recorded while `records_syntax_edits`
+    /// is set (a file with a syntax tree). The tree applies and clears them.
+    syntax_edits: std.ArrayList(SyntaxEdit) = .empty,
+    records_syntax_edits: bool = false,
 
     pub fn initWithText(allocator: std.mem.Allocator, text: []const u8) !Buffer {
         var self: Buffer = .{ .allocator = allocator, .text = try GapBuffer.initWithText(allocator, text) };
@@ -66,6 +83,7 @@ pub const Buffer = struct {
         self.undo_log.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
         self.marker_positions.deinit(self.allocator);
+        self.syntax_edits.deinit(self.allocator);
         if (self.file_path) |path| self.allocator.free(path);
     }
 
@@ -141,12 +159,30 @@ pub const Buffer = struct {
         std.debug.assert(start <= end and end <= self.length());
         const removed = try self.read(start, end);
         try self.undo_log.record(self.allocator, start, removed, new_text);
+        // Where the edit was, in the rows and columns the syntax tree wants, before the
+        // line index changes (the old end's position is gone after).
+        const start_point = self.pointOf(start);
+        const old_end_point = self.pointOf(end);
         try self.updateLineStarts(start, end, new_text);
+        if (self.records_syntax_edits) try self.syntax_edits.append(self.allocator, .{
+            .start_byte = start,
+            .old_end_byte = end,
+            .new_end_byte = start + new_text.len,
+            .start_point = start_point,
+            .old_end_point = old_end_point,
+            .new_end_point = self.pointOf(start + new_text.len),
+        });
         self.text.delete(start, end);
         try self.text.insert(self.allocator, start, new_text);
         for (self.marker_positions.items) |*position| position.* = adjustForEdit(position.*, start, end, new_text.len);
         self.is_modified = true;
         self.edit_count += 1;
+    }
+
+    /// A position as a row and a column (both counting from 0, the column in bytes).
+    pub fn pointOf(self: *const Buffer, position: usize) Point {
+        const row = self.lineOf(position);
+        return .{ .row = row, .column = position - self.lineStart(row) };
     }
 
     /// Removes the line starts inside the replaced range, adds one after each line break in

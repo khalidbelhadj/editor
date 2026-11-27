@@ -43,6 +43,7 @@ const results_view_module = @import("results_view.zig");
 const ResultsView = results_view_module.ResultsView;
 const Prompt = @import("prompt.zig").Prompt;
 const buffer_list = @import("buffer_list.zig");
+const grammars = @import("grammars.zig");
 const git = @import("git.zig");
 const minimap = @import("minimap.zig");
 const Buffer = @import("buffer.zig").Buffer;
@@ -53,6 +54,7 @@ pub const commands = struct {
     pub const find_file_in_directory = Command{ .name = "find-file-in-directory", .description = "Pick a directory, then fuzzy-find any file under it", .run = findFileInDirectory };
     pub const keyboard_quit = Command{ .name = "keyboard-quit", .description = "Cancel what's in progress", .run = keyboardQuit };
     pub const quit = Command{ .name = "save-buffers-kill-terminal", .description = "Quit the editor", .run = quit_ };
+    pub const install_grammar = Command{ .name = "install-grammar", .description = "Download and build a language's tree-sitter grammar", .run = installGrammar_ };
     pub const switch_to_buffer = Command{ .name = "switch-to-buffer", .description = "Show another open buffer", .run = switchToBuffer_ };
     pub const kill_buffer = Command{ .name = "kill-buffer", .description = "Close this buffer", .run = killBuffer };
     pub const project_search = Command{ .name = "project-search", .description = "Search every file in the project for a regex", .run = projectSearch };
@@ -70,6 +72,13 @@ pub const commands = struct {
         const available, const keymaps = editor.commandsForMainView();
         const list = try CommandList.init(editor.allocator, available, keymaps, editor.command_history.items);
         try editor.openMinibuffer(.{ .command_list = list });
+    }
+
+    /// M-x install-grammar: asks which language, then installs its grammar in the background.
+    fn installGrammar_(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        try editor.openMinibuffer(.{ .prompt = .{ .question = .install_grammar } });
     }
 
     /// C-x b: the open buffers, files first, then everything else.
@@ -294,6 +303,10 @@ pub const Editor = struct {
     /// Shown as "~" in paths. Empty if $HOME isn't set.
     home_path: []const u8,
 
+    /// tree-sitter grammars, loaded when a file in their language first opens.
+    grammar_registry: *grammars.Registry,
+    /// A grammar being installed in the background, if any.
+    grammar_installation: ?*grammars.Installation = null,
     /// Every open buffer, most recently shown first: the first is the one on screen.
     /// Opening something you already have open shows its buffer again, as you left it.
     buffers: std.ArrayList(*OpenBuffer) = .empty,
@@ -356,7 +369,12 @@ pub const Editor = struct {
     fn initShowing(allocator: std.mem.Allocator, io: std.Io, fonts: Fonts, first_view: MainView) !Editor {
         var view = first_view;
         errdefer view.deinit();
+        const home_path = if (c.getenv("HOME")) |home| std.mem.span(home) else "";
+        const grammar_registry = try allocator.create(grammars.Registry);
+        errdefer allocator.destroy(grammar_registry);
+        grammar_registry.* = try grammars.Registry.init(allocator, home_path);
         var editor: Editor = .{
+            .grammar_registry = grammar_registry,
             .allocator = allocator,
             .io = io,
             .code_font = fonts.code,
@@ -378,6 +396,10 @@ pub const Editor = struct {
             self.allocator.destroy(open_buffer);
         }
         self.buffers.deinit(self.allocator);
+        // After the buffers: their syntax trees use the grammars.
+        if (self.grammar_installation) |installation| installation.finish();
+        self.grammar_registry.deinit();
+        self.allocator.destroy(self.grammar_registry);
         self.kill_ring.deinit();
         self.command_history.deinit(self.allocator);
     }
@@ -389,6 +411,7 @@ pub const Editor = struct {
         self.seconds_since_last_key_press += app.seconds_since_last_frame;
         if (app.inputEvents().len > 0) self.seconds_since_last_key_press = 0;
         self.handleInput(app.inputEvents());
+        self.checkGrammarInstallation();
         self.draw(renderer, app);
         return !self.should_quit;
     }
@@ -608,7 +631,10 @@ pub const Editor = struct {
         errdefer self.allocator.destroy(open_buffer);
         open_buffer.* = .{ .view = owned_view };
         try self.buffers.insert(self.allocator, 0, open_buffer);
-        if (view == .text) self.closeOldFiles();
+        if (open_buffer.view == .text) {
+            self.useInstalledGrammar(&open_buffer.view.text);
+            self.closeOldFiles();
+        }
     }
 
     /// Shows the buffer at `index` (moving it to the front). The git status is read again
@@ -701,6 +727,44 @@ pub const Editor = struct {
         const shown = self.buffers.orderedRemove(0);
         self.buffers.append(self.allocator, shown) catch unreachable; // it had room
         if (self.buffers.items[0].view == .status) self.buffers.items[0].view.status.refresh() catch {};
+    }
+
+    /// Gives a file a syntax tree, if its language's grammar is installed.
+    fn useInstalledGrammar(self: *Editor, text_view: *TextView) void {
+        if (self.grammar_registry.forLanguage(text_view.language)) |grammar| text_view.useGrammar(grammar);
+    }
+
+    /// M-x install-grammar's answer: starts downloading and building the grammar.
+    pub fn installGrammar(self: *Editor, name: []const u8) void {
+        if (self.grammar_installation != null) return self.showMessage("Already installing a grammar", .{});
+        const grammar = grammars.knownByName(name) orelse return self.showMessage("No grammar called {s}", .{name});
+        self.grammar_installation = grammars.Installation.start(self.allocator, self.io, self.grammar_registry, grammar) catch |err| {
+            return self.showError(err);
+        };
+        self.showMessage("Installing the {s} grammar...", .{grammar.name});
+    }
+
+    /// Each frame: when a grammar has finished installing, say so, and give the open files
+    /// in its language their syntax trees.
+    fn checkGrammarInstallation(self: *Editor) void {
+        const installation = self.grammar_installation orelse return;
+        if (!installation.isDone()) return;
+        const grammar = installation.grammar;
+        if (installation.failure) |failure| {
+            self.showMessage("Couldn't install the {s} grammar: {s}", .{ grammar.name, failure });
+        } else {
+            self.grammar_registry.retry(grammar.name);
+            for (self.buffers.items) |open_buffer| {
+                if (open_buffer.view == .text) self.useInstalledGrammar(&open_buffer.view.text);
+            }
+            if (self.grammar_registry.forLanguage(grammar.language) != null) {
+                self.showMessage("Installed the {s} grammar", .{grammar.name});
+            } else {
+                self.showMessage("Installed the {s} grammar, but it didn't load", .{grammar.name});
+            }
+        }
+        installation.finish();
+        self.grammar_installation = null;
     }
 
     /// C-x b's choice: show that buffer.
@@ -857,6 +921,8 @@ pub const Editor = struct {
         const relative_path = status_view.file(request.item).path;
         const absolute_path = try directory.joinPath(allocator, root, relative_path);
         defer allocator.free(absolute_path);
+        // An untracked file is all new: its diff would just be the file, so open the file.
+        if (request.item.section == .untracked) return self.openPath(absolute_path, null);
 
         const head_spec = try std.fmt.allocPrint(allocator, "HEAD:{s}", .{relative_path});
         defer allocator.free(head_spec);
@@ -945,6 +1011,16 @@ pub const Editor = struct {
         text_view.goToLine(line.number);
         const column = if (line.matches.len > 0) line.matches[0].start else 0;
         text_view.setCursor(@min(text_view.cursor() + column, text_view.buffer.lineEnd(line.number -| 1)));
+    }
+
+    /// Opens a file (its buffer, if it's open) with the cursor at the start of
+    /// `line_number` (counting from 1), say from a diff.
+    pub fn openFileAtLine(self: *Editor, path: []const u8, line_number: usize) !void {
+        if (!directory.exists(path)) return self.showMessage("{s} isn't there any more", .{directory.lastPathComponent(path)});
+        try self.openPath(path, null);
+        const text_view = self.mainTextView() orelse return;
+        text_view.visible_height_in_points = self.main_area_height;
+        text_view.goToLine(line_number);
     }
 
     /// `git show <spec>`: a file as it is in a commit or staged. Empty if it isn't there
@@ -1057,22 +1133,40 @@ pub const Editor = struct {
         switch (self.shownView().*) {
             // While the minibuffer has focus, the text cursor is an outline, like Emacs.
             .text => |*text_view| {
-                // The minimap lies over the right edge, in place of the scrollbar, when
-                // there's room for it. It gets the mouse before the text.
-                const shows_minimap = self.show_minimap and main_area.width > 4 * theme.minimap_width;
-                const minimap_area: kit.Rect = .{ .x = main_area.x + main_area.width - theme.minimap_width, .y = main_area.y, .width = theme.minimap_width, .height = main_area.height };
+                // With the tree panel open, it takes the right part of the window.
+                var text_area = main_area;
+                var panel_area: ?kit.Rect = null;
+                if (text_view.tree_panel != null and text_view.syntax_tree != null) {
+                    const panel_width = @round(main_area.width * 0.38);
+                    text_area.width -= panel_width;
+                    panel_area = .{ .x = text_area.x + text_area.width + 1, .y = main_area.y, .width = panel_width - 1, .height = main_area.height };
+                }
+                // The minimap lies over the text's right edge, in place of the scrollbar,
+                // when there's room for it. It gets the mouse before the text.
+                const shows_minimap = self.show_minimap and text_area.width > 4 * theme.minimap_width;
+                const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
                 text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
                 if (shows_minimap) {
                     const column = text_view.minimapColumn(self.minimap_font);
                     if (self.text_minimap.handleMouse(minimap_area, &column, app.mouse)) |line| text_view.centerOnLine(line);
                 }
-                const clicked = text_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, if (self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused));
+                // The wheel scrolls whichever side the mouse is over.
+                const text_scroll = if (panel_area != null and app.mouse.isOver(panel_area.?)) 0 else app.scroll_delta_y_in_points;
+                renderer.setClip(text_area);
+                const clicked = text_view.draw(renderer, text_area, text_scroll, app.seconds_since_last_frame, app.mouse, if (self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused));
+                renderer.setClip(null);
                 if (clicked) self.afterClick();
                 if (shows_minimap) {
                     const column = text_view.minimapColumn(self.minimap_font);
                     minimap.draw(renderer, minimap_area, &column, self.text_minimap.isDragging());
                 }
-                app.setPointer(if (text_view.wantsTextPointer(app.mouse, main_area)) .text else .arrow);
+                if (panel_area) |area| {
+                    renderer.drawRect(.{ .x = area.x - 1, .y = area.y, .width = 1, .height = area.height }, .{ .fill_color = theme.diff_divider });
+                    if (text_view.tree_panel.?.draw(renderer, area, self.code_font, &text_view.syntax_tree.?, &text_view.buffer, text_view.cursor(), app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse)) |position| {
+                        text_view.setCursor(position);
+                    }
+                }
+                app.setPointer(if (text_view.wantsTextPointer(app.mouse, text_area)) .text else .arrow);
             },
             .diff => |*diff_view| {
                 diff_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, self.home_path);

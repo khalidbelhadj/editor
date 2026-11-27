@@ -14,5 +14,6 @@ test {
     _ = @import("line_search.zig");
     _ = @import("project_search.zig");
     _ = @import("buffer_list.zig");
+    _ = @import("grammars.zig");
     _ = @import("status_view.zig");
 }

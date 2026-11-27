@@ -9,6 +9,9 @@ const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
 const pattern_module = @import("pattern.zig");
 const LineSearch = @import("line_search.zig").LineSearch;
+const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
+const grammars = @import("grammars.zig");
+const TreePanel = @import("tree_panel.zig").TreePanel;
 const directory = @import("directory.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const buffer_module = @import("buffer.zig");
@@ -55,6 +58,11 @@ pub const TextView = struct {
     visible_height_in_points: f32 = 0,
     /// Which language to highlight the file as (from its extension).
     language: syntax.Language,
+    /// The file's syntax tree, when its language's grammar is installed (see
+    /// grammars.zig). It colours the file; without one, the hand-written highlighter does.
+    syntax_tree: ?SyntaxTree = null,
+    /// The syntax tree, shown in a panel beside the file (C-c t), when it's open.
+    tree_panel: ?TreePanel = null,
     /// What starts a line comment in this file's language, for M-;.
     comment_prefix: []const u8,
     /// Where C-l put the cursor's line last time: it cycles middle, top, bottom.
@@ -125,7 +133,17 @@ pub const TextView = struct {
         self.cursor_moved = false; // this scroll is deliberate; don't override it
     }
 
+    /// Starts keeping a syntax tree with `grammar`, which then colours the file.
+    pub fn useGrammar(self: *TextView, grammar: *const grammars.Grammar) void {
+        if (self.syntax_tree != null) return;
+        self.syntax_tree = SyntaxTree.init(self.allocator, grammar) catch return;
+        self.buffer.records_syntax_edits = true;
+        self.buffer.syntax_edits.clearRetainingCapacity();
+    }
+
     pub fn deinit(self: *TextView) void {
+        if (self.tree_panel) |*panel| panel.deinit();
+        if (self.syntax_tree) |*tree| tree.deinit();
         self.buffer.deinit();
         self.layout_text.deinit(self.allocator);
         self.layout_x_offsets.deinit(self.allocator);
@@ -376,14 +394,30 @@ pub const TextView = struct {
         const first_row = self.rowAt(offset);
         const last_row = self.rowAt(offset + area.height);
         const region = self.activeRegion();
+        // With a syntax tree: bring it up to date, then the colour of every byte on screen.
+        var visible_kinds: []const syntax.TokenKind = &.{};
+        var kinds_start: usize = 0;
+        if (self.syntax_tree) |*tree| {
+            tree.update(&self.buffer);
+            kinds_start = self.rowRange(first_row).start;
+            visible_kinds = tree.highlight(&self.buffer, kinds_start, self.rowRange(last_row).end);
+        }
         for (first_row..last_row + 1) |row| {
             const layout = self.layoutRow(row) catch continue;
             const row_y = area.y + self.rowTop(row) - offset;
             const row_height = self.rowHeight(row);
+            // With the tree panel open: the node the cursor is in, faintly.
+            if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
+                drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, row_y, row_height, area, theme.hover_background);
+            };
             if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, row_y, row_height, area);
             if (self.search != null) self.drawSearchMatches(renderer, layout, row_y, row_height);
             if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, row_y, row_height);
-            drawHighlightedRow(renderer, self.font, self.language, layout, theme.side_padding, row_y);
+            if (visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len) {
+                drawRowWithKinds(renderer, self.font, layout, visible_kinds[layout.start - kinds_start ..][0..layout.text.len], theme.side_padding, row_y);
+            } else {
+                drawHighlightedRow(renderer, self.font, self.language, layout, theme.side_padding, row_y);
+            }
         }
 
         self.drawCursor(renderer, area, cursor_look);
@@ -620,12 +654,18 @@ pub const SearchPreview = struct {
 /// The region's background on one row. A row whose line break is in the region is
 /// highlighted to the window's edge, like Emacs.
 fn drawRegionOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, y: f32, row_height: f32, area: kit.Rect) void {
+    drawRangeOnRow(renderer, region, layout, row_end, y, row_height, area, theme.region);
+}
+
+/// A background behind the part of `range` on this row (to the window's edge when the
+/// range carries on past the end of the line).
+fn drawRangeOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, y: f32, row_height: f32, area: kit.Rect, color: kit.Color) void {
     if (region.end <= layout.start or region.start > row_end or region.start == region.end) return;
     const left = theme.side_padding + layout.xOf(@max(region.start, layout.start));
     const includes_line_break = region.end > row_end;
     const right = if (includes_line_break) area.x + area.width else theme.side_padding + layout.xOf(@min(region.end, row_end));
     if (right <= left) return;
-    renderer.drawRect(.{ .x = left, .y = y, .width = right - left, .height = row_height }, .{ .fill_color = theme.region });
+    renderer.drawRect(.{ .x = left, .y = y, .width = right - left, .height = row_height }, .{ .fill_color = color });
 }
 
 pub const Search = struct {
@@ -682,6 +722,7 @@ pub const commands = struct {
     pub const yank = Command{ .name = "yank", .description = "Paste the last cut or copy", .run = yankCommand };
     pub const save_buffer = Command{ .name = "save-buffer", .description = "Save the file", .run = saveBuffer };
     pub const undo = Command{ .name = "undo", .description = "Undo the last change (again to keep going)", .run = undoCommand };
+    pub const treesit_explore = Command{ .name = "treesit-explore", .description = "Show the file's syntax tree beside it, following the cursor", .run = treesitExplore };
     pub const swiper = Command{ .name = "swiper", .description = "Search the file's lines (a regex), jumping between matches", .run = swiperCommand };
     pub const swiper_thing_at_point = Command{ .name = "swiper-thing-at-point", .description = "Search the file for the word under the cursor", .run = swiperThingAtPoint };
     pub const isearch_forward = Command{ .name = "isearch-forward", .description = "Search forward as you type", .run = isearchForward };
@@ -1129,6 +1170,20 @@ pub const commands = struct {
 
     // ---- Incremental search ----
 
+    /// C-c t: shows or hides the syntax tree panel.
+    fn treesitExplore(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        if (text_view.tree_panel) |*panel| {
+            panel.deinit();
+            text_view.tree_panel = null;
+            return;
+        }
+        if (text_view.syntax_tree == null) {
+            return context.editor.showMessage("No syntax tree for this file: M-x install-grammar first", .{});
+        }
+        text_view.tree_panel = TreePanel.init(text_view.allocator);
+    }
+
     /// C-s: the line search, starting from the selected text when there's a region.
     fn swiperCommand(context: *Context) !void {
         const text_view = view(context) orelse return;
@@ -1324,6 +1379,7 @@ pub const keymap = [_]command.Binding{
     bind("C-s", &commands.swiper),
     bind("C-r", &commands.swiper),
     bind("M-s .", &commands.swiper_thing_at_point),
+    bind("C-c t", &commands.treesit_explore),
 };
 
 /// While searching. Keys not here (except typed characters) end the search, then do
@@ -1374,7 +1430,7 @@ fn indentationLength(text: []const u8) usize {
 fn commentPrefixFor(file_path: []const u8) []const u8 {
     const Language = struct { extensions: []const []const u8, prefix: []const u8 };
     const languages = [_]Language{
-        .{ .extensions = &.{ ".py", ".sh", ".rb", ".toml", ".yaml", ".yml", ".nix", "Makefile" }, .prefix = "#" },
+        .{ .extensions = &.{ ".py", ".sh", ".bash", ".zsh", ".bashrc", ".zshrc", ".profile", ".rb", ".toml", ".yaml", ".yml", ".nix", "Makefile" }, .prefix = "#" },
         .{ .extensions = &.{ ".el", ".lisp", ".clj", ".scm" }, .prefix = ";;" },
         .{ .extensions = &.{ ".lua", ".sql", ".hs" }, .prefix = "--" },
     };
@@ -1463,6 +1519,18 @@ pub fn drawHighlightedRow(renderer: *kit.Renderer, font: *const kit.Font, langua
     var tokenizer: syntax.LineTokenizer = .init(language, layout.text);
     while (tokenizer.next()) |token| : (offset += token.text.len) {
         renderer.drawText(font, token.text, x + layout.x_offsets[offset], y, colorFor(token.kind));
+    }
+}
+
+/// Draws a row given each byte's colour (from a syntax tree): one piece of text per run
+/// of bytes with the same colour.
+fn drawRowWithKinds(renderer: *kit.Renderer, font: *const kit.Font, layout: RowLayout, kinds: []const syntax.TokenKind, x: f32, y: f32) void {
+    var run_start: usize = 0;
+    while (run_start < layout.text.len) {
+        var run_end = run_start + 1;
+        while (run_end < layout.text.len and kinds[run_end] == kinds[run_start]) run_end += 1;
+        renderer.drawText(font, layout.text[run_start..run_end], x + layout.x_offsets[run_start], y, colorFor(kinds[run_start]));
+        run_start = run_end;
     }
 }
 

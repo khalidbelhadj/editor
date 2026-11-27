@@ -7,6 +7,15 @@ const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
 const directory_module = @import("directory.zig");
 
+/// "zig, bash": the grammars M-x install-grammar knows, worked out when compiling.
+const grammar_names = names: {
+    var names: []const u8 = "";
+    for (@import("grammars.zig").known, 0..) |grammar, index| {
+        names = names ++ (if (index > 0) ", " else "") ++ grammar.name;
+    }
+    break :names names;
+};
+
 pub const Prompt = struct {
     question: Question,
     /// For a project search: the directory to search (owned, freed with `allocator`).
@@ -16,7 +25,7 @@ pub const Prompt = struct {
     label_buffer: [600]u8 = undefined,
     label_length: usize = 0,
 
-    pub const Question = enum { goto_line, project_search };
+    pub const Question = enum { goto_line, project_search, install_grammar };
 
     /// C-x p s's question: what to search `directory` for.
     pub fn initProjectSearch(allocator: std.mem.Allocator, directory: []const u8, home_path: []const u8) !Prompt {
@@ -39,6 +48,7 @@ pub const Prompt = struct {
         return switch (self.question) {
             .goto_line => "Goto line: ",
             .project_search => self.label_buffer[0..self.label_length],
+            .install_grammar => "Install grammar (" ++ grammar_names ++ "): ",
         };
     }
 
@@ -46,6 +56,7 @@ pub const Prompt = struct {
         return switch (self.question) {
             .goto_line => .{ .goto_line = std.fmt.parseInt(usize, std.mem.trim(u8, list.input(), " "), 10) catch return .no_match },
             .project_search => if (list.input().len == 0) .no_match else .{ .project_search = .{ .directory = self.directory, .query = list.input() } },
+            .install_grammar => .{ .install_grammar = std.mem.trim(u8, list.input(), " ") },
         };
     }
 };

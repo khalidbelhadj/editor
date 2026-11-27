@@ -129,6 +129,16 @@ pub fn absolutePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return allocator.dupe(u8, std.mem.sliceTo(&resolved, 0));
 }
 
+/// Whether anything (a file or a directory) is at `path`.
+pub fn exists(path: []const u8) bool {
+    var path_z: [c.PATH_MAX]u8 = undefined;
+    if (path.len >= path_z.len) return false;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    var details: c.struct_stat = undefined;
+    return c.stat(&path_z, &details) == 0;
+}
+
 pub fn isDirectory(path: []const u8) bool {
     var path_z: [c.PATH_MAX]u8 = undefined;
     if (path.len >= path_z.len) return false;

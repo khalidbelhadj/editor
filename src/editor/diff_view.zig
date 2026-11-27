@@ -15,6 +15,7 @@ const diff = @import("diff.zig");
 const directory = @import("directory.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const lane_scrollbar = @import("lane_scrollbar.zig");
+const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const text_view = @import("text_view.zig");
 const syntax = @import("syntax.zig");
 const command = @import("command.zig");
@@ -109,6 +110,8 @@ pub const DiffView = struct {
     current_change: ?usize = null,
     /// From the last draw: how tall each side is, for jumping to changes.
     visible_height: f32 = 0,
+    /// The scrollbar for a new or deleted file, which shows only one side.
+    single_scrollbar: Scrollbar = .{},
 
     pub fn open(allocator: std.mem.Allocator, left_path: []const u8, right_path: []const u8, font: *const kit.Font) !DiffView {
         var left = try Pane.fromFile(allocator, left_path);
@@ -181,6 +184,19 @@ pub const DiffView = struct {
 
     pub fn rightLabel(self: *const DiffView) []const u8 {
         return self.right.label;
+    }
+
+    /// The line (0-based) on the new side that RET opens the file at.
+    pub fn lineToVisit(self: *const DiffView) usize {
+        if (self.current_change) |index| return self.blocks[index].right_start;
+        const side: Side = if (self.onlySide()) |only| only else .right;
+        const the_pane = switch (side) {
+            .left => &self.left,
+            .right => &self.right,
+        };
+        const looking_at = the_pane.scroll.offset_in_points + self.visible_height * jump_position - theme.top_padding;
+        const line: usize = @intFromFloat(@max(0, looking_at / self.lineHeight()));
+        return @min(line, the_pane.lines.len -| 1);
     }
 
     /// Scrolls to the first change (the top if there's none).
@@ -342,7 +358,39 @@ pub const DiffView = struct {
     /// Lays out the area: left side, gutter, right side, each side with a header naming
     /// its file, and the scrollbar over the right edge: two lanes, one per side. Each
     /// part is clipped to itself, so a long line stops at its side's edge.
+    /// A new file has nothing on the left, a deleted one nothing on the right: then only
+    /// the other side is worth showing.
+    pub fn onlySide(self: *const DiffView) ?Side {
+        if (self.left.text.len == 0 and self.right.text.len > 0) return .right;
+        if (self.right.text.len == 0 and self.left.text.len > 0) return .left;
+        return null;
+    }
+
+    /// A new or deleted file: just its one side, the whole width, with a thin bar down the
+    /// left edge saying which it is (green: added, red: deleted) instead of every line
+    /// tinted. No gutter, no ribbons, nothing to sync.
+    fn drawOneSide(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, side: Side, scroll_delta: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
+        const header_height = self.lineHeight() + 2 * header_padding;
+        const bar_width = 3;
+        const content: kit.Rect = .{ .x = area.x + bar_width, .y = area.y + header_height, .width = area.width - bar_width, .height = area.height - header_height };
+        self.visible_height = content.height;
+        const the_pane = self.pane(side);
+        const content_height = self.contentHeight(side);
+        self.single_scrollbar.handleMouse(&the_pane.scroll, content, content_height, mouse);
+        the_pane.scroll.update(scroll_delta, @max(0, content_height - content.height), seconds);
+
+        renderer.setClip(content);
+        self.drawPane(renderer, side, content);
+        renderer.setClip(null);
+        self.single_scrollbar.draw(renderer, content, content_height, the_pane.scroll.offset_in_points);
+        const bar_color = if (side == .right) theme.diff_inserted_marker else theme.diff_deleted_marker;
+        renderer.drawRect(.{ .x = area.x, .y = content.y, .width = bar_width, .height = content.height }, .{ .fill_color = bar_color });
+        renderer.drawRect(.{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, .{ .fill_color = theme.diff_header });
+        self.drawHeader(renderer, the_pane.label, .{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, home_path);
+    }
+
     pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
+        if (self.onlySide()) |side| return self.drawOneSide(renderer, area, side, scroll_delta, seconds, mouse, home_path);
         const header_height = self.lineHeight() + 2 * header_padding;
         const content_top = area.y + header_height;
         const content_height = area.height - header_height;
@@ -441,9 +489,10 @@ pub const DiffView = struct {
         const bottom_of_view = offset + area.height;
 
         // Highlights behind changed lines; a thin line where the other side's lines are
-        // missing from this one (where they used to be, or where they'll go).
+        // missing from this one (where they used to be, or where they'll go). Not for a new
+        // or deleted file, where every line is a change.
         for (self.blocks) |block| {
-            if (!isChange(block)) continue;
+            if (!isChange(block) or self.onlySide() != null) continue;
             const range = blockRange(block, side);
             const block_top = self.lineTop(@floatFromInt(range.start));
             const block_bottom = self.lineTop(@floatFromInt(range.end));
@@ -521,6 +570,7 @@ fn snapToPixel(renderer: *const kit.Renderer, value: f32) f32 {
 pub const commands = struct {
     pub const next_change = Command{ .name = "diff-next-change", .description = "Jump to the next change", .run = nextChange };
     pub const previous_change = Command{ .name = "diff-previous-change", .description = "Jump to the previous change", .run = previousChange };
+    pub const visit_file = Command{ .name = "diff-visit-file", .description = "Open the file at the line you're looking at", .run = visitFile };
     pub const back_to_status = Command{ .name = "diff-back", .description = "Go back to the git status or commit this was opened from", .run = backToStatus };
     pub const toggle_synced_scrolling = Command{ .name = "diff-toggle-synced-scrolling", .description = "Scroll both sides together, or each on its own", .run = toggleSyncedScrolling };
 
@@ -536,6 +586,14 @@ pub const commands = struct {
     fn previousChange(context: *Context) !void {
         const view = diffView(context) orelse return;
         if (!view.jumpToChange(.previous)) context.editor.showMessage("No earlier changes", .{});
+    }
+
+    /// RET: the file itself, in its buffer, at the line being looked at: the change
+    /// last jumped to, or else the line a third of the way down the new side.
+    fn visitFile(context: *Context) !void {
+        const view = diffView(context) orelse return;
+        const line = view.lineToVisit();
+        try context.editor.openFileAtLine(view.rightPath(), line + 1);
     }
 
     fn backToStatus(context: *Context) !void {
@@ -554,4 +612,5 @@ pub const keymap = [_]command.Binding{
     bind("p", &commands.previous_change),
     bind("s", &commands.toggle_synced_scrolling),
     bind("q", &commands.back_to_status),
+    bind("RET", &commands.visit_file),
 };
