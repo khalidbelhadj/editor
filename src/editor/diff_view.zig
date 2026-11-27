@@ -37,7 +37,7 @@ const thinnest_ribbon = 2;
 const jump_position = 1.0 / 3.0;
 
 /// One side of the diff: a file's text, shown read-only, with its own scrolling.
-const Pane = struct {
+const DiffSide = struct {
     /// The whole text (owned).
     text: []u8,
     /// The file's absolute path. The left side of a git diff shows an older version of
@@ -57,7 +57,7 @@ const Pane = struct {
     lane_marks: []lane_scrollbar.Mark = &.{},
 
     /// Copies `text`, `path` and `label`.
-    fn init(allocator: std.mem.Allocator, text: []const u8, path: []const u8, label: []const u8) !Pane {
+    fn init(allocator: std.mem.Allocator, text: []const u8, path: []const u8, label: []const u8) !DiffSide {
         const owned_text = try allocator.dupe(u8, text);
         errdefer allocator.free(owned_text);
         const owned_path = try allocator.dupe(u8, path);
@@ -73,13 +73,13 @@ const Pane = struct {
         };
     }
 
-    fn fromFile(allocator: std.mem.Allocator, file_path: []const u8) !Pane {
+    fn fromFile(allocator: std.mem.Allocator, file_path: []const u8) !DiffSide {
         var buffer = try Buffer.initFromFile(allocator, file_path);
         defer buffer.deinit();
         return init(allocator, buffer.contiguousText(), file_path, file_path);
     }
 
-    fn deinit(self: *Pane, allocator: std.mem.Allocator) void {
+    fn deinit(self: *DiffSide, allocator: std.mem.Allocator) void {
         allocator.free(self.lines);
         if (self.kinds) |kinds| allocator.free(kinds);
         allocator.free(self.text);
@@ -102,8 +102,8 @@ pub const Version = struct {
 pub const DiffView = struct {
     allocator: std.mem.Allocator,
     font: *const kit.Font,
-    left: Pane,
-    right: Pane,
+    left: DiffSide,
+    right: DiffSide,
     blocks: []diff.Block,
     /// Scroll both sides together (the default), or each on its own.
     synced: bool = true,
@@ -117,23 +117,23 @@ pub const DiffView = struct {
     single_scrollbar: Scrollbar = .{},
 
     pub fn open(allocator: std.mem.Allocator, left_path: []const u8, right_path: []const u8, font: *const kit.Font) !DiffView {
-        var left = try Pane.fromFile(allocator, left_path);
+        var left = try DiffSide.fromFile(allocator, left_path);
         errdefer left.deinit(allocator);
-        var right = try Pane.fromFile(allocator, right_path);
+        var right = try DiffSide.fromFile(allocator, right_path);
         errdefer right.deinit(allocator);
         return fromPanes(allocator, left, right, font);
     }
 
     /// Compares two versions given as text, like a file's last commit and its current state.
     pub fn openTexts(allocator: std.mem.Allocator, left_version: Version, right_version: Version, font: *const kit.Font) !DiffView {
-        var left = try Pane.init(allocator, left_version.text, left_version.path, left_version.label);
+        var left = try DiffSide.init(allocator, left_version.text, left_version.path, left_version.label);
         errdefer left.deinit(allocator);
-        var right = try Pane.init(allocator, right_version.text, right_version.path, right_version.label);
+        var right = try DiffSide.init(allocator, right_version.text, right_version.path, right_version.label);
         errdefer right.deinit(allocator);
         return fromPanes(allocator, left, right, font);
     }
 
-    fn fromPanes(allocator: std.mem.Allocator, left_pane: Pane, right_pane: Pane, font: *const kit.Font) !DiffView {
+    fn fromPanes(allocator: std.mem.Allocator, left_pane: DiffSide, right_pane: DiffSide, font: *const kit.Font) !DiffView {
         var left = left_pane;
         var right = right_pane;
         const blocks = try diff.diffLines(allocator, left.lines, right.lines);
@@ -169,7 +169,7 @@ pub const DiffView = struct {
     /// Colours each side that isn't coloured yet: for a diff opened before the grammars
     /// were ready (the --diff command line).
     pub fn colourSides(self: *DiffView) void {
-        for ([_]*Pane{ &self.left, &self.right }) |side| {
+        for ([_]*DiffSide{ &self.left, &self.right }) |side| {
             if (side.kinds == null) side.kinds = @import("syntax_tree.zig").highlightText(self.allocator, syntax.Language.forPath(side.path), side.text);
         }
     }
@@ -201,13 +201,13 @@ pub const DiffView = struct {
     pub fn lineToVisit(self: *const DiffView) usize {
         if (self.current_change) |index| return self.blocks[index].right_start;
         const side: Side = if (self.onlySide()) |only| only else .right;
-        const the_pane = switch (side) {
+        const the_side = switch (side) {
             .left => &self.left,
             .right => &self.right,
         };
-        const looking_at = the_pane.scroll.offset_in_points + self.visible_height * jump_position - theme.top_padding;
+        const looking_at = the_side.scroll.offset_in_points + self.visible_height * jump_position - theme.top_padding;
         const line: usize = @intFromFloat(@max(0, looking_at / self.lineHeight()));
-        return @min(line, the_pane.lines.len -| 1);
+        return @min(line, the_side.lines.len -| 1);
     }
 
     /// Scrolls to the first change (the top if there's none).
@@ -235,7 +235,7 @@ pub const DiffView = struct {
         }
     }
 
-    fn pane(self: *DiffView, side: Side) *Pane {
+    fn sideOf(self: *DiffView, side: Side) *DiffSide {
         return switch (side) {
             .left => &self.left,
             .right => &self.right,
@@ -310,8 +310,8 @@ pub const DiffView = struct {
 
         const leader_side = self.leader;
         const follower_side: Side = if (leader_side == .left) .right else .left;
-        const leader = self.pane(leader_side);
-        const follower = self.pane(follower_side);
+        const leader = self.sideOf(leader_side);
+        const follower = self.sideOf(follower_side);
         leader.scroll.update(scroll_delta, if (leader_side == .left) left_max else right_max, seconds);
         const follower_max = if (follower_side == .left) left_max else right_max;
         if (self.synced) {
@@ -385,19 +385,19 @@ pub const DiffView = struct {
         const bar_width = 3;
         const content: kit.Rect = .{ .x = area.x + bar_width, .y = area.y + header_height, .width = area.width - bar_width, .height = area.height - header_height };
         self.visible_height = content.height;
-        const the_pane = self.pane(side);
+        const the_side = self.sideOf(side);
         const content_height = self.contentHeight(side);
-        self.single_scrollbar.handleMouse(&the_pane.scroll, content, content_height, mouse);
-        the_pane.scroll.update(scroll_delta, @max(0, content_height - content.height), seconds);
+        self.single_scrollbar.handleMouse(&the_side.scroll, content, content_height, mouse);
+        the_side.scroll.update(scroll_delta, @max(0, content_height - content.height), seconds);
 
         renderer.setClip(content);
         self.drawPane(renderer, side, content);
         renderer.setClip(null);
-        self.single_scrollbar.draw(renderer, content, content_height, the_pane.scroll.offset_in_points);
+        self.single_scrollbar.draw(renderer, content, content_height, the_side.scroll.offset_in_points);
         const bar_color = if (side == .right) theme.diff_inserted_marker else theme.diff_deleted_marker;
         renderer.drawRect(.{ .x = area.x, .y = content.y, .width = bar_width, .height = content.height }, .{ .fill_color = bar_color });
         renderer.drawRect(.{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, .{ .fill_color = theme.diff_header });
-        self.drawHeader(renderer, the_pane.label, .{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, home_path);
+        self.drawHeader(renderer, the_side.label, .{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, home_path);
     }
 
     pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
@@ -422,7 +422,7 @@ pub const DiffView = struct {
         // A click or drag in a lane scrolls that side (and the other follows when synced).
         for ([_]Side{ .left, .right }, lane_areas) |side, lane_area| {
             const lane = self.laneOf(side);
-            if (self.pane(side).lane_mouse.handleMouse(lane_area, &lane, mouse)) |line| self.centerOnLine(side, line);
+            if (self.sideOf(side).lane_mouse.handleMouse(lane_area, &lane, mouse)) |line| self.centerOnLine(side, line);
         }
         self.updateScrolling(left_area, right_area, scroll_delta, seconds, mouse);
 
@@ -437,7 +437,7 @@ pub const DiffView = struct {
         renderer.drawRect(.{ .x = lanes_x, .y = content_top, .width = 2 * theme.lane_width, .height = content_height }, .{ .fill_color = theme.lane_track });
         for ([_]Side{ .left, .right }, lane_areas) |side, lane_area| {
             const lane = self.laneOf(side);
-            lane_scrollbar.drawLane(renderer, lane_area, &lane, self.pane(side).lane_mouse.is_dragging);
+            lane_scrollbar.drawLane(renderer, lane_area, &lane, self.sideOf(side).lane_mouse.is_dragging);
         }
 
         // The headers, and the dividers along the gutter's edges.
@@ -451,12 +451,12 @@ pub const DiffView = struct {
 
     /// What one side's scrollbar lane shows.
     fn laneOf(self: *DiffView, side: Side) lane_scrollbar.Lane {
-        const the_pane = self.pane(side);
+        const the_side = self.sideOf(side);
         const height = self.lineHeight();
         return .{
-            .line_count = the_pane.lines.len,
-            .marks = the_pane.lane_marks,
-            .view_first_line = (the_pane.scroll.offset_in_points - theme.top_padding) / height,
+            .line_count = the_side.lines.len,
+            .marks = the_side.lane_marks,
+            .view_first_line = (the_side.scroll.offset_in_points - theme.top_padding) / height,
             .view_line_count = self.visible_height / height,
         };
     }
@@ -464,7 +464,7 @@ pub const DiffView = struct {
     /// Scrolls one side (gliding) so `line` is in its middle; when synced, the other follows.
     fn centerOnLine(self: *DiffView, side: Side, line: f32) void {
         self.leader = side;
-        self.pane(side).scroll.target_offset_in_points = self.lineTop(line) - self.visible_height / 2;
+        self.sideOf(side).scroll.target_offset_in_points = self.lineTop(line) - self.visible_height / 2;
     }
 
     /// The file's path, shortened to fit (folders abbreviated first), above its side.
@@ -493,8 +493,8 @@ pub const DiffView = struct {
     }
 
     fn drawPane(self: *DiffView, renderer: *kit.Renderer, side: Side, area: kit.Rect) void {
-        const the_pane = self.pane(side);
-        const offset = the_pane.scroll.offset_in_points;
+        const the_side = self.sideOf(side);
+        const offset = the_side.scroll.offset_in_points;
         const height = self.lineHeight();
         const top_of_view = offset;
         const bottom_of_view = offset + area.height;
@@ -528,15 +528,15 @@ pub const DiffView = struct {
 
         // The visible lines.
         const first_line: usize = @intFromFloat(@max(0, (offset - theme.top_padding) / height));
-        const last_line = @min(the_pane.lines.len, first_line + @as(usize, @intFromFloat(area.height / height)) + 2);
+        const last_line = @min(the_side.lines.len, first_line + @as(usize, @intFromFloat(area.height / height)) + 2);
         for (first_line..last_line) |line| {
-            const text = the_pane.lines[line];
+            const text = the_side.lines[line];
             const y = area.y + self.lineTop(@floatFromInt(line)) - offset;
             const x = area.x + theme.side_padding;
-            the_pane.layout_x_offsets.resize(self.allocator, text.len + 1) catch continue;
-            self.font.layoutLine(text, the_pane.layout_x_offsets.items);
-            const layout: text_view.RowLayout = .{ .start = 0, .text = text, .x_offsets = the_pane.layout_x_offsets.items };
-            if (code_line.kindsForLine(the_pane.kinds, the_pane.text, text)) |kinds| {
+            the_side.layout_x_offsets.resize(self.allocator, text.len + 1) catch continue;
+            self.font.layoutLine(text, the_side.layout_x_offsets.items);
+            const layout: text_view.RowLayout = .{ .start = 0, .text = text, .x_offsets = the_side.layout_x_offsets.items };
+            if (code_line.kindsForLine(the_side.kinds, the_side.text, text)) |kinds| {
                 text_view.drawRowWithKinds(renderer, self.font, layout, kinds, x, y);
             } else {
                 renderer.drawText(self.font, text, x, y, theme.text);

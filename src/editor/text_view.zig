@@ -10,6 +10,7 @@ const syntax = @import("syntax.zig");
 const pattern_module = @import("pattern.zig");
 const LineSearch = @import("line_search.zig").LineSearch;
 const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
+const FileBuffer = @import("file_buffer.zig").FileBuffer;
 const grammars = @import("grammars.zig");
 const TreePanel = @import("tree_panel.zig").TreePanel;
 const directory = @import("directory.zig");
@@ -25,7 +26,8 @@ const CursorLook = @import("editor.zig").CursorLook;
 
 pub const TextView = struct {
     allocator: std.mem.Allocator,
-    buffer: Buffer,
+    /// The file this is a view of, shared with any other pane showing it.
+    file: *FileBuffer,
     /// Where the cursor is (Emacs calls it point): it sits before the character at this
     /// position. A marker, so edits anywhere keep it in the right place. See `cursor()`.
     cursor_marker: Marker,
@@ -56,15 +58,8 @@ pub const TextView = struct {
     cursor_moved: bool = false,
     /// From the last draw, for paging with C-v and M-v.
     visible_height_in_points: f32 = 0,
-    /// Which language to highlight the file as (from its extension).
-    language: syntax.Language,
-    /// The file's syntax tree, when its language's grammar is installed (see
-    /// grammars.zig). It colours the file; without one, the hand-written highlighter does.
-    syntax_tree: ?SyntaxTree = null,
     /// The syntax tree, shown in a panel beside the file (C-c t), when it's open.
     tree_panel: ?TreePanel = null,
-    /// What starts a line comment in this file's language, for M-;.
-    comment_prefix: []const u8,
     /// Where C-l put the cursor's line last time: it cycles middle, top, bottom.
     recenter_position: enum { middle, top, bottom } = .middle,
     /// Incremental search, while it's going on.
@@ -76,36 +71,16 @@ pub const TextView = struct {
     last_query_buffer: [Search.max_query_length]u8 = undefined,
     last_query_length: usize = 0,
 
-    pub fn open(allocator: std.mem.Allocator, file_path: []const u8, font: *const kit.Font) !TextView {
-        var buffer = try Buffer.initFromFile(allocator, file_path);
-        errdefer buffer.deinit();
-        const cursor_marker = try buffer.addMarker(0);
-        const mark_marker = try buffer.addMarker(0);
+    /// A pane's view of `file`, starting where the last pane showing it left off.
+    pub fn init(allocator: std.mem.Allocator, file: *FileBuffer, font: *const kit.Font) !TextView {
+        const start = @min(file.last_cursor, file.buffer.length());
         return .{
             .allocator = allocator,
-            .buffer = buffer,
-            .cursor_marker = cursor_marker,
-            .mark_marker = mark_marker,
+            .file = file,
+            .cursor_marker = try file.buffer.addMarker(start),
+            .mark_marker = try file.buffer.addMarker(start),
             .font = font,
-            .language = syntax.Language.forPath(file_path),
-            .comment_prefix = commentPrefixFor(file_path),
-        };
-    }
-
-    /// A text view of `text` that isn't a file, like the minibuffer's input.
-    pub fn initWithText(allocator: std.mem.Allocator, text: []const u8, font: *const kit.Font) !TextView {
-        var buffer = try Buffer.initWithText(allocator, text);
-        errdefer buffer.deinit();
-        const cursor_marker = try buffer.addMarker(text.len);
-        const mark_marker = try buffer.addMarker(0);
-        return .{
-            .allocator = allocator,
-            .buffer = buffer,
-            .cursor_marker = cursor_marker,
-            .mark_marker = mark_marker,
-            .font = font,
-            .language = .plain,
-            .comment_prefix = "//",
+            .scroll = .{ .target_offset_in_points = file.last_scroll, .offset_in_points = file.last_scroll },
         };
     }
 
@@ -114,14 +89,14 @@ pub const TextView = struct {
     pub fn goToLine(self: *TextView, line_number: usize) void {
         self.setMark(self.cursor());
         self.deactivateMark();
-        const line = @min(line_number -| 1, self.buffer.lineCount() - 1);
-        self.setCursor(self.buffer.lineStart(line));
+        const line = @min(line_number -| 1, self.file.buffer.lineCount() - 1);
+        self.setCursor(self.file.buffer.lineStart(line));
         self.scrollLineTo(line, .middle);
     }
 
     /// Scrolls so `line` is in the middle, at the top or at the bottom of the view.
     fn scrollLineTo(self: *TextView, line: usize, position: @TypeOf(self.recenter_position)) void {
-        const row = self.rowOfPosition(self.buffer.lineStart(line));
+        const row = self.rowOfPosition(self.file.buffer.lineStart(line));
         const row_top = self.rowTop(row);
         const row_height = self.rowHeight(row);
         const target = switch (position) {
@@ -133,60 +108,55 @@ pub const TextView = struct {
         self.cursor_moved = false; // this scroll is deliberate; don't override it
     }
 
-    /// Starts keeping a syntax tree with `grammar`, which then colours the file.
-    pub fn useGrammar(self: *TextView, grammar: *const grammars.Grammar) void {
-        if (self.syntax_tree != null) return;
-        self.syntax_tree = SyntaxTree.init(self.allocator, grammar) catch return;
-        self.buffer.records_syntax_edits = true;
-        self.buffer.syntax_edits.clearRetainingCapacity();
-    }
-
+    /// Closes this view (the file stays open), remembering where it was for next time.
     pub fn deinit(self: *TextView) void {
+        self.file.last_cursor = self.cursor();
+        self.file.last_scroll = self.scroll.target_offset_in_points;
+        self.file.buffer.removeMarker(self.cursor_marker);
+        self.file.buffer.removeMarker(self.mark_marker);
         if (self.tree_panel) |*panel| panel.deinit();
-        if (self.syntax_tree) |*tree| tree.deinit();
-        self.buffer.deinit();
         self.layout_text.deinit(self.allocator);
         self.layout_x_offsets.deinit(self.allocator);
     }
 
     pub fn path(self: *const TextView) []const u8 {
-        return self.buffer.file_path orelse "";
+        return self.file.path();
     }
 
     // ---- Cursor positions ----
 
     pub fn cursor(self: *const TextView) usize {
-        return self.buffer.markerPosition(self.cursor_marker);
+        return self.file.buffer.markerPosition(self.cursor_marker);
     }
 
     pub fn setCursor(self: *TextView, position: usize) void {
-        self.buffer.setMarker(self.cursor_marker, position);
+        self.file.buffer.setMarker(self.cursor_marker, position);
         self.cursor_moved = true;
     }
 
     /// Types `text` at the cursor, leaving the cursor after it.
     pub fn insertAtCursor(self: *TextView, text: []const u8) !void {
-        try self.buffer.replace(self.cursor(), self.cursor(), text);
+        try self.file.buffer.replace(self.cursor(), self.cursor(), text);
         self.setCursor(self.cursor() + text.len);
     }
 
     /// Replaces all the text, leaving the cursor at the end and no region.
     pub fn replaceAllText(self: *TextView, text: []const u8) !void {
-        try self.buffer.replace(0, self.buffer.length(), text);
-        self.setCursor(self.buffer.length());
+        try self.file.buffer.replace(0, self.file.buffer.length(), text);
+        self.setCursor(self.file.buffer.length());
         self.deactivateMark();
     }
 
     /// The position after the character at `position`, stepping over a whole UTF-8 character.
     fn nextCharacter(self: *const TextView, position: usize) usize {
-        var next = @min(position + 1, self.buffer.length());
-        while (next < self.buffer.length() and isContinuationByte(self.buffer.byteAt(next))) next += 1;
+        var next = @min(position + 1, self.file.buffer.length());
+        while (next < self.file.buffer.length() and isContinuationByte(self.file.buffer.byteAt(next))) next += 1;
         return next;
     }
 
     fn previousCharacter(self: *const TextView, position: usize) usize {
         var previous = position -| 1;
-        while (previous > 0 and isContinuationByte(self.buffer.byteAt(previous))) previous -= 1;
+        while (previous > 0 and isContinuationByte(self.file.buffer.byteAt(previous))) previous -= 1;
         return previous;
     }
 
@@ -202,7 +172,7 @@ pub const TextView = struct {
     }
 
     fn rowCount(self: *const TextView) usize {
-        return self.buffer.lineCount();
+        return self.file.buffer.lineCount();
     }
 
     fn rowTop(self: *const TextView, row: usize) f32 {
@@ -223,12 +193,12 @@ pub const TextView = struct {
 
     /// The row a text position is drawn in.
     fn rowOfPosition(self: *const TextView, position: usize) usize {
-        return self.buffer.lineOf(position);
+        return self.file.buffer.lineOf(position);
     }
 
     /// The text a row shows, as buffer positions [start, end), not including a line break.
     fn rowRange(self: *const TextView, row: usize) Range {
-        return .{ .start = self.buffer.lineStart(row), .end = self.buffer.lineEnd(row) };
+        return .{ .start = self.file.buffer.lineStart(row), .end = self.file.buffer.lineEnd(row) };
     }
 
     fn contentHeight(self: *const TextView) f32 {
@@ -239,8 +209,8 @@ pub const TextView = struct {
     pub fn minimapColumn(self: *TextView, minimap_font: *const kit.Font) minimap.Column {
         const line_height = self.lineHeight();
         return .{
-            .lines = .{ .text_and_line_starts = .{ .text = self.buffer.contiguousText(), .line_starts = self.buffer.line_starts.items } },
-            .syntax = if (self.syntax_tree) |*tree| .{ .tree = tree, .buffer = &self.buffer } else null,
+            .lines = .{ .text_and_line_starts = .{ .text = self.file.buffer.contiguousText(), .line_starts = self.file.buffer.line_starts.items } },
+            .syntax = if (self.file.syntax_tree) |*tree| .{ .tree = tree, .buffer = &self.file.buffer } else null,
             .font = minimap_font,
             .view_first_line = (self.scroll.offset_in_points - theme.top_padding) / line_height,
             .view_line_count = self.visible_height_in_points / line_height,
@@ -257,7 +227,7 @@ pub const TextView = struct {
     /// so they always agree with each other, whatever the font.
     fn layoutRow(self: *TextView, row: usize) !RowLayout {
         const range = self.rowRange(row);
-        const text = std.mem.trimEnd(u8, try self.buffer.read(range.start, range.end), "\r");
+        const text = std.mem.trimEnd(u8, try self.file.buffer.read(range.start, range.end), "\r");
         try self.layout_text.resize(self.allocator, text.len);
         @memcpy(self.layout_text.items, text);
         try self.layout_x_offsets.resize(self.allocator, text.len + 1);
@@ -275,7 +245,7 @@ pub const TextView = struct {
     fn positionAtX(self: *TextView, row: usize, x: f32) usize {
         const layout = self.layoutRow(row) catch return self.rowRange(row).start;
         var position = layout.positionAt(x);
-        while (position > layout.start and position < self.buffer.length() and isContinuationByte(self.buffer.byteAt(position))) position -= 1;
+        while (position > layout.start and position < self.file.buffer.length() and isContinuationByte(self.file.buffer.byteAt(position))) position -= 1;
         return position;
     }
 
@@ -296,12 +266,12 @@ pub const TextView = struct {
     /// C-w and M-w work on it either way, as long as the mark has been set).
     pub fn regionBetweenCursorAndMark(self: *const TextView) ?Range {
         if (!self.mark_is_set) return null;
-        const mark = self.buffer.markerPosition(self.mark_marker);
+        const mark = self.file.buffer.markerPosition(self.mark_marker);
         return .{ .start = @min(mark, self.cursor()), .end = @max(mark, self.cursor()) };
     }
 
     pub fn setMark(self: *TextView, position: usize) void {
-        self.buffer.setMarker(self.mark_marker, position);
+        self.file.buffer.setMarker(self.mark_marker, position);
         self.mark_is_set = true;
     }
 
@@ -333,7 +303,7 @@ pub const TextView = struct {
             search.failing = false;
             return;
         }
-        const text = self.buffer.contiguousText();
+        const text = self.file.buffer.contiguousText();
         const found = switch (direction) {
             .forward => findForward(text, query, from),
             .backward => findBackward(text, query, from),
@@ -394,13 +364,15 @@ pub const TextView = struct {
         const first_row = self.rowAt(offset);
         const last_row = self.rowAt(offset + area.height);
         const region = self.activeRegion();
+        // Where the text starts: the pane's left edge, plus padding.
+        const text_left = area.x + theme.side_padding;
         // With a syntax tree: bring it up to date, then the colour of every byte on screen.
         var visible_kinds: []const syntax.TokenKind = &.{};
         var kinds_start: usize = 0;
-        if (self.syntax_tree) |*tree| {
-            tree.update(&self.buffer);
+        if (self.file.syntax_tree) |*tree| {
+            tree.update(&self.file.buffer);
             kinds_start = self.rowRange(first_row).start;
-            visible_kinds = tree.highlight(&self.buffer, kinds_start, self.rowRange(last_row).end);
+            visible_kinds = tree.highlight(&self.file.buffer, kinds_start, self.rowRange(last_row).end);
         }
         for (first_row..last_row + 1) |row| {
             const layout = self.layoutRow(row) catch continue;
@@ -411,12 +383,12 @@ pub const TextView = struct {
                 drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, row_y, row_height, area, theme.hover_background);
             };
             if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, row_y, row_height, area);
-            if (self.search != null) self.drawSearchMatches(renderer, layout, row_y, row_height);
-            if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, row_y, row_height);
+            if (self.search != null) self.drawSearchMatches(renderer, layout, text_left, row_y, row_height);
+            if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, text_left, row_y, row_height);
             if (visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len) {
-                drawRowWithKinds(renderer, self.font, layout, visible_kinds[layout.start - kinds_start ..][0..layout.text.len], theme.side_padding, row_y);
+                drawRowWithKinds(renderer, self.font, layout, visible_kinds[layout.start - kinds_start ..][0..layout.text.len], text_left, row_y);
             } else {
-                renderer.drawText(self.font, layout.text, theme.side_padding, row_y, theme.text);
+                renderer.drawText(self.font, layout.text, text_left, row_y, theme.text);
             }
         }
 
@@ -435,7 +407,7 @@ pub const TextView = struct {
         // As wide as the character under it; at the end of a line, as wide as a space.
         const character_width = layout.x_offsets[@min(index + 1, layout.text.len)] - layout.x_offsets[index];
         const width = if (character_width > 0) character_width else self.font.measureLineWidth(" ");
-        const x = theme.side_padding + layout.x_offsets[index];
+        const x = area.x + theme.side_padding + layout.x_offsets[index];
         const y = area.y + self.rowTop(row) - self.scroll.offset_in_points;
         const block: kit.Rect = .{ .x = x, .y = y, .width = width, .height = self.rowHeight(row) };
         switch (cursor_look) {
@@ -452,7 +424,7 @@ pub const TextView = struct {
     }
 
     /// A line search's matches on this row get a background; the selected one stands out.
-    fn drawPreviewMatches(renderer: *kit.Renderer, preview: SearchPreview, layout: RowLayout, y: f32, row_height: f32) void {
+    fn drawPreviewMatches(renderer: *kit.Renderer, preview: SearchPreview, layout: RowLayout, text_left: f32, y: f32, row_height: f32) void {
         const pattern = preview.pattern orelse return;
         var from: usize = 0;
         while (pattern.find(layout.text, from)) |match| {
@@ -465,7 +437,7 @@ pub const TextView = struct {
             const is_current = if (preview.current) |current| current.start == layout.start + match.start else false;
             const left = layout.x_offsets[match.start];
             const right = layout.x_offsets[match.end];
-            renderer.drawRect(.{ .x = theme.side_padding + left, .y = y, .width = right - left, .height = row_height }, .{
+            renderer.drawRect(.{ .x = text_left + left, .y = y, .width = right - left, .height = row_height }, .{
                 .fill_color = if (is_current) theme.search_current_match else theme.search_other_match,
             });
         }
@@ -482,7 +454,7 @@ pub const TextView = struct {
         if (is_on_screen) {
             self.cursor_moved = false;
         } else {
-            self.scrollLineTo(self.buffer.lineOf(position), .middle);
+            self.scrollLineTo(self.file.buffer.lineOf(position), .middle);
         }
     }
 
@@ -495,7 +467,7 @@ pub const TextView = struct {
     }
 
     /// Every match of the search on this row gets a background; the current one stands out.
-    fn drawSearchMatches(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, y: f32, row_height: f32) void {
+    fn drawSearchMatches(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, text_left: f32, y: f32, row_height: f32) void {
         const search = self.search orelse return;
         const query = search.query_buffer[0..search.query_length];
         if (query.len == 0) return;
@@ -504,7 +476,7 @@ pub const TextView = struct {
             const is_current = search.match_start == layout.start + match_in_row;
             const left = layout.x_offsets[match_in_row];
             const right = layout.x_offsets[match_in_row + query.len];
-            renderer.drawRect(.{ .x = theme.side_padding + left, .y = y, .width = right - left, .height = row_height }, .{
+            renderer.drawRect(.{ .x = text_left + left, .y = y, .width = right - left, .height = row_height }, .{
                 .fill_color = if (is_current) theme.search_current_match else theme.search_other_match,
             });
         }
@@ -544,7 +516,7 @@ pub const TextView = struct {
             const position = self.positionUnderMouse(mouse, area);
             if (mouse.shift_held) {
                 if (!self.mark_active) self.setMark(self.cursor());
-                const mark = self.buffer.markerPosition(self.mark_marker);
+                const mark = self.file.buffer.markerPosition(self.mark_marker);
                 self.drag = .{ .unit = .character, .anchor = .{ .start = mark, .end = mark } };
                 self.setCursor(position);
                 self.mark_active = position != mark;
@@ -577,7 +549,7 @@ pub const TextView = struct {
                     self.setMark(drag.anchor.start);
                     self.setCursor(@max(under.end, drag.anchor.end));
                 }
-                self.mark_active = self.cursor() != self.buffer.markerPosition(self.mark_marker);
+                self.mark_active = self.cursor() != self.file.buffer.markerPosition(self.mark_marker);
             }
         }
         return clicked;
@@ -585,7 +557,7 @@ pub const TextView = struct {
 
     /// The character, word or line at a position, as a range.
     fn unitAround(self: *const TextView, position: usize, unit: Drag.Unit) Range {
-        const buffer = &self.buffer;
+        const buffer = &self.file.buffer;
         switch (unit) {
             .character => return .{ .start = position, .end = position },
             .word => {
@@ -661,9 +633,9 @@ fn drawRegionOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, ro
 /// range carries on past the end of the line).
 fn drawRangeOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, y: f32, row_height: f32, area: kit.Rect, color: kit.Color) void {
     if (region.end <= layout.start or region.start > row_end or region.start == region.end) return;
-    const left = theme.side_padding + layout.xOf(@max(region.start, layout.start));
+    const left = area.x + theme.side_padding + layout.xOf(@max(region.start, layout.start));
     const includes_line_break = region.end > row_end;
-    const right = if (includes_line_break) area.x + area.width else theme.side_padding + layout.xOf(@min(region.end, row_end));
+    const right = if (includes_line_break) area.x + area.width else area.x + theme.side_padding + layout.xOf(@min(region.end, row_end));
     if (right <= left) return;
     renderer.drawRect(.{ .x = left, .y = y, .width = right - left, .height = row_height }, .{ .fill_color = color });
 }
@@ -738,7 +710,7 @@ pub const commands = struct {
     }
 
     fn insert(text_view: *TextView, text: []const u8) !void {
-        try text_view.buffer.replace(text_view.cursor(), text_view.cursor(), text);
+        try text_view.file.buffer.replace(text_view.cursor(), text_view.cursor(), text);
         text_view.setCursor(text_view.cursor() + text.len);
     }
 
@@ -763,7 +735,7 @@ pub const commands = struct {
     /// Returns whether there was a region to delete.
     fn deleteActiveRegion(text_view: *TextView) !bool {
         const region = text_view.activeRegion() orelse return false;
-        try text_view.buffer.replace(region.start, region.end, "");
+        try text_view.file.buffer.replace(region.start, region.end, "");
         text_view.setCursor(region.start);
         text_view.deactivateMark();
         return true;
@@ -774,7 +746,7 @@ pub const commands = struct {
         if (try deleteActiveRegion(text_view)) return;
         var start = text_view.cursor();
         for (0..context.repeatCount()) |_| start = text_view.previousCharacter(start);
-        try text_view.buffer.replace(start, text_view.cursor(), "");
+        try text_view.file.buffer.replace(start, text_view.cursor(), "");
         text_view.setCursor(start);
     }
 
@@ -783,7 +755,7 @@ pub const commands = struct {
         if (try deleteActiveRegion(text_view)) return;
         var end = text_view.cursor();
         for (0..context.repeatCount()) |_| end = text_view.nextCharacter(end);
-        try text_view.buffer.replace(text_view.cursor(), end, "");
+        try text_view.file.buffer.replace(text_view.cursor(), end, "");
         text_view.cursor_moved = true;
     }
 
@@ -803,7 +775,7 @@ pub const commands = struct {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
         var position = text_view.cursor();
-        for (0..context.repeatCount()) |_| position = endOfNextWord(&text_view.buffer, position);
+        for (0..context.repeatCount()) |_| position = endOfNextWord(&text_view.file.buffer, position);
         text_view.setCursor(position);
     }
 
@@ -811,7 +783,7 @@ pub const commands = struct {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
         var position = text_view.cursor();
-        for (0..context.repeatCount()) |_| position = startOfPreviousWord(&text_view.buffer, position);
+        for (0..context.repeatCount()) |_| position = startOfPreviousWord(&text_view.file.buffer, position);
         text_view.setCursor(position);
     }
 
@@ -839,13 +811,13 @@ pub const commands = struct {
     fn moveBeginningOfLine(context: *Context) !void {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
-        text_view.setCursor(text_view.buffer.lineStart(text_view.buffer.lineOf(text_view.cursor())));
+        text_view.setCursor(text_view.file.buffer.lineStart(text_view.file.buffer.lineOf(text_view.cursor())));
     }
 
     fn moveEndOfLine(context: *Context) !void {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
-        text_view.setCursor(text_view.buffer.lineEnd(text_view.buffer.lineOf(text_view.cursor())));
+        text_view.setCursor(text_view.file.buffer.lineEnd(text_view.file.buffer.lineOf(text_view.cursor())));
     }
 
     /// C-v: moves the cursor (and so the view) down a screenful, keeping the column.
@@ -897,7 +869,7 @@ pub const commands = struct {
     fn exchangePointAndMark(context: *Context) !void {
         const text_view = view(context) orelse return;
         if (!text_view.mark_is_set) return context.editor.showMessage("No mark set in this buffer", .{});
-        const mark = text_view.buffer.markerPosition(text_view.mark_marker);
+        const mark = text_view.file.buffer.markerPosition(text_view.mark_marker);
         text_view.setMark(text_view.cursor());
         text_view.setCursor(mark);
         text_view.mark_active = true;
@@ -915,7 +887,7 @@ pub const commands = struct {
     /// kill's entry instead (in front, for backward kills), so C-k C-k pastes back as one.
     fn kill(context: *Context, text_view: *TextView, start: usize, end: usize, direction: enum { forward, backward }) !void {
         if (start == end) return;
-        const text = try text_view.buffer.read(start, end);
+        const text = try text_view.file.buffer.read(start, end);
         const previous = context.previous_command;
         const follows_a_kill = previous == &kill_line or previous == &kill_word or previous == &backward_kill_word or previous == &kill_region;
         if (follows_a_kill) {
@@ -923,7 +895,7 @@ pub const commands = struct {
         } else {
             try context.editor.kill_ring.push(text);
         }
-        try text_view.buffer.replace(start, end, "");
+        try text_view.file.buffer.replace(start, end, "");
         text_view.setCursor(start);
     }
 
@@ -932,9 +904,9 @@ pub const commands = struct {
     fn killLine(context: *Context) !void {
         const text_view = view(context) orelse return;
         const start = text_view.cursor();
-        const line_end = text_view.buffer.lineEnd(text_view.buffer.lineOf(start));
-        const rest_is_blank = std.mem.trim(u8, try text_view.buffer.read(start, line_end), " \t\r").len == 0;
-        const end = if (rest_is_blank and line_end < text_view.buffer.length()) line_end + 1 else line_end;
+        const line_end = text_view.file.buffer.lineEnd(text_view.file.buffer.lineOf(start));
+        const rest_is_blank = std.mem.trim(u8, try text_view.file.buffer.read(start, line_end), " \t\r").len == 0;
+        const end = if (rest_is_blank and line_end < text_view.file.buffer.length()) line_end + 1 else line_end;
         if (end == start) return context.editor.showMessage("End of buffer", .{});
         try kill(context, text_view, start, end, .forward);
     }
@@ -942,14 +914,14 @@ pub const commands = struct {
     fn killWord(context: *Context) !void {
         const text_view = view(context) orelse return;
         var end = text_view.cursor();
-        for (0..context.repeatCount()) |_| end = endOfNextWord(&text_view.buffer, end);
+        for (0..context.repeatCount()) |_| end = endOfNextWord(&text_view.file.buffer, end);
         try kill(context, text_view, text_view.cursor(), end, .forward);
     }
 
     fn backwardKillWord(context: *Context) !void {
         const text_view = view(context) orelse return;
         var start = text_view.cursor();
-        for (0..context.repeatCount()) |_| start = startOfPreviousWord(&text_view.buffer, start);
+        for (0..context.repeatCount()) |_| start = startOfPreviousWord(&text_view.file.buffer, start);
         try kill(context, text_view, start, text_view.cursor(), .backward);
     }
 
@@ -957,7 +929,7 @@ pub const commands = struct {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
         var position = text_view.cursor();
-        for (0..context.repeatCount()) |_| position = endOfParagraph(&text_view.buffer, position);
+        for (0..context.repeatCount()) |_| position = endOfParagraph(&text_view.file.buffer, position);
         text_view.setCursor(position);
     }
 
@@ -965,17 +937,17 @@ pub const commands = struct {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
         var position = text_view.cursor();
-        for (0..context.repeatCount()) |_| position = startOfParagraph(&text_view.buffer, position);
+        for (0..context.repeatCount()) |_| position = startOfParagraph(&text_view.file.buffer, position);
         text_view.setCursor(position);
     }
 
     fn backToIndentation(context: *Context) !void {
         const text_view = view(context) orelse return;
         handleShiftSelection(context, text_view);
-        const line = text_view.buffer.lineOf(text_view.cursor());
-        var position = text_view.buffer.lineStart(line);
-        const line_end = text_view.buffer.lineEnd(line);
-        while (position < line_end and isIndentation(text_view.buffer.byteAt(position))) position += 1;
+        const line = text_view.file.buffer.lineOf(text_view.cursor());
+        var position = text_view.file.buffer.lineStart(line);
+        const line_end = text_view.file.buffer.lineEnd(line);
+        while (position < line_end and isIndentation(text_view.file.buffer.byteAt(position))) position += 1;
         text_view.setCursor(position);
     }
 
@@ -997,7 +969,7 @@ pub const commands = struct {
 
     fn endOfBuffer(context: *Context) !void {
         const text_view = view(context) orelse return;
-        jumpLeavingMark(context, text_view, text_view.buffer.length());
+        jumpLeavingMark(context, text_view, text_view.file.buffer.length());
     }
 
     /// C-l: the cursor's line to the middle of the view; again, to the top; again, the bottom.
@@ -1008,7 +980,7 @@ pub const commands = struct {
             .top => .bottom,
             .bottom => .middle,
         };
-        text_view.scrollLineTo(text_view.buffer.lineOf(text_view.cursor()), text_view.recenter_position);
+        text_view.scrollLineTo(text_view.file.buffer.lineOf(text_view.cursor()), text_view.recenter_position);
     }
 
     fn gotoLine(context: *Context) !void {
@@ -1021,7 +993,7 @@ pub const commands = struct {
     /// line. A line left with nothing but spaces is emptied.
     fn newlineAndIndent(context: *Context) !void {
         const text_view = view(context) orelse return;
-        const buffer = &text_view.buffer;
+        const buffer = &text_view.file.buffer;
         const cursor = text_view.cursor();
         const line_start = buffer.lineStart(buffer.lineOf(cursor));
 
@@ -1058,8 +1030,8 @@ pub const commands = struct {
     /// line afterwards so pressing it again does the next one.
     fn commentLine(context: *Context) !void {
         const text_view = view(context) orelse return;
-        const buffer = &text_view.buffer;
-        const prefix = text_view.comment_prefix;
+        const buffer = &text_view.file.buffer;
+        const prefix = text_view.file.comment_prefix;
 
         var first_line = buffer.lineOf(text_view.cursor());
         var last_line = first_line;
@@ -1109,7 +1081,7 @@ pub const commands = struct {
 
     fn markWholeBuffer(context: *Context) !void {
         const text_view = view(context) orelse return;
-        text_view.setMark(text_view.buffer.length());
+        text_view.setMark(text_view.file.buffer.length());
         text_view.setCursor(0);
         text_view.mark_active = true;
         text_view.mark_is_temporary = false;
@@ -1123,8 +1095,8 @@ pub const commands = struct {
         const previous = context.previous_command;
         if (previous != &yank and previous != &yank_pop) return context.editor.showMessage("Previous command was not a yank", .{});
         const replacement = context.editor.kill_ring.older() orelse return;
-        const start = text_view.buffer.markerPosition(text_view.mark_marker);
-        try text_view.buffer.replace(start, text_view.cursor(), replacement);
+        const start = text_view.file.buffer.markerPosition(text_view.mark_marker);
+        try text_view.file.buffer.replace(start, text_view.cursor(), replacement);
         text_view.setMark(start);
         text_view.setCursor(start + replacement.len);
     }
@@ -1132,7 +1104,7 @@ pub const commands = struct {
     fn killRingSave(context: *Context) !void {
         const text_view = view(context) orelse return;
         const region = text_view.regionBetweenCursorAndMark() orelse return context.editor.showMessage("The mark is not set now, so there is no region", .{});
-        try context.editor.kill_ring.push(try text_view.buffer.read(region.start, region.end));
+        try context.editor.kill_ring.push(try text_view.file.buffer.read(region.start, region.end));
         text_view.deactivateMark();
     }
 
@@ -1142,7 +1114,7 @@ pub const commands = struct {
         const text_view = view(context) orelse return;
         const text = try context.editor.kill_ring.newest() orelse return context.editor.showMessage("Kill ring is empty", .{});
         const start = text_view.cursor();
-        try text_view.buffer.replace(start, start, text);
+        try text_view.file.buffer.replace(start, start, text);
         text_view.setMark(start);
         text_view.deactivateMark();
         text_view.setCursor(start + text.len);
@@ -1150,8 +1122,8 @@ pub const commands = struct {
 
     fn saveBuffer(context: *Context) !void {
         const text_view = view(context) orelse return;
-        if (!text_view.buffer.is_modified) return context.editor.showMessage("(No changes need to be saved)", .{});
-        try text_view.buffer.save();
+        if (!text_view.file.buffer.is_modified) return context.editor.showMessage("(No changes need to be saved)", .{});
+        try text_view.file.buffer.save();
         var path_buffer: [1024]u8 = undefined;
         const shown_path = directory.formatPathForDisplay(&path_buffer, text_view.path(), context.editor.home_path, false);
         context.editor.showMessage("Wrote {s}", .{shown_path});
@@ -1160,11 +1132,11 @@ pub const commands = struct {
     fn undoCommand(context: *Context) !void {
         const text_view = view(context) orelse return;
         const continuing = context.previous_command == &undo;
-        const cursor = text_view.buffer.undo(continuing) catch |err| switch (err) {
+        const cursor = text_view.file.buffer.undo(continuing) catch |err| switch (err) {
             error.NoFurtherUndoInformation => return context.editor.showMessage("No further undo information", .{}),
             else => return err,
         };
-        text_view.setCursor(@min(cursor, text_view.buffer.length()));
+        text_view.setCursor(@min(cursor, text_view.file.buffer.length()));
         context.editor.showMessage("Undo", .{});
     }
 
@@ -1178,7 +1150,7 @@ pub const commands = struct {
             text_view.tree_panel = null;
             return;
         }
-        if (text_view.syntax_tree == null) {
+        if (text_view.file.syntax_tree == null) {
             return context.editor.showMessage("No syntax tree for this file: M-x install-grammar first", .{});
         }
         text_view.tree_panel = TreePanel.init(text_view.allocator);
@@ -1192,7 +1164,7 @@ pub const commands = struct {
         if (text_view.activeRegion()) |region| {
             // The selection, searched for exactly (special characters escaped), up to the
             // end of its first line.
-            const selected = try text_view.buffer.read(region.start, region.end);
+            const selected = try text_view.file.buffer.read(region.start, region.end);
             const first_line = selected[0 .. std.mem.indexOfScalar(u8, selected, '\n') orelse selected.len];
             seed = pattern_module.escape(&seed_buffer, first_line);
             text_view.deactivateMark();
@@ -1203,7 +1175,7 @@ pub const commands = struct {
     /// M-s .: the line search for the word under the cursor, as a whole word.
     fn swiperThingAtPoint(context: *Context) !void {
         const text_view = view(context) orelse return;
-        const buffer = &text_view.buffer;
+        const buffer = &text_view.file.buffer;
         var start = text_view.cursor();
         var end = start;
         while (start > 0 and isWordCharacter(buffer.byteAt(start - 1))) start -= 1;
@@ -1219,9 +1191,9 @@ pub const commands = struct {
     fn openLineSearch(context: *Context, text_view: *TextView, seed: []const u8) !void {
         const editor = context.editor;
         if (editor.minibuffer != null) return;
-        var search = try LineSearch.init(editor.allocator, text_view.buffer.contiguousText(), text_view.cursor());
+        var search = try LineSearch.init(editor.allocator, text_view.file.buffer.contiguousText(), text_view.cursor());
         search.start_scroll = text_view.scroll.target_offset_in_points;
-        search.kinds = @import("syntax_tree.zig").highlightText(editor.allocator, text_view.language, search.text);
+        search.kinds = @import("syntax_tree.zig").highlightText(editor.allocator, text_view.file.language, search.text);
         search.text_view = text_view;
         try editor.openMinibuffer(.{ .line_search = search });
         if (seed.len > 0) try editor.minibuffer.?.setInput(seed);
@@ -1255,7 +1227,7 @@ pub const commands = struct {
         // Wrap around to the other end if the last search failed, like Emacs's second C-s.
         const wrapped_from = if (search.failing) switch (direction) {
             .forward => 0,
-            .backward => text_view.buffer.length(),
+            .backward => text_view.file.buffer.length(),
         } else from;
         text_view.runSearch(wrapped_from, direction);
     }
@@ -1424,22 +1396,6 @@ fn indentationLength(text: []const u8) usize {
     var length: usize = 0;
     while (length < text.len and isIndentation(text[length])) length += 1;
     return length;
-}
-
-/// The line-comment marker for a file, from its extension. Defaults to "//".
-fn commentPrefixFor(file_path: []const u8) []const u8 {
-    const Language = struct { extensions: []const []const u8, prefix: []const u8 };
-    const languages = [_]Language{
-        .{ .extensions = &.{ ".py", ".sh", ".bash", ".zsh", ".bashrc", ".zshrc", ".profile", ".rb", ".toml", ".yaml", ".yml", ".nix", "Makefile" }, .prefix = "#" },
-        .{ .extensions = &.{ ".el", ".lisp", ".clj", ".scm" }, .prefix = ";;" },
-        .{ .extensions = &.{ ".lua", ".sql", ".hs" }, .prefix = "--" },
-    };
-    for (languages) |language| {
-        for (language.extensions) |extension| {
-            if (std.mem.endsWith(u8, file_path, extension)) return language.prefix;
-        }
-    }
-    return "//";
 }
 
 // ---- Paragraphs ----

@@ -47,6 +47,9 @@ const grammars = @import("grammars.zig");
 const git = @import("git.zig");
 const minimap = @import("minimap.zig");
 const Buffer = @import("buffer.zig").Buffer;
+const FileBuffer = @import("file_buffer.zig").FileBuffer;
+const panes = @import("panes.zig");
+const Pane = panes.Pane;
 
 /// Commands that work wherever you are.
 pub const commands = struct {
@@ -63,7 +66,59 @@ pub const commands = struct {
     pub const go_back = Command{ .name = "go-back", .description = "Go back to the view you came from (like search results)", .run = goBack_ };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
+    pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
+    pub const split_pane_below = Command{ .name = "split-pane-below", .description = "Split this pane in two, one above the other", .run = splitPaneBelow };
+    pub const other_pane = Command{ .name = "other-pane", .description = "Select the next pane", .run = otherPane };
+    pub const close_pane = Command{ .name = "close-pane", .description = "Close this pane", .run = closePane };
+    pub const close_other_panes = Command{ .name = "close-other-panes", .description = "Close every pane but this one", .run = closeOtherPanes };
     pub const execute_extended_command = Command{ .name = "execute-extended-command", .description = "Run any command by name", .run = executeExtendedCommand };
+
+    /// C-x 3: splits the selected pane, with a copy of it on the right.
+    fn splitPaneRight(context: *Context) !void {
+        try context.editor.splitSelectedPane(.side_by_side);
+    }
+
+    /// C-x 2: splits the selected pane, with a copy of it below.
+    fn splitPaneBelow(context: *Context) !void {
+        try context.editor.splitSelectedPane(.stacked);
+    }
+
+    /// C-x o: selects the next pane, left to right, top to bottom.
+    fn otherPane(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        var list = editor.allPanes();
+        defer list.deinit(editor.allocator);
+        const index = std.mem.indexOfScalar(*Pane, list.items, editor.selected) orelse 0;
+        editor.selectPane(list.items[(index + 1) % list.items.len]);
+    }
+
+    /// C-x 0: closes the selected pane (its buffer stays open). The pane before it in
+    /// C-x o's order is selected.
+    fn closePane(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        if (editor.layout.* == .pane) return editor.showMessage("Can't close the only pane", .{});
+        var list = editor.allPanes();
+        defer list.deinit(editor.allocator);
+        const index = std.mem.indexOfScalar(*Pane, list.items, editor.selected) orelse 0;
+        const closing = editor.selected;
+        const next = list.items[if (index == 0) 1 else index - 1];
+        editor.selectPane(next);
+        _ = panes.remove(editor.allocator, editor.layout, closing);
+    }
+
+    /// C-x 1: closes every pane but the selected one, which fills the window.
+    fn closeOtherPanes(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null or editor.layout.* == .pane) return;
+        const kept = editor.selected;
+        var list = editor.allPanes();
+        defer list.deinit(editor.allocator);
+        for (list.items) |pane| {
+            if (pane != kept) _ = panes.remove(editor.allocator, editor.layout, pane);
+        }
+    }
 
     /// M-x: lists the commands that make sense where you are, recently used first.
     fn executeExtendedCommand(context: *Context) !void {
@@ -95,11 +150,11 @@ pub const commands = struct {
         const editor = context.editor;
         if (editor.minibuffer != null) return;
         if (editor.mainTextView()) |text_view| {
-            if (text_view.buffer.is_modified and context.previous_command != &kill_buffer) {
+            if (text_view.file.buffer.is_modified and context.previous_command != &kill_buffer) {
                 return editor.showMessage("{s} has unsaved changes: C-x k again to close it anyway", .{directory.lastPathComponent(text_view.path())});
             }
         }
-        editor.closeBuffer(0);
+        editor.closeBuffer(editor.shownIndex());
     }
 
     /// C-x p s: asks what to search for, in the project around the current directory
@@ -180,6 +235,11 @@ pub const global_keymap = [_]command.Binding{
     bind("C-x g", &commands.git_status),
     bind("C-x b", &commands.switch_to_buffer),
     bind("C-x k", &commands.kill_buffer),
+    bind("C-x 3", &commands.split_pane_right),
+    bind("C-x 2", &commands.split_pane_below),
+    bind("C-x o", &commands.other_pane),
+    bind("C-x 0", &commands.close_pane),
+    bind("C-x 1", &commands.close_other_panes),
     bind("C-x p s", &commands.project_search),
     bind("M-,", &commands.go_back),
     bind("M-g n", &commands.next_result),
@@ -227,7 +287,8 @@ pub const CursorLook = enum {
 
 /// What the main view is showing.
 const MainView = union(enum) {
-    text: TextView,
+    /// A file (each pane showing it has its own view of it: see panes.zig).
+    text: FileBuffer,
     directory: Dired,
     /// Two files side by side (started with --diff, or opened from the git status).
     diff: DiffView,
@@ -240,7 +301,7 @@ const MainView = union(enum) {
 
     fn deinit(self: *MainView) void {
         switch (self.*) {
-            .text => |*text_view| text_view.deinit(),
+            .text => |*file| file.deinit(),
             .directory => |*dired| dired.deinit(),
             .diff => |*diff_view| diff_view.deinit(),
             .status => |*status_view| status_view.deinit(),
@@ -253,7 +314,7 @@ const MainView = union(enum) {
     pub fn directoryPath(self: *const MainView) []const u8 {
         return switch (self.*) {
             .directory => |*dired| dired.path,
-            .text => |*text_view| directory.parentPath(text_view.path()),
+            .text => |*file| directory.parentPath(file.path()),
             .diff => |*diff_view| directory.parentPath(diff_view.rightPath()),
             .status => |*status_view| status_view.root(),
             .commit => |*commit_view| commit_view.root,
@@ -309,7 +370,13 @@ pub const Editor = struct {
     grammar_installation: ?*grammars.Installation = null,
     /// Languages whose missing grammar has been mentioned (once is enough).
     suggested_grammar: [@typeInfo(@import("syntax.zig").Language).@"enum".fields.len]bool = @splat(false),
-    /// Every open buffer, most recently shown first: the first is the one on screen.
+    /// The panes the window is split into (C-x 3, C-x 2), and the one keys go to.
+    layout: *panes.Layout = undefined,
+    selected: *Pane = undefined,
+    /// The pane a mouse press started in, while the button's down (it keeps the mouse
+    /// during a drag, even outside it).
+    pane_pressed: ?*Pane = null,
+    /// Every open buffer, most recently shown first.
     /// Opening something you already have open shows its buffer again, as you left it.
     buffers: std.ArrayList(*OpenBuffer) = .empty,
     /// A double click in the git status or a commit asking to open something, opened at
@@ -345,8 +412,6 @@ pub const Editor = struct {
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
     main_area_height: f32 = 0,
-    /// The text view's minimap's mouse state.
-    text_minimap: minimap.Minimap = .{},
 
     should_quit: bool = false,
     /// Time since the last key press, for blinking the cursor.
@@ -356,7 +421,7 @@ pub const Editor = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, fonts: Fonts, start_path: ?[]const u8) !Editor {
         const absolute_start_path = try directory.absolutePath(allocator, start_path orelse ".");
         defer allocator.free(absolute_start_path);
-        return initShowing(allocator, io, fonts, try openMainView(allocator, absolute_start_path, null, fonts.code));
+        return initShowing(allocator, io, fonts, try openMainView(allocator, absolute_start_path, null));
     }
 
     /// Opens a side-by-side diff of two files.
@@ -391,12 +456,16 @@ pub const Editor = struct {
             .kill_ring = .{ .allocator = allocator },
         };
         grammars.active = grammar_registry;
-        try editor.addBuffer(view);
+        const first_buffer = try editor.createBuffer(view);
+        editor.selected = try Pane.create(allocator, first_buffer, fonts.code);
+        editor.layout = try panes.createLeaf(allocator, editor.selected);
         return editor;
     }
 
     pub fn deinit(self: *Editor) void {
         if (self.minibuffer) |*minibuffer| minibuffer.deinit();
+        // The panes first: a pane's view of a file writes where it was into the file.
+        panes.destroy(self.allocator, self.layout);
         for (self.buffers.items) |open_buffer| {
             open_buffer.view.deinit();
             self.allocator.destroy(open_buffer);
@@ -520,7 +589,7 @@ pub const Editor = struct {
             .previous_command = self.last_command,
         };
         const view_before = self.focusedTextView();
-        const edit_count_before = if (view_before) |text_view| text_view.buffer.edit_count else 0;
+        const edit_count_before = if (view_before) |text_view| text_view.file.buffer.edit_count else 0;
         to_run.run(&context) catch |err| switch (err) {
             error.UnsavedChanges => {}, // openPath already said so
             else => self.showError(err),
@@ -530,15 +599,15 @@ pub const Editor = struct {
         self.updateSearchPreview();
         if (self.focusedTextView()) |text_view| {
             const text_commands = text_view_module.commands;
-            const kind: @TypeOf(text_view.buffer.undo_log).CommandKind = if (to_run == &text_commands.self_insert)
+            const kind: @TypeOf(text_view.file.buffer.undo_log).CommandKind = if (to_run == &text_commands.self_insert)
                 .self_insert
             else if (to_run == &text_commands.undo)
                 .undo
             else
                 .other;
-            text_view.buffer.undo_log.finishCommand(kind);
+            text_view.file.buffer.undo_log.finishCommand(kind);
             // Any edit ends the highlighted region (the mark itself stays), like Emacs.
-            if (text_view == view_before and text_view.buffer.edit_count != edit_count_before) text_view.deactivateMark();
+            if (text_view == view_before and text_view.file.buffer.edit_count != edit_count_before) text_view.deactivateMark();
         }
         self.last_command = to_run;
     }
@@ -589,7 +658,7 @@ pub const Editor = struct {
 
     /// The file in the main view, if it's showing one (even while the minibuffer is open).
     pub fn mainTextView(self: *Editor) ?*TextView {
-        return if (self.shownView().* == .text) &self.shownView().*.text else null;
+        return if (self.selected.text_view) |*text_view| text_view else null;
     }
 
     pub fn focusedDiff(self: *Editor) ?*DiffView {
@@ -625,46 +694,105 @@ pub const Editor = struct {
 
     // ---- Buffers ----
 
-    /// The view on screen: the most recently shown buffer's.
+    /// What the selected pane shows.
     pub fn shownView(self: *const Editor) *MainView {
-        return &self.buffers.items[0].view;
+        return &self.selected.shows.view;
     }
 
-    /// Adds a buffer for `view` and shows it. Takes ownership of `view`, even on failure.
-    fn addBuffer(self: *Editor, view: MainView) !void {
+    /// Adds a buffer for `view` (most recent first), without showing it. Takes ownership
+    /// of `view`, even on failure.
+    fn createBuffer(self: *Editor, view: MainView) !*OpenBuffer {
         var owned_view = view;
         errdefer owned_view.deinit();
         const open_buffer = try self.allocator.create(OpenBuffer);
         errdefer self.allocator.destroy(open_buffer);
         open_buffer.* = .{ .view = owned_view };
         try self.buffers.insert(self.allocator, 0, open_buffer);
-        if (open_buffer.view == .text) {
-            self.useInstalledGrammar(&open_buffer.view.text);
-            self.closeOldFiles();
-        }
+        if (open_buffer.view == .text) self.useInstalledGrammar(&open_buffer.view.text);
+        return open_buffer;
     }
 
-    /// Shows the buffer at `index` (moving it to the front). The git status is read again
-    /// whenever it's shown, so it's never out of date.
+    /// Adds a buffer for `view` and shows it in the selected pane. Takes ownership of
+    /// `view`, even on failure.
+    fn addBuffer(self: *Editor, view: MainView) !void {
+        const open_buffer = try self.createBuffer(view);
+        try self.selected.show(open_buffer, self.code_font);
+        if (open_buffer.view == .text) self.closeOldFiles();
+    }
+
+    /// Shows the buffer at `index` in the selected pane (moving it to the front). The git
+    /// status is read again whenever it's shown, so it's never out of date.
     fn showBuffer(self: *Editor, index: usize) void {
         const open_buffer = self.buffers.orderedRemove(index);
         self.buffers.insert(self.allocator, 0, open_buffer) catch unreachable; // it had room
+        self.selected.show(open_buffer, self.code_font) catch |err| self.showError(err);
         if (open_buffer.view == .status) open_buffer.view.status.refresh() catch {};
     }
 
-    /// Closes the buffer at `index`. If it was the only one, shows the directory it was in.
+    /// Where the selected pane's buffer is in the list.
+    fn shownIndex(self: *const Editor) usize {
+        return std.mem.indexOfScalar(*OpenBuffer, self.buffers.items, self.selected.shows) orelse 0;
+    }
+
+    /// Makes `pane` the one keys go to. Its buffer becomes the most recent.
+    pub fn selectPane(self: *Editor, pane: *Pane) void {
+        if (pane == self.selected) return;
+        self.selected = pane;
+        const index = self.shownIndex();
+        const open_buffer = self.buffers.orderedRemove(index);
+        self.buffers.insert(self.allocator, 0, open_buffer) catch unreachable; // it had room
+    }
+
+    /// Splits the selected pane in two; the new half shows the same buffer, at the same
+    /// place. The selection stays where it was, like Emacs.
+    fn splitSelectedPane(self: *Editor, direction: panes.Direction) !void {
+        if (self.minibuffer != null) return;
+        // A file's new view starts where this one is.
+        if (self.selected.text_view) |*text_view| {
+            text_view.file.last_cursor = text_view.cursor();
+            text_view.file.last_scroll = text_view.scroll.offset_in_points;
+        }
+        const new_pane = try Pane.create(self.allocator, self.selected.shows, self.code_font);
+        errdefer new_pane.destroy();
+        try panes.split(self.allocator, self.layout, self.selected, new_pane, direction);
+    }
+
+    /// Every pane, in reading order. The caller frees the list.
+    fn allPanes(self: *const Editor) std.ArrayList(*Pane) {
+        var list: std.ArrayList(*Pane) = .empty;
+        panes.panesInOrder(self.layout, &list, self.allocator) catch {};
+        return list;
+    }
+
+    fn isShownInAPane(self: *const Editor, open_buffer: *const OpenBuffer) bool {
+        var list = self.allPanes();
+        defer list.deinit(self.allocator);
+        for (list.items) |pane| {
+            if (pane.shows == open_buffer) return true;
+        }
+        return false;
+    }
+
+    /// Closes the buffer at `index`. Panes showing it show the most recent other buffer
+    /// instead; if it was the only one, the directory it was in.
     fn closeBuffer(self: *Editor, index: usize) void {
         var fallback_buffer: [1024]u8 = undefined;
         const fallback = copyInto(&fallback_buffer, self.buffers.items[index].view.directoryPath());
-        const open_buffer = self.buffers.orderedRemove(index);
-        open_buffer.view.deinit();
-        self.allocator.destroy(open_buffer);
+        const closing = self.buffers.orderedRemove(index);
         if (self.buffers.items.len == 0) {
             const dired = Dired.open(self.allocator, fallback, null) catch Dired.open(self.allocator, "/", null) catch @panic("can't open any directory");
-            self.addBuffer(.{ .directory = dired }) catch @panic("out of memory");
-        } else if (index == 0 and self.buffers.items[0].view == .status) {
-            self.buffers.items[0].view.status.refresh() catch {};
+            _ = self.createBuffer(.{ .directory = dired }) catch @panic("out of memory");
         }
+        // Move the panes off it before it goes (a pane's view of a file writes into it).
+        var list = self.allPanes();
+        defer list.deinit(self.allocator);
+        for (list.items) |pane| {
+            if (pane.shows != closing) continue;
+            pane.show(self.buffers.items[0], self.code_font) catch @panic("out of memory");
+            if (self.buffers.items[0].view == .status) self.buffers.items[0].view.status.refresh() catch {};
+        }
+        closing.view.deinit();
+        self.allocator.destroy(closing);
     }
 
     /// The buffer showing `view_kind` for which `matches` says yes, if one's open.
@@ -695,7 +823,7 @@ pub const Editor = struct {
         while (file_count > max_open_files and index > 1) {
             index -= 1;
             const view = &self.buffers.items[index].view;
-            if (view.* != .text or view.text.buffer.is_modified) continue;
+            if (view.* != .text or view.text.buffer.is_modified or self.isShownInAPane(self.buffers.items[index])) continue;
             self.closeBuffer(index);
             file_count -= 1;
         }
@@ -712,9 +840,8 @@ pub const Editor = struct {
             return self.addBuffer(.{ .directory = try Dired.open(self.allocator, path, name_to_select) });
         }
         if (self.showExisting(path, isFileAt)) return;
-        var text_view = try TextView.open(self.allocator, path, self.code_font);
-        text_view.visible_height_in_points = self.main_area_height;
-        try self.addBuffer(.{ .text = text_view });
+        try self.addBuffer(.{ .text = try FileBuffer.open(self.allocator, path) });
+        if (self.mainTextView()) |text_view| text_view.visible_height_in_points = self.main_area_height;
     }
 
     fn isFileAt(path: []const u8, view: *const MainView) bool {
@@ -725,23 +852,25 @@ pub const Editor = struct {
         return view.* == .directory and std.mem.eql(u8, view.directory.path, path);
     }
 
-    /// q (or M-,): back to the buffer shown before this one. This one goes to the back of
-    /// the list (it stays open), except search results, which q closes: a new search
-    /// replaces them anyway.
+    /// q (or M-,): back to the buffer shown before this one, in this pane. This one goes
+    /// to the back of the list (it stays open), except search results, which q closes: a
+    /// new search replaces them anyway.
     pub fn goBack(self: *Editor) void {
         if (self.minibuffer != null or self.buffers.items.len < 2) return;
-        if (self.shownView().* == .results) return self.closeBuffer(0);
-        const shown = self.buffers.orderedRemove(0);
+        const shown = self.selected.shows;
+        const index = std.mem.indexOfScalar(*OpenBuffer, self.buffers.items, shown) orelse return;
+        if (shown.view == .results) return self.closeBuffer(index);
+        _ = self.buffers.orderedRemove(index);
         self.buffers.append(self.allocator, shown) catch unreachable; // it had room
-        if (self.buffers.items[0].view == .status) self.buffers.items[0].view.status.refresh() catch {};
+        self.showBuffer(0);
     }
 
     /// Gives a file a syntax tree, if its language's grammar is installed. If it isn't,
     /// says how to install it (once per language).
-    fn useInstalledGrammar(self: *Editor, text_view: *TextView) void {
-        if (self.grammar_registry.forLanguage(text_view.language)) |grammar| return text_view.useGrammar(grammar);
-        const name = grammars.grammarNameFor(text_view.language) orelse return;
-        const index = @intFromEnum(text_view.language);
+    fn useInstalledGrammar(self: *Editor, file: *FileBuffer) void {
+        if (self.grammar_registry.forLanguage(file.language)) |grammar| return file.useGrammar(grammar);
+        const name = grammars.grammarNameFor(file.language) orelse return;
+        const index = @intFromEnum(file.language);
         if (self.suggested_grammar[index]) return;
         self.suggested_grammar[index] = true;
         self.showMessage("No {s} grammar installed, so this file isn't coloured: M-x install-grammar", .{name});
@@ -791,7 +920,8 @@ pub const Editor = struct {
         const memory = arena.allocator();
         var entries: std.ArrayList(buffer_list.Entry) = .empty;
         for ([_]bool{ true, false }) |files_pass| {
-            for (self.buffers.items[1..]) |open_buffer| {
+            for (self.buffers.items) |open_buffer| {
+                if (open_buffer == self.selected.shows) continue;
                 const view = &open_buffer.view;
                 if ((view.* == .text) != files_pass) continue;
                 var path_buffer: [1024]u8 = undefined;
@@ -1019,7 +1149,7 @@ pub const Editor = struct {
         text_view.visible_height_in_points = self.main_area_height;
         text_view.goToLine(line.number);
         const column = if (line.matches.len > 0) line.matches[0].start else 0;
-        text_view.setCursor(@min(text_view.cursor() + column, text_view.buffer.lineEnd(line.number -| 1)));
+        text_view.setCursor(@min(text_view.cursor() + column, text_view.file.buffer.lineEnd(line.number -| 1)));
     }
 
     /// Opens a file (its buffer, if it's open) with the cursor at the start of
@@ -1048,9 +1178,9 @@ pub const Editor = struct {
         return allocator.dupe(u8, buffer.contiguousText());
     }
 
-    fn openMainView(allocator: std.mem.Allocator, path: []const u8, name_to_select: ?[]const u8, font: *const kit.Font) !MainView {
+    fn openMainView(allocator: std.mem.Allocator, path: []const u8, name_to_select: ?[]const u8) !MainView {
         if (directory.isDirectory(path)) return .{ .directory = try Dired.open(allocator, path, name_to_select) };
-        return .{ .text = try TextView.open(allocator, path, font) };
+        return .{ .text = try FileBuffer.open(allocator, path) };
     }
 
     pub fn closeMinibuffer(self: *Editor) void {
@@ -1134,84 +1264,43 @@ pub const Editor = struct {
         self.minibuffer_height_in_points = kit.glideTowards(self.minibuffer_height_in_points, minibuffer_line_count * line_height, minibuffer_slide_speed, app.seconds_since_last_frame);
         const minibuffer: kit.Rect = .{ .x = 0, .y = window_height - self.minibuffer_height_in_points, .width = window_width, .height = self.minibuffer_height_in_points };
         const modeline_height = line_height + 2 * theme.modeline_vertical_padding;
-        const modeline: kit.Rect = .{ .x = 0, .y = minibuffer.y - modeline_height, .width = window_width, .height = modeline_height };
         const title_bar_height = app.title_bar_height_in_points;
-        const main_area: kit.Rect = .{ .x = 0, .y = title_bar_height, .width = window_width, .height = modeline.y - title_bar_height };
-        self.main_area_height = main_area.height;
+        // The panes fill the space between the title bar and the minibuffer, each with
+        // its modeline at its bottom.
+        const panes_area: kit.Rect = .{ .x = 0, .y = title_bar_height, .width = window_width, .height = minibuffer.y - title_bar_height };
+        var placed: std.ArrayList(panes.Placed) = .empty;
+        defer placed.deinit(self.allocator);
+        var dividers: std.ArrayList(kit.Rect) = .empty;
+        defer dividers.deinit(self.allocator);
+        panes.place(self.layout, panes_area, &placed, &dividers, self.allocator) catch {};
 
-        switch (self.shownView().*) {
-            // While the minibuffer has focus, the text cursor is an outline, like Emacs.
-            .text => |*text_view| {
-                // With the tree panel open, it takes the right part of the window.
-                var text_area = main_area;
-                var panel_area: ?kit.Rect = null;
-                if (text_view.tree_panel != null and text_view.syntax_tree != null) {
-                    const panel_width = @round(main_area.width * 0.38);
-                    text_area.width -= panel_width;
-                    panel_area = .{ .x = text_area.x + text_area.width + 1, .y = main_area.y, .width = panel_width - 1, .height = main_area.height };
-                }
-                // The minimap lies over the text's right edge, in place of the scrollbar,
-                // when there's room for it. It gets the mouse before the text.
-                const shows_minimap = self.show_minimap and text_area.width > 4 * theme.minimap_width;
-                const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
-                text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
-                if (shows_minimap) {
-                    const column = text_view.minimapColumn(self.minimap_font);
-                    if (self.text_minimap.handleMouse(minimap_area, &column, app.mouse)) |line| text_view.centerOnLine(line);
-                }
-                // The wheel scrolls whichever side the mouse is over.
-                const text_scroll = if (panel_area != null and app.mouse.isOver(panel_area.?)) 0 else app.scroll_delta_y_in_points;
-                renderer.setClip(text_area);
-                const clicked = text_view.draw(renderer, text_area, text_scroll, app.seconds_since_last_frame, app.mouse, if (self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused));
-                renderer.setClip(null);
-                if (clicked) self.afterClick();
-                if (shows_minimap) {
-                    const column = text_view.minimapColumn(self.minimap_font);
-                    minimap.draw(renderer, minimap_area, &column, self.text_minimap.isDragging());
-                }
-                if (panel_area) |area| {
-                    renderer.drawRect(.{ .x = area.x - 1, .y = area.y, .width = 1, .height = area.height }, .{ .fill_color = theme.diff_divider });
-                    if (text_view.tree_panel.?.draw(renderer, area, self.code_font, &text_view.syntax_tree.?, &text_view.buffer, text_view.cursor(), app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse)) |position| {
-                        text_view.setCursor(position);
-                    }
-                }
-                app.setPointer(if (text_view.wantsTextPointer(app.mouse, text_area)) .text else .arrow);
-            },
-            .diff => |*diff_view| {
-                diff_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, self.home_path);
-                app.setPointer(.arrow);
-            },
-            .status => |*status_view| {
-                // Opened after this view is drawn, since opening replaces it.
-                if (status_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse)) |request| {
-                    self.pending_open_from_status = request;
-                }
-                app.setPointer(.arrow);
-            },
-            .commit => |*commit_view| {
-                if (commit_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse)) |file_index| {
-                    self.pending_open_from_commit = file_index;
-                }
-                app.setPointer(.arrow);
-            },
-            .results => |*results_view| {
-                if (results_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse)) |id| {
-                    self.pending_open_from_results = id;
-                }
-                app.setPointer(.arrow);
-            },
-            .directory => |*dired| {
-                const outcome = dired.draw(renderer, font, self.code_bold_font, main_area, self.home_path, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, now_in_seconds);
-                if (outcome.clicked) self.afterClick();
-                app.setPointer(.arrow);
-                // Opened after this view is drawn, since opening replaces it.
-                if (outcome.open_selected) self.pending_open_from_dired = true;
-            },
+        // The mouse belongs to the pane it's over, or, while dragging, the pane the drag
+        // started in. A click selects the pane it's in first, so it acts there.
+        const mouse = app.mouse;
+        var pane_under_mouse: ?*Pane = null;
+        for (placed.items) |item| {
+            if (mouse.isOver(item.rect)) pane_under_mouse = item.pane;
         }
+        if (mouse.left_button_was_pressed) {
+            self.pane_pressed = pane_under_mouse;
+            if (pane_under_mouse) |pane| self.selectPane(pane);
+        } else if (!mouse.left_button_is_down) {
+            self.pane_pressed = null;
+        }
+        const pane_with_mouse = self.pane_pressed orelse pane_under_mouse;
+
+        for (placed.items) |item| {
+            const area: kit.Rect = .{ .x = item.rect.x, .y = item.rect.y, .width = item.rect.width, .height = item.rect.height - modeline_height };
+            const has_mouse = item.pane == pane_with_mouse;
+            if (item.pane == self.selected) self.main_area_height = area.height;
+            self.drawPane(renderer, app, item.pane, area, if (has_mouse) mouse else .{}, if (has_mouse) app.scroll_delta_y_in_points else 0, now_in_seconds);
+            self.drawModeline(renderer, item.pane, .{ .x = area.x, .y = area.y + area.height, .width = area.width, .height = modeline_height });
+        }
+        for (dividers.items) |divider| renderer.drawRect(divider, .{ .fill_color = theme.pane_divider });
+        if (pane_with_mouse == null) app.setPointer(.arrow);
 
         // Drawn after the main view, so they cover anything scrolled behind them.
         self.drawTitleBar(renderer, window_width, title_bar_height, app.title_bar_buttons_right_edge_in_points);
-        self.drawModeline(renderer, modeline);
         renderer.drawRect(minibuffer, .{ .fill_color = theme.background });
         if (self.minibuffer) |*open_minibuffer| {
             open_minibuffer.draw(renderer, font, self.code_bold_font, minibuffer, self.home_path, now_in_seconds, self.cursorLook(app.window_is_focused), self.message_buffer[0..self.message_length]);
@@ -1237,6 +1326,74 @@ pub const Editor = struct {
         if (self.pending_open_from_dired) {
             self.pending_open_from_dired = false;
             self.runCommand(&dired_module.commands.find_file, null);
+        }
+    }
+
+    /// Draws what `pane` shows in `area`. `mouse` and `scroll_delta` are nothing unless the
+    /// mouse is this pane's.
+    fn drawPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, area: kit.Rect, mouse: kit.Mouse, scroll_delta: f32, now_in_seconds: i64) void {
+        const seconds = app.seconds_since_last_frame;
+        const is_selected = pane == self.selected;
+        const owns_pointer = mouse.is_in_window;
+        if (pane.text_view) |*text_view| {
+            // With the tree panel open, it takes the right part of the pane.
+            var text_area = area;
+            var panel_area: ?kit.Rect = null;
+            if (text_view.tree_panel != null and text_view.file.syntax_tree != null) {
+                const panel_width = @round(area.width * 0.38);
+                text_area.width -= panel_width;
+                panel_area = .{ .x = text_area.x + text_area.width + 1, .y = area.y, .width = panel_width - 1, .height = area.height };
+            }
+            // The minimap lies over the text's right edge, in place of the scrollbar,
+            // when there's room for it. It gets the mouse before the text.
+            const shows_minimap = self.show_minimap and text_area.width > 6 * theme.minimap_width;
+            const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
+            text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
+            if (shows_minimap) {
+                const column = text_view.minimapColumn(self.minimap_font);
+                if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |line| text_view.centerOnLine(line);
+            }
+            // The wheel scrolls whichever side the mouse is over. Only the selected pane
+            // shows a live cursor; the others show where theirs is with an outline.
+            const text_scroll = if (panel_area != null and mouse.isOver(panel_area.?)) 0 else scroll_delta;
+            const look: CursorLook = if (!is_selected or self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused);
+            renderer.setClip(text_area);
+            const clicked = text_view.draw(renderer, text_area, text_scroll, seconds, mouse, look);
+            renderer.setClip(null);
+            if (clicked) self.afterClick();
+            if (shows_minimap) {
+                const column = text_view.minimapColumn(self.minimap_font);
+                minimap.draw(renderer, minimap_area, &column, pane.minimap.isDragging());
+            }
+            if (panel_area) |panel| {
+                renderer.drawRect(.{ .x = panel.x - 1, .y = panel.y, .width = 1, .height = panel.height }, .{ .fill_color = theme.diff_divider });
+                if (text_view.tree_panel.?.draw(renderer, panel, self.code_font, &text_view.file.syntax_tree.?, &text_view.file.buffer, text_view.cursor(), scroll_delta, seconds, mouse)) |position| {
+                    text_view.setCursor(position);
+                }
+            }
+            if (owns_pointer) app.setPointer(if (text_view.wantsTextPointer(mouse, text_area)) .text else .arrow);
+            return;
+        }
+        if (owns_pointer) app.setPointer(.arrow);
+        // Clicks that open something are acted on after drawing, since opening replaces
+        // what this pane shows.
+        switch (pane.shows.view) {
+            .text => {},
+            .diff => |*diff_view| diff_view.draw(renderer, area, scroll_delta, seconds, mouse, self.home_path),
+            .status => |*status_view| {
+                if (status_view.draw(renderer, area, scroll_delta, seconds, mouse)) |request| self.pending_open_from_status = request;
+            },
+            .commit => |*commit_view| {
+                if (commit_view.draw(renderer, area, scroll_delta, seconds, mouse)) |file_index| self.pending_open_from_commit = file_index;
+            },
+            .results => |*results_view| {
+                if (results_view.draw(renderer, area, scroll_delta, seconds, mouse)) |id| self.pending_open_from_results = id;
+            },
+            .directory => |*dired| {
+                const outcome = dired.draw(renderer, self.code_font, self.code_bold_font, area, self.home_path, scroll_delta, seconds, mouse, now_in_seconds);
+                if (outcome.clicked) self.afterClick();
+                if (outcome.open_selected) self.pending_open_from_dired = true;
+            },
         }
     }
 
@@ -1266,7 +1423,7 @@ pub const Editor = struct {
         renderer.drawRect(.{ .x = 0, .y = 0, .width = window_width, .height = title_bar_height }, .{ .fill_color = theme.background });
         var path_buffer: [1024]u8 = undefined;
         const full_title = switch (self.shownView().*) {
-            .text => |text_view| directory.formatPathForDisplay(&path_buffer, text_view.path(), self.home_path, false),
+            .text => |file| directory.formatPathForDisplay(&path_buffer, file.path(), self.home_path, false),
             .directory => |dired| directory.formatPathForDisplay(&path_buffer, dired.path, self.home_path, true),
             // "old.zig  vs  new.zig", or just the path for two versions of one file.
             .diff => |diff_view| if (std.mem.eql(u8, diff_view.leftPath(), diff_view.rightPath()))
@@ -1287,27 +1444,30 @@ pub const Editor = struct {
     }
 
     /// "**  main.zig" (unsaved changes), "--  main.zig" (saved), or "%%  src/" for a
-    /// directory (read-only), like Emacs's modeline.
-    fn drawModeline(self: *const Editor, renderer: *kit.Renderer, modeline: kit.Rect) void {
-        renderer.drawRect(modeline, .{ .fill_color = theme.modeline_background });
+    /// directory (read-only), like Emacs's modeline. The selected pane's stands out.
+    fn drawModeline(self: *const Editor, renderer: *kit.Renderer, pane: *const Pane, modeline: kit.Rect) void {
+        const is_selected = pane == self.selected;
+        renderer.drawRect(modeline, .{ .fill_color = if (is_selected) theme.modeline_background else theme.modeline_inactive_background });
+        const text_color = if (is_selected) theme.text else theme.title_text;
         var name_buffer: [512]u8 = undefined;
-        const status, const name = switch (self.shownView().*) {
-            .text => |text_view| .{ if (text_view.buffer.is_modified) "**" else "--", directory.lastPathComponent(text_view.path()) },
-            .diff => |diff_view| .{ "%%", directory.lastPathComponent(diff_view.rightPath()) },
-            .status => |status_view| .{ "%%", directory.lastPathComponent(status_view.root()) },
-            .commit => |commit_view| .{ "%%", commit_view.details.short_hash },
-            .results => |results_view| .{ "%%", results_view.query() },
-            .directory => |dired| .{ "%%", if (std.mem.eql(u8, dired.path, "/"))
+        const status, const name = switch (pane.shows.view) {
+            .text => |*file| .{ if (file.buffer.is_modified) "**" else "--", directory.lastPathComponent(file.path()) },
+            .diff => |*diff_view| .{ "%%", directory.lastPathComponent(diff_view.rightPath()) },
+            .status => |*status_view| .{ "%%", directory.lastPathComponent(status_view.root()) },
+            .commit => |*commit_view| .{ "%%", commit_view.details.short_hash },
+            .results => |*results_view| .{ "%%", results_view.query() },
+            .directory => |*dired| .{ "%%", if (std.mem.eql(u8, dired.path, "/"))
                 "/"
             else
                 std.fmt.bufPrint(&name_buffer, "{s}/", .{directory.lastPathComponent(dired.path)}) catch "" },
         };
         const text_top = modeline.y + theme.modeline_vertical_padding;
-        renderer.drawText(self.code_font, status, theme.side_padding, text_top, theme.text);
-        const name_x = theme.side_padding + 4 * self.code_font.measureLineWidth("m");
+        const left = modeline.x + theme.side_padding;
+        renderer.drawText(self.code_font, status, left, text_top, text_color);
+        const name_x = left + 4 * self.code_font.measureLineWidth("m");
         var fitted_buffer: [512]u8 = undefined;
-        const fitted_name = kit.fitText(&fitted_buffer, name, self.code_bold_font, modeline.width - name_x - theme.side_padding, .middle);
-        renderer.drawText(self.code_bold_font, fitted_name, name_x, text_top, theme.text);
+        const fitted_name = kit.fitText(&fitted_buffer, name, self.code_bold_font, modeline.x + modeline.width - name_x - theme.side_padding, .middle);
+        renderer.drawText(self.code_bold_font, fitted_name, name_x, text_top, text_color);
     }
 
     /// The minibuffer's one line while closed: a half-typed key sequence ("C-x-"), the

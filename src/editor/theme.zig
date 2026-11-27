@@ -15,6 +15,10 @@ fn hex(comptime rgb: u24) kit.Color {
 // Surfaces
 pub const background = hex(0x171717);
 pub const modeline_background = hex(0x272727);
+/// The modelines of the panes that aren't selected.
+pub const modeline_inactive_background = hex(0x1e1e1e);
+/// The line between two panes.
+pub const pane_divider = hex(0x272727);
 /// Behind the selected candidate in the minibuffer, the current line in dired, and the
 /// minibuffer's path when it names something that exists.
 pub const selection_background = hex(0x444444);

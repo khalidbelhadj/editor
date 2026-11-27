@@ -26,6 +26,7 @@ const files_under = @import("files_under.zig");
 const CommandList = @import("command_list.zig").CommandList;
 const text_view_module = @import("text_view.zig");
 const TextView = text_view_module.TextView;
+const FileBuffer = @import("file_buffer.zig").FileBuffer;
 const Prompt = @import("prompt.zig").Prompt;
 const LineSearch = @import("line_search.zig").LineSearch;
 const BufferList = @import("buffer_list.zig").BufferList;
@@ -124,6 +125,8 @@ pub const Minibuffer = struct {
     /// What's typed, as an ordinary one-line text buffer: while the minibuffer is open,
     /// the text editing commands (C-a, M-f, C-k, C-SPC, C-y, C-/, ...) act on it.
     input_view: TextView,
+    /// The text the input view shows (on the heap, so the view's pointer to it stays good).
+    input_file: *FileBuffer,
     /// A copy of what's typed, for matching and drawing. Kept in step by `syncInput`.
     input_buffer: [max_input_length]u8 = undefined,
     input_length: usize = 0,
@@ -139,19 +142,25 @@ pub const Minibuffer = struct {
     /// Takes ownership of `source`. `font` is what the input is drawn (and measured) in.
     pub fn open(allocator: std.mem.Allocator, source: Source, font: *const kit.Font) !Minibuffer {
         var source_to_own = source;
-        const input_view = TextView.initWithText(allocator, "", font) catch |err| {
-            source_to_own.deinit();
-            return err;
-        };
-        var self: Minibuffer = .{ .allocator = allocator, .source = source_to_own, .input_view = input_view };
-        errdefer self.deinit();
-        try self.refilter();
+        errdefer source_to_own.deinit();
+        // On the heap: the view points to it, and the minibuffer itself gets moved.
+        const input_file = try allocator.create(FileBuffer);
+        errdefer allocator.destroy(input_file);
+        input_file.* = try FileBuffer.initWithText(allocator, "");
+        errdefer input_file.deinit();
+        const input_view = try TextView.init(allocator, input_file, font);
+        var self: Minibuffer = .{ .allocator = allocator, .source = source_to_own, .input_file = input_file, .input_view = input_view };
+        // Out of memory here just leaves the list empty (each part above has already
+        // promised to clean up after itself if anything fails).
+        self.refilter() catch {};
         return self;
     }
 
     pub fn deinit(self: *Minibuffer) void {
         self.matching_entry_indices.deinit(self.allocator);
         self.input_view.deinit();
+        self.input_file.deinit();
+        self.allocator.destroy(self.input_file);
         self.source.deinit();
     }
 
@@ -159,7 +168,7 @@ pub const Minibuffer = struct {
     /// copies it and filters the list again. Line breaks (from yanking several lines)
     /// become spaces, since the input is one line.
     pub fn syncInput(self: *Minibuffer) !void {
-        const buffer = &self.input_view.buffer;
+        const buffer = &self.input_view.file.buffer;
         while (std.mem.indexOfScalar(u8, buffer.contiguousText(), '\n')) |line_break| {
             try buffer.replace(line_break, line_break + 1, " ");
         }
@@ -250,8 +259,8 @@ pub const Minibuffer = struct {
     /// Replaces what's typed (the cursor goes to the end) and filters the list again.
     pub fn setInput(self: *Minibuffer, text: []const u8) !void {
         try self.input_view.replaceAllText(text[0..@min(text.len, max_input_length)]);
-        const length = self.input_view.buffer.length();
-        @memcpy(self.input_buffer[0..length], self.input_view.buffer.contiguousText());
+        const length = self.input_view.file.buffer.length();
+        @memcpy(self.input_buffer[0..length], self.input_view.file.buffer.contiguousText());
         self.input_length = length;
         try self.refilter();
     }

@@ -1,0 +1,77 @@
+//! A file being edited: its text and what's known about it (its language, its syntax
+//! tree). It's shared by every pane showing the file; each pane has its own view of it
+//! (cursor, scroll, ...: see text_view.zig), like Emacs's buffers and windows.
+
+const std = @import("std");
+const Buffer = @import("buffer.zig").Buffer;
+const syntax = @import("syntax.zig");
+const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
+const grammars = @import("grammars.zig");
+
+pub const FileBuffer = struct {
+    allocator: std.mem.Allocator,
+    buffer: Buffer,
+    /// Which language to highlight the file as (from its name).
+    language: syntax.Language,
+    /// What starts a line comment in this file's language, for M-;.
+    comment_prefix: []const u8,
+    /// The file's syntax tree, when its language's grammar is installed (see
+    /// grammars.zig). It colours the file; without one, the file is uncoloured.
+    syntax_tree: ?SyntaxTree = null,
+    /// Where the last pane showing it left off, so the next pane to show it starts there.
+    last_cursor: usize = 0,
+    last_scroll: f32 = 0,
+
+    pub fn open(allocator: std.mem.Allocator, file_path: []const u8) !FileBuffer {
+        return .{
+            .allocator = allocator,
+            .buffer = try Buffer.initFromFile(allocator, file_path),
+            .language = syntax.Language.forPath(file_path),
+            .comment_prefix = commentPrefixFor(file_path),
+        };
+    }
+
+    /// Text that isn't a file, like the minibuffer's input.
+    pub fn initWithText(allocator: std.mem.Allocator, text: []const u8) !FileBuffer {
+        return .{
+            .allocator = allocator,
+            .buffer = try Buffer.initWithText(allocator, text),
+            .language = .plain,
+            .comment_prefix = "//",
+            .last_cursor = text.len,
+        };
+    }
+
+    pub fn deinit(self: *FileBuffer) void {
+        if (self.syntax_tree) |*tree| tree.deinit();
+        self.buffer.deinit();
+    }
+
+    pub fn path(self: *const FileBuffer) []const u8 {
+        return self.buffer.file_path orelse "";
+    }
+
+    /// Starts keeping a syntax tree with `grammar`, which then colours the file.
+    pub fn useGrammar(self: *FileBuffer, grammar: *const grammars.Grammar) void {
+        if (self.syntax_tree != null) return;
+        self.syntax_tree = SyntaxTree.init(self.allocator, grammar) catch return;
+        self.buffer.records_syntax_edits = true;
+        self.buffer.syntax_edits.clearRetainingCapacity();
+    }
+};
+
+/// The line-comment marker for a file, from its name. Defaults to "//".
+fn commentPrefixFor(file_path: []const u8) []const u8 {
+    const Language = struct { extensions: []const []const u8, prefix: []const u8 };
+    const languages = [_]Language{
+        .{ .extensions = &.{ ".py", ".sh", ".bash", ".zsh", ".bashrc", ".zshrc", ".profile", ".rb", ".toml", ".yaml", ".yml", ".nix", "Makefile" }, .prefix = "#" },
+        .{ .extensions = &.{ ".el", ".lisp", ".clj", ".scm" }, .prefix = ";;" },
+        .{ .extensions = &.{ ".lua", ".sql", ".hs" }, .prefix = "--" },
+    };
+    for (languages) |language| {
+        for (language.extensions) |extension| {
+            if (std.mem.endsWith(u8, file_path, extension)) return language.prefix;
+        }
+    }
+    return "//";
+}

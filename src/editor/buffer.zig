@@ -50,6 +50,8 @@ pub const Buffer = struct {
     /// Every marker's position, indexed by the Marker's number. `replace` keeps them all
     /// in step with the text.
     marker_positions: std.ArrayList(usize) = .empty,
+    /// Markers given back (`removeMarker`), for `addMarker` to reuse.
+    free_markers: std.ArrayList(Marker) = .empty,
     /// Edits since the syntax tree last caught up, recorded while `records_syntax_edits`
     /// is set (a file with a syntax tree). The tree applies and clears them.
     syntax_edits: std.ArrayList(SyntaxEdit) = .empty,
@@ -83,6 +85,7 @@ pub const Buffer = struct {
         self.undo_log.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
         self.marker_positions.deinit(self.allocator);
+        self.free_markers.deinit(self.allocator);
         self.syntax_edits.deinit(self.allocator);
         if (self.file_path) |path| self.allocator.free(path);
     }
@@ -139,8 +142,17 @@ pub const Buffer = struct {
     // ---- Markers ----
 
     pub fn addMarker(self: *Buffer, position: usize) !Marker {
+        if (self.free_markers.pop()) |marker| {
+            self.setMarker(marker, position);
+            return marker;
+        }
         try self.marker_positions.append(self.allocator, position);
         return @enumFromInt(self.marker_positions.items.len - 1);
+    }
+
+    /// Gives a marker back when whatever used it (a pane's view of the file) goes away.
+    pub fn removeMarker(self: *Buffer, marker: Marker) void {
+        self.free_markers.append(self.allocator, marker) catch {}; // it's just not reused
     }
 
     pub fn markerPosition(self: *const Buffer, marker: Marker) usize {
