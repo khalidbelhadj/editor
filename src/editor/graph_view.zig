@@ -134,6 +134,12 @@ const PopoverAnchor = struct {
     node: usize,
     kind: union(enum) { port: ?usize, closed_box },
 
+    /// A port's popover has a header (the function it leads to: click it to follow the
+    /// call); a closed box's doesn't (the box beside it already says which it is).
+    fn hasHeader(self: PopoverAnchor) bool {
+        return self.kind == .port;
+    }
+
     fn eql(a: PopoverAnchor, b: PopoverAnchor) bool {
         if (a.node != b.node or std.meta.activeTag(a.kind) != std.meta.activeTag(b.kind)) return false;
         return switch (a.kind) {
@@ -156,7 +162,7 @@ const Popover = struct {
 
 /// How long the mouse rests on something before its popover opens, and how long it can
 /// be away before the popover closes (time to cross the gap into it).
-const popover_open_delay = 0.2;
+const popover_open_delay = 0.5;
 const popover_close_delay = 0.2;
 /// The gap between a box and its popover, the widest it gets, and the most lines it shows.
 const popover_gap = 10;
@@ -498,6 +504,47 @@ pub const GraphView = struct {
             target.x + target.width / 2 - area.width / (2 * self.zoom),
             target.y + shown_height / 2 - area.height / (2 * self.zoom),
         };
+    }
+
+    /// Backspace: takes the selected boxes out of the graph. The calls leading to them are
+    /// no longer followed (their ports go hollow, and following one brings its box
+    /// back). Boxes that were only reached through them stay, as starting points of
+    /// their own.
+    pub fn removeSelected(self: *GraphView) void {
+        var any_removed = false;
+        for (self.nodes.items, 0..) |*node, index| {
+            if (!node.is_visible or !node.is_selected) continue;
+            any_removed = true;
+            node.is_root = false;
+            for (self.edges.items) |*edge| {
+                if (edge.to == index) edge.is_followed = false;
+            }
+        }
+        if (!any_removed) return;
+        self.popover = null;
+        // Which of the boxes staying are still reached from a starting point.
+        const reached = self.allocator.alloc(bool, self.nodes.items.len) catch return;
+        defer self.allocator.free(reached);
+        for (self.nodes.items, reached) |node, *is_reached| is_reached.* = node.is_root;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.edges.items) |edge| {
+                if (edge.is_followed and reached[edge.from] and !reached[edge.to]) {
+                    reached[edge.to] = true;
+                    changed = true;
+                }
+            }
+        }
+        for (self.nodes.items, reached) |*node, is_reached| {
+            if (!node.is_visible) continue;
+            if (node.is_selected) {
+                node.is_visible = false;
+                node.is_selected = false;
+            } else if (!is_reached) {
+                node.is_root = true;
+            }
+        }
     }
 
     /// Works out which boxes are in the graph: the starting one, and every box reached
@@ -948,7 +995,8 @@ pub const GraphView = struct {
         if (target.function.type_name) |type_name| header_width += code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".");
         const width = std.math.clamp(@max(gutterWidth(target, code_font) + code_width, header_width) + 2 * side_padding, popover_min_width, popover_max_width);
         const line_count: f32 = @floatFromInt(@min(target.lineCount(), popover_max_lines));
-        const height = headerHeight(code_font) + 2 * header_padding + line_count * code_font.line_height_in_points;
+        const header_height = if (popover.anchor.hasHeader()) headerHeight(code_font) else 0;
+        const height = header_height + 2 * header_padding + line_count * code_font.line_height_in_points;
         const anchor_y = switch (popover.anchor.kind) {
             .port => port_y: {
                 const edge_index = self.firstEdgeOfPort(popover.anchor.node, popover.anchor.kind.port) orelse break :port_y view.y(node.y);
@@ -987,8 +1035,8 @@ pub const GraphView = struct {
         return std.math.clamp(scroll, 0, @as(f32, @floatFromInt(hidden_lines)) * line_height);
     }
 
-    /// A click on a popover's header makes it real: follows the port's calls, or opens
-    /// the closed box. The popover closes either way.
+    /// A click on a port popover's header makes it real: follows the port's calls. (The
+    /// closed box's popover has no header: its box's own opens it.) The popover closes.
     fn clickPopoverHeader(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
         const popover = self.popover orelse return;
         self.popover = null;
@@ -1016,20 +1064,22 @@ pub const GraphView = struct {
         renderer.drawRect(rect, .{ .fill_color = theme.graph_node_background, .corner_radii = @splat(corner_radius) });
         defer renderer.drawRect(rect, .{ .fill_color = .{ 0, 0, 0, 0 }, .corner_radii = @splat(corner_radius), .border_width = 1, .border_color = theme.graph_edge_lit });
 
-        const header_height = headerHeight(code_font);
-        var x = rect.x + side_padding;
-        const text_y = rect.y + header_padding;
-        if (target.function.type_name) |type_name| {
-            renderer.drawText(code_font, type_name, x, text_y, theme.syntax_type);
-            x += code_font.measureLineWidth(type_name);
-            renderer.drawText(code_font, ".", x, text_y, theme.text);
-            x += code_font.measureLineWidth(".");
+        const header_height: f32 = if (popover.anchor.hasHeader()) headerHeight(code_font) else 0;
+        if (popover.anchor.hasHeader()) {
+            var x = rect.x + side_padding;
+            const text_y = rect.y + header_padding;
+            if (target.function.type_name) |type_name| {
+                renderer.drawText(code_font, type_name, x, text_y, theme.syntax_type);
+                x += code_font.measureLineWidth(type_name);
+                renderer.drawText(code_font, ".", x, text_y, theme.text);
+                x += code_font.measureLineWidth(".");
+            }
+            renderer.drawText(code_font, target.function.name, x, text_y, theme.syntax_function_name);
+            const file_width = title_font.measureLineWidth(target.function.file);
+            const file_y = text_y + @round((code_font.line_height_in_points - title_font.line_height_in_points) / 2);
+            renderer.drawText(title_font, target.function.file, rect.x + rect.width - side_padding - file_width, file_y, theme.title_text);
+            renderer.drawRect(.{ .x = rect.x, .y = rect.y + header_height, .width = rect.width, .height = 1 }, .{ .fill_color = theme.graph_node_border });
         }
-        renderer.drawText(code_font, target.function.name, x, text_y, theme.syntax_function_name);
-        const file_width = title_font.measureLineWidth(target.function.file);
-        const file_y = text_y + @round((code_font.line_height_in_points - title_font.line_height_in_points) / 2);
-        renderer.drawText(title_font, target.function.file, rect.x + rect.width - side_padding - file_width, file_y, theme.title_text);
-        renderer.drawRect(.{ .x = rect.x, .y = rect.y + header_height, .width = rect.width, .height = 1 }, .{ .fill_color = theme.graph_node_border });
 
         const line_height = code_font.line_height_in_points;
         const code: kit.Rect = .{ .x = rect.x + 1, .y = rect.y + header_height + header_padding, .width = rect.width - 2, .height = rect.height - header_height - 2 * header_padding };
@@ -1122,7 +1172,8 @@ pub const GraphView = struct {
             const rect = self.popoverRect(view, code_font, title_font, self.popover.?);
             if (scroll_delta_y != 0) self.popover.?.scroll = self.clampPopoverScroll(self.popover.?.scroll - scroll_delta_y, code_font);
             if (mouse.left_button_was_pressed and mouse.isOver(rect)) {
-                if (mouse.y_in_points < rect.y + headerHeight(code_font)) self.clickPopoverHeader(code_font, title_font);
+                const on_header = self.popover.?.anchor.hasHeader() and mouse.y_in_points < rect.y + headerHeight(code_font);
+                if (on_header) self.clickPopoverHeader(code_font, title_font);
                 return;
             }
             if (mouse.isOver(rect)) return;
@@ -1554,12 +1605,18 @@ fn cubicBezier(p0: [2]f32, p1: [2]f32, p2: [2]f32, p3: [2]f32, t: f32) [2]f32 {
 
 pub const commands = struct {
     pub const toggle_all = Command{ .name = "graph-toggle-all", .description = "Show or hide the code in every box", .run = toggleAll };
+    pub const remove_selected = Command{ .name = "graph-remove-selected", .description = "Take the selected boxes out of the graph", .run = removeSelected_ };
     pub const arrange = Command{ .name = "graph-arrange", .description = "Lay the boxes out in columns again", .run = arrange_ };
     pub const back = Command{ .name = "graph-back", .description = "Go back to the buffer you came from", .run = goBack };
 
     fn toggleAll(context: *Context) !void {
         const graph = context.editor.focusedGraph() orelse return;
         graph.toggleAll();
+    }
+
+    fn removeSelected_(context: *Context) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        graph.removeSelected();
     }
 
     fn arrange_(context: *Context) !void {
@@ -1575,6 +1632,8 @@ pub const commands = struct {
 pub const keymap = [_]command.Binding{
     bind("TAB", &commands.toggle_all),
     bind("a", &commands.arrange),
+    bind("DEL", &commands.remove_selected),
+    bind("<delete>", &commands.remove_selected),
     bind("q", &commands.back),
 };
 
