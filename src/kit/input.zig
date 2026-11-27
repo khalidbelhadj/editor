@@ -58,6 +58,8 @@ pub const Pointer = enum {
     resize_left_right,
     /// Over something that's dragged up and down.
     resize_up_down,
+    /// Over a corner that's dragged diagonally (like a window's bottom-right corner).
+    resize_diagonal,
 };
 
 pub const InputEvent = union(enum) {

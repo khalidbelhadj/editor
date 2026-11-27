@@ -172,6 +172,7 @@ pub const App = struct {
                 .text => c.SDL_SYSTEM_CURSOR_TEXT,
                 .resize_left_right => c.SDL_SYSTEM_CURSOR_EW_RESIZE,
                 .resize_up_down => c.SDL_SYSTEM_CURSOR_NS_RESIZE,
+                .resize_diagonal => c.SDL_SYSTEM_CURSOR_NWSE_RESIZE,
             });
         }
         if (slot.*) |cursor| _ = c.SDL_SetCursor(cursor);

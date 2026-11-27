@@ -73,6 +73,10 @@ pub const Node = struct {
     code_scrollbar: Scrollbar = .{ .axis = .horizontal },
     /// The widest line of code (set by `sizeNode`).
     code_width: f32 = 0,
+    /// A size set by dragging the box's corner: its width, and how many lines of code it
+    /// shows. Null: sized to fit (double-clicking the corner goes back to that).
+    custom_width: ?f32 = null,
+    custom_line_count: ?usize = null,
     /// Where it is on the canvas (set by `layOut`), and its size.
     x: f32 = 0,
     y: f32 = 0,
@@ -86,6 +90,7 @@ pub const Node = struct {
     /// How many lines of code an open box shows: the function and a line either side,
     /// up to a limit.
     fn visibleLineCount(self: *const Node) usize {
+        if (self.custom_line_count) |count| return std.math.clamp(count, 1, self.lineCount());
         const wanted = self.function.last_line - self.function.first_line + 1 + 2 * resting_context_lines;
         return @min(wanted, max_visible_lines, self.lineCount());
     }
@@ -128,6 +133,8 @@ const Press = struct {
         /// A box, to move it (and every other selected box with it). A click on its
         /// header (without dragging, or Shift) opens or closes it.
         node: struct { index: usize, opens_on_click: bool },
+        /// A box's bottom-right corner, to resize it: its size when the drag started.
+        corner: struct { index: usize, width: f32, height: f32 },
         /// Empty canvas with Shift held: a region, selecting the boxes it touches.
         region,
     },
@@ -138,6 +145,10 @@ const Press = struct {
 /// A port's radius on screen, and how near a click has to be to hit it.
 const port_radius = 4.5;
 const port_reach = 8;
+/// How near a box's bottom-right corner a press has to be to resize it, and the size of
+/// the grip drawn there.
+const corner_reach = 6;
+const grip_size = 7;
 /// How fast the view glides to a box Cmd-click went to.
 const glide_speed = 12;
 
@@ -466,6 +477,10 @@ pub const GraphView = struct {
         header_width += 3 * code_font.measureLineWidth(" ") + title_font.measureLineWidth(node.function.file);
         node.width = @max(node_min_width, @ceil(header_width));
         node.height = headerHeight(code_font);
+        // Sized by hand: as wide as it was dragged (the height follows its line count).
+        defer if (node.custom_width) |width| {
+            node.width = @max(node_min_width, width);
+        };
         if (!node.is_open) return;
         var code_width: f32 = 0;
         for (node.lines.items) |line| code_width = @max(code_width, code_font.measureLineWidth(line));
@@ -633,10 +648,11 @@ pub const GraphView = struct {
     // Everything is laid out in canvas points; `View` turns those into screen points, with
     // the pan and the zoom.
 
-    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_x: f32, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) void {
+    /// Draws the graph, and handles the mouse over it. Returns the pointer to show.
+    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_x: f32, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) kit.Pointer {
         const line_height = code_font.line_height_in_points;
         if (!self.is_laid_out) {
-            self.layOut(code_font, title_font) catch return;
+            self.layOut(code_font, title_font) catch return .arrow;
             self.is_laid_out = true;
             for (self.nodes.items) |*node| node.code_scroll = clampScroll(node, node.code_scroll, line_height);
         }
@@ -652,7 +668,7 @@ pub const GraphView = struct {
             }
         }
         self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_x, scroll_delta_y, mouse);
-        if (!self.is_laid_out) return; // a box opened or closed: drawn next frame
+        if (!self.is_laid_out) return .arrow; // a box opened or closed: drawn next frame
         if (self.pan_goal) |goal| {
             self.pan_x = kit.glideTowards(self.pan_x, goal[0], glide_speed, seconds);
             self.pan_y = kit.glideTowards(self.pan_y, goal[1], glide_speed, seconds);
@@ -683,10 +699,13 @@ pub const GraphView = struct {
             const in_region = if (region) |band| overlaps(band, view.rect(node.x, node.y, node.width, node.height)) else false;
             self.drawNode(renderer, view, code_font, title_font, node, index, hovered, node.is_selected or in_region, mouse);
             self.drawPorts(renderer, view, code_font, index, hovered);
+            const is_resizing = if (self.press) |press| press.grabbed == .corner and press.grabbed.corner.index == index else false;
+            if (hovered == index or is_resizing) drawGrip(renderer, view.x(node.x + node.width), view.y(node.y + node.height));
         }
         if (region) |band| {
             renderer.drawRect(band, .{ .fill_color = theme.graph_region_fill, .border_width = 1, .border_color = theme.graph_selected_border });
         }
+        return self.pointerFor(view, mouse);
     }
 
     /// The box under the mouse, if any (the topmost: the last drawn).
@@ -746,6 +765,20 @@ pub const GraphView = struct {
 
         if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
             self.pan_goal = null;
+            // A box's corner: a drag resizes it; a double-click sizes it to fit again.
+            if (self.cornerAt(view, mouse)) |index| {
+                const node = &self.nodes.items[index];
+                if (mouse.click_count == 2) {
+                    node.custom_width = null;
+                    node.custom_line_count = null;
+                    const resting_first = node.function.first_line -| resting_context_lines;
+                    node.code_scroll = @as(f32, @floatFromInt(resting_first)) * line_height;
+                    self.is_laid_out = false;
+                    return;
+                }
+                self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .corner = .{ .index = index, .width = node.width, .height = node.height } } };
+                return;
+            }
             // A port, or Cmd on a call, acts straight away (it's not the start of a drag).
             if (self.portAt(view, code_font, mouse)) |port| {
                 return self.togglePort(port.node, port.line, code_font, title_font);
@@ -779,6 +812,21 @@ pub const GraphView = struct {
                 }
             },
             .region => {},
+            .corner => |start| {
+                const node = &self.nodes.items[start.index];
+                node.custom_width = @round(start.width + moved_x / self.zoom);
+                // The height goes in whole lines of code (a closed box keeps its height).
+                if (node.is_open) {
+                    const code_height = start.height + moved_y / self.zoom - headerHeight(code_font) - 2 * header_padding;
+                    node.custom_line_count = @intFromFloat(@max(1, @round(code_height / line_height)));
+                }
+                sizeNode(node, code_font, title_font);
+                node.code_scroll = clampScroll(node, node.code_scroll, line_height);
+                // Its arrows' lanes were for its old size: they go straight to it now.
+                for (self.edges.items) |*edge| {
+                    if (edge.from == start.index or edge.to == start.index) edge.waypoint_count = 0;
+                }
+            },
         }
     }
 
@@ -822,8 +870,30 @@ pub const GraphView = struct {
                 }
             },
             .canvas => if (!press.is_drag) self.clearSelection(),
+            .corner => {},
         }
         self.press = null;
+    }
+
+    /// The box whose bottom-right corner is under the mouse, if any (the topmost).
+    fn cornerAt(self: *const GraphView, view: View, mouse: kit.Mouse) ?usize {
+        if (!mouse.isOver(view.area)) return null;
+        var found: ?usize = null;
+        for (self.nodes.items, 0..) |node, index| {
+            if (!node.is_visible) continue;
+            const corner_x = view.x(node.x + node.width);
+            const corner_y = view.y(node.y + node.height);
+            if (@abs(mouse.x_in_points - corner_x) <= corner_reach and @abs(mouse.y_in_points - corner_y) <= corner_reach) found = index;
+        }
+        return found;
+    }
+
+    /// The pointer for where the mouse is: a resize arrow over a box's corner (or while
+    /// resizing one).
+    fn pointerFor(self: *const GraphView, view: View, mouse: kit.Mouse) kit.Pointer {
+        if (self.press) |press| if (press.grabbed == .corner) return .resize_diagonal;
+        if (self.press == null and self.cornerAt(view, mouse) != null) return .resize_diagonal;
+        return .arrow;
     }
 
     /// Zooms in (scrolling up) or out, keeping the canvas point under the mouse where it is.
@@ -994,6 +1064,15 @@ pub const GraphView = struct {
         return null;
     }
 };
+
+/// The resize grip in a box's bottom-right corner (on hover): two short diagonal strokes.
+fn drawGrip(renderer: *kit.Renderer, corner_x: f32, corner_y: f32) void {
+    const inset = 3;
+    const x = corner_x - inset;
+    const y = corner_y - inset;
+    renderer.drawLine(x - grip_size, y, x, y - grip_size, 1, theme.graph_edge_lit);
+    renderer.drawLine(x - grip_size / 2, y, x, y - grip_size / 2, 1, theme.graph_edge_lit);
+}
 
 /// One line of code, syntax-coloured, at a zoom.
 fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, zoom: f32) void {
