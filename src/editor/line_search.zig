@@ -13,6 +13,7 @@ const Minibuffer = minibuffer.Minibuffer;
 const pattern_module = @import("pattern.zig");
 const Pattern = pattern_module.Pattern;
 const Match = pattern_module.Match;
+const syntax = @import("syntax.zig");
 
 pub const LineSearch = struct {
     allocator: std.mem.Allocator,
@@ -28,6 +29,8 @@ pub const LineSearch = struct {
     start_line: usize,
     /// Where the view was scrolled to when the search started, for C-g to go back to.
     start_scroll: f32 = 0,
+    /// The file's language, so the listed lines are syntax-coloured like the file.
+    language: syntax.Language = .plain,
     /// The search, compiled; null while the input is empty (every line matches) or isn't
     /// a valid regex yet (like "(" while typing "(foo)").
     pattern: ?Pattern = null,

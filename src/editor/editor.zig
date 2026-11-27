@@ -39,6 +39,9 @@ const status_view_module = @import("status_view.zig");
 const StatusView = status_view_module.StatusView;
 const commit_view_module = @import("commit_view.zig");
 const CommitView = commit_view_module.CommitView;
+const results_view_module = @import("results_view.zig");
+const ResultsView = results_view_module.ResultsView;
+const Prompt = @import("prompt.zig").Prompt;
 const git = @import("git.zig");
 const minimap = @import("minimap.zig");
 const Buffer = @import("buffer.zig").Buffer;
@@ -49,6 +52,10 @@ pub const commands = struct {
     pub const find_file_in_directory = Command{ .name = "find-file-in-directory", .description = "Pick a directory, then fuzzy-find any file under it", .run = findFileInDirectory };
     pub const keyboard_quit = Command{ .name = "keyboard-quit", .description = "Cancel what's in progress", .run = keyboardQuit };
     pub const quit = Command{ .name = "save-buffers-kill-terminal", .description = "Quit the editor", .run = quit_ };
+    pub const project_search = Command{ .name = "project-search", .description = "Search every file in the project for a regex", .run = projectSearch };
+    pub const next_result = Command{ .name = "next-error", .description = "Open the next search result", .run = nextResult };
+    pub const previous_result = Command{ .name = "previous-error", .description = "Open the previous search result", .run = previousResult };
+    pub const go_back = Command{ .name = "go-back", .description = "Go back to the view you came from (like search results)", .run = goBack_ };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const execute_extended_command = Command{ .name = "execute-extended-command", .description = "Run any command by name", .run = executeExtendedCommand };
@@ -60,6 +67,28 @@ pub const commands = struct {
         const available, const keymaps = editor.commandsForMainView();
         const list = try CommandList.init(editor.allocator, available, keymaps, editor.command_history.items);
         try editor.openMinibuffer(.{ .command_list = list });
+    }
+
+    /// C-x p s: asks what to search for, in the project around the current directory
+    /// (the nearest folder with .git, like C-x p f).
+    fn projectSearch(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        const directory_to_search = files_under.suggestSearchDirectory(editor.currentDirectory());
+        try editor.openMinibuffer(.{ .prompt = try Prompt.initProjectSearch(editor.allocator, directory_to_search, editor.home_path) });
+    }
+
+    fn nextResult(context: *Context) !void {
+        try context.editor.stepSearchResult(.next);
+    }
+
+    fn previousResult(context: *Context) !void {
+        try context.editor.stepSearchResult(.previous);
+    }
+
+    /// M-,: back to the view this one was opened from.
+    fn goBack_(context: *Context) !void {
+        context.editor.goBack();
     }
 
     fn toggleMinimap(context: *Context) !void {
@@ -115,6 +144,10 @@ pub const global_keymap = [_]command.Binding{
     bind("C-x C-f", &commands.find_file),
     bind("C-x p f", &commands.find_file_in_directory),
     bind("C-x g", &commands.git_status),
+    bind("C-x p s", &commands.project_search),
+    bind("M-,", &commands.go_back),
+    bind("M-g n", &commands.next_result),
+    bind("M-g p", &commands.previous_result),
     bind("M-x", &commands.execute_extended_command),
     bind("C-x C-c", &commands.quit),
     bind("C-g", &commands.keyboard_quit),
@@ -133,6 +166,8 @@ const status_commands = command.collect(&.{ status_view_module.commands, command
 const status_keymaps = [_][]const command.Binding{ &status_view_module.keymap, &global_keymap };
 const commit_commands = command.collect(&.{ commit_view_module.commands, commands });
 const commit_keymaps = [_][]const command.Binding{ &commit_view_module.keymap, &global_keymap };
+const results_commands = command.collect(&.{ results_view_module.commands, commands });
+const results_keymaps = [_][]const command.Binding{ &results_view_module.keymap, &global_keymap };
 
 /// How many M-x commands to remember.
 const max_command_history = 100;
@@ -164,6 +199,8 @@ const MainView = union(enum) {
     status: StatusView,
     /// One commit, opened from the git status.
     commit: CommitView,
+    /// Search results from C-x p s.
+    results: ResultsView,
 
     fn deinit(self: *MainView) void {
         switch (self.*) {
@@ -172,6 +209,7 @@ const MainView = union(enum) {
             .diff => |*diff_view| diff_view.deinit(),
             .status => |*status_view| status_view.deinit(),
             .commit => |*commit_view| commit_view.deinit(),
+            .results => |*results_view| results_view.deinit(),
         }
     }
 };
@@ -212,6 +250,7 @@ pub const Editor = struct {
     /// the end of the frame (opening replaces the view being drawn).
     pending_open_from_status: ?status_view_module.OpenRequest = null,
     pending_open_from_commit: ?usize = null,
+    pending_open_from_results: ?results_view_module.ResultId = null,
     /// Open while C-x C-f is asking for a file.
     minibuffer: ?Minibuffer = null,
     /// Animated, so the minibuffer slides rather than jumps.
@@ -237,6 +276,9 @@ pub const Editor = struct {
 
     /// The minimap on the right of files and diffs (M-x minimap-mode).
     show_minimap: bool = true,
+    /// How tall the main view was last frame, so a file opened at a line can put that
+    /// line in the middle before it's drawn for the first time.
+    main_area_height: f32 = 0,
     /// The text view's minimap's mouse state.
     text_minimap: minimap.Minimap = .{},
 
@@ -424,6 +466,7 @@ pub const Editor = struct {
             .diff => .{ .keymap = &diff_view_module.keymap, .self_insert = null },
             .status => .{ .keymap = &status_view_module.keymap, .self_insert = null },
             .commit => .{ .keymap = &commit_view_module.keymap, .self_insert = null },
+            .results => .{ .keymap = &results_view_module.keymap, .self_insert = null },
         };
     }
 
@@ -435,6 +478,7 @@ pub const Editor = struct {
             .diff => .{ diff_commands, &diff_keymaps },
             .status => .{ status_commands, &status_keymaps },
             .commit => .{ commit_commands, &commit_keymaps },
+            .results => .{ results_commands, &results_keymaps },
         };
     }
 
@@ -472,6 +516,10 @@ pub const Editor = struct {
 
     pub fn focusedCommit(self: *Editor) ?*CommitView {
         return if (self.main_view == .commit) &self.main_view.commit else null;
+    }
+
+    pub fn focusedResults(self: *Editor) ?*ResultsView {
+        return if (self.main_view == .results) &self.main_view.results else null;
     }
 
     pub fn focusedDired(self: *Editor) ?*Dired {
@@ -517,9 +565,16 @@ pub const Editor = struct {
         self.main_view = new_view;
     }
 
-    /// q: back to the view before this one (a refreshed git status, or a commit).
+    /// q (or M-,): back to the view before this one (a refreshed git status, a commit,
+    /// search results). Refuses to leave a file with unsaved changes, which would lose them.
     pub fn goBack(self: *Editor) void {
-        var previous = self.previous_views.pop() orelse return;
+        if (self.previous_views.items.len == 0) return;
+        if (self.mainTextView()) |text_view| {
+            if (text_view.buffer.is_modified) {
+                return self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
+            }
+        }
+        var previous = self.previous_views.pop().?;
         if (previous == .status) previous.status.refresh() catch {};
         self.main_view.deinit();
         self.main_view = previous;
@@ -646,6 +701,69 @@ pub const Editor = struct {
         try self.showKeepingCurrent(.{ .diff = diff_view });
     }
 
+    // ---- Project search ----
+
+    /// Runs a search (of every file under the directory, or just `only_file` in it) and
+    /// shows its results, keeping the current view for q to come back to.
+    pub fn openProjectSearch(self: *Editor, directory_to_search: []const u8, query: []const u8, only_file: ?[]const u8) !void {
+        var results_view = try ResultsView.open(self.allocator, self.io, directory_to_search, query, only_file, self.code_font, self.code_bold_font);
+        errdefer results_view.deinit();
+        try self.showKeepingCurrent(.{ .results = results_view });
+    }
+
+    /// Like `openProjectSearch`, but explains what went wrong instead of failing. Returns
+    /// whether the results opened.
+    pub fn tryProjectSearch(self: *Editor, directory_to_search: []const u8, query: []const u8, only_file: ?[]const u8) bool {
+        self.openProjectSearch(directory_to_search, query, only_file) catch |err| {
+            switch (err) {
+                error.RipgrepNotFound => self.showMessage("Searching needs ripgrep (rg), which isn't installed", .{}),
+                error.InvalidSearch => self.showMessage("Invalid search", .{}),
+                else => self.showError(err),
+            }
+            return false;
+        };
+        return true;
+    }
+
+    /// M-g n / M-g p (Emacs's next-error): the next or previous search result, opened,
+    /// from the results or from a file opened from them, without going back to the list.
+    pub fn stepSearchResult(self: *Editor, direction: enum { next, previous }) !void {
+        const results_view = if (self.focusedResults()) |focused| focused else stacked: {
+            const top = if (self.previous_views.items.len > 0) &self.previous_views.items[self.previous_views.items.len - 1] else null;
+            if (top == null or top.?.* != .results) return self.showMessage("No search results to step through", .{});
+            break :stacked &top.?.results;
+        };
+        const moved = switch (direction) {
+            .next => results_view.selectNeighbour(.next),
+            .previous => results_view.selectNeighbour(.previous),
+        };
+        if (!moved) return self.showMessage("No more matches", .{});
+        // From a file: close it (back to the results), then open the new match.
+        if (self.main_view != .results) {
+            if (self.mainTextView()) |text_view| if (text_view.buffer.is_modified) {
+                return self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
+            };
+            self.goBack();
+        }
+        try self.openSearchResult(self.main_view.results.selectedResult() orelse return);
+    }
+
+    /// RET on a match: its file, with the cursor on the match. M-, comes back.
+    pub fn openSearchResult(self: *Editor, id: results_view_module.ResultId) !void {
+        const results_view = self.focusedResults() orelse return;
+        const result_file = results_view.file(id.file_index);
+        const line = result_file.lines[id.line_index];
+        const path = try directory.joinPath(self.allocator, results_view.directory(), result_file.path);
+        defer self.allocator.free(path);
+        var text_view = try TextView.open(self.allocator, path, self.code_font);
+        errdefer text_view.deinit();
+        text_view.visible_height_in_points = self.main_area_height;
+        text_view.goToLine(line.number);
+        const column = if (line.matches.len > 0) line.matches[0].start else 0;
+        text_view.setCursor(@min(text_view.cursor() + column, text_view.buffer.lineEnd(line.number -| 1)));
+        try self.showKeepingCurrent(.{ .text = text_view });
+    }
+
     /// `git show <spec>`: a file as it is in a commit or staged. Empty if it isn't there
     /// (a file new since that commit).
     fn gitShow(self: *Editor, root: []const u8, spec: []const u8) ![]u8 {
@@ -725,6 +843,7 @@ pub const Editor = struct {
             .diff => |diff_view| directory.parentPath(diff_view.rightPath()),
             .status => |status_view| status_view.root(),
             .commit => |commit_view| commit_view.root,
+            .results => |results_view| results_view.directory(),
         };
     }
 
@@ -756,6 +875,7 @@ pub const Editor = struct {
         const modeline: kit.Rect = .{ .x = 0, .y = minibuffer.y - modeline_height, .width = window_width, .height = modeline_height };
         const title_bar_height = app.title_bar_height_in_points;
         const main_area: kit.Rect = .{ .x = 0, .y = title_bar_height, .width = window_width, .height = modeline.y - title_bar_height };
+        self.main_area_height = main_area.height;
 
         switch (self.main_view) {
             // While the minibuffer has focus, the text cursor is an outline, like Emacs.
@@ -794,6 +914,12 @@ pub const Editor = struct {
                 }
                 app.setPointer(.arrow);
             },
+            .results => |*results_view| {
+                if (results_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse)) |id| {
+                    self.pending_open_from_results = id;
+                }
+                app.setPointer(.arrow);
+            },
             .directory => |*dired| {
                 const outcome = dired.draw(renderer, font, self.code_bold_font, main_area, self.home_path, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, now_in_seconds);
                 if (outcome.clicked) self.afterClick();
@@ -817,6 +943,11 @@ pub const Editor = struct {
             self.pending_open_from_status = null;
             self.afterClick();
             self.openFromStatus(request) catch |err| self.showError(err);
+        }
+        if (self.pending_open_from_results) |id| {
+            self.pending_open_from_results = null;
+            self.afterClick();
+            self.openSearchResult(id) catch |err| self.showError(err);
         }
         if (self.pending_open_from_commit) |file_index| {
             self.pending_open_from_commit = null;
@@ -864,6 +995,7 @@ pub const Editor = struct {
                 std.fmt.bufPrint(&path_buffer, "{s}  vs  {s}", .{ directory.lastPathComponent(diff_view.leftPath()), directory.lastPathComponent(diff_view.rightPath()) }) catch "",
             .status => |status_view| directory.formatPathForDisplay(&path_buffer, status_view.root(), self.home_path, true),
             .commit => |commit_view| directory.formatPathForDisplay(&path_buffer, commit_view.root, self.home_path, true),
+            .results => |results_view| directory.formatPathForDisplay(&path_buffer, results_view.directory(), self.home_path, true),
         };
         var fitted_buffer: [1024]u8 = undefined;
         const side_margin = buttons_right_edge + 16;
@@ -884,6 +1016,7 @@ pub const Editor = struct {
             .diff => |diff_view| .{ "%%", directory.lastPathComponent(diff_view.rightPath()) },
             .status => |status_view| .{ "%%", directory.lastPathComponent(status_view.root()) },
             .commit => |commit_view| .{ "%%", commit_view.details.short_hash },
+            .results => |results_view| .{ "%%", results_view.query() },
             .directory => |dired| .{ "%%", if (std.mem.eql(u8, dired.path, "/"))
                 "/"
             else

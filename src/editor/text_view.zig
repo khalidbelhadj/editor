@@ -1166,6 +1166,7 @@ pub const commands = struct {
         if (editor.minibuffer != null) return;
         var search = try LineSearch.init(editor.allocator, text_view.buffer.contiguousText(), text_view.cursor());
         search.start_scroll = text_view.scroll.target_offset_in_points;
+        search.language = text_view.language;
         try editor.openMinibuffer(.{ .line_search = search });
         if (seed.len > 0) try editor.minibuffer.?.setInput(seed);
     }

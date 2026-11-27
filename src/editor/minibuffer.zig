@@ -21,12 +21,14 @@ const draw_helpers = @import("draw_helpers.zig");
 const CursorLook = @import("editor.zig").CursorLook;
 const FileBrowser = @import("file_browser.zig").FileBrowser;
 const FileList = @import("file_list.zig").FileList;
+const files_under = @import("files_under.zig");
 const CommandList = @import("command_list.zig").CommandList;
 const text_view_module = @import("text_view.zig");
 const TextView = text_view_module.TextView;
 const Prompt = @import("prompt.zig").Prompt;
 const LineSearch = @import("line_search.zig").LineSearch;
 const pattern_module = @import("pattern.zig");
+const code_line = @import("code_line.zig");
 const command = @import("command.zig");
 const Command = command.Command;
 const Context = command.Context;
@@ -101,6 +103,8 @@ pub const Action = union(enum) {
     goto_line: usize,
     /// Move the cursor to this position in the file (C-s's RET, at the match).
     go_to_position: usize,
+    /// Search every file under a directory (C-x p s). Both point into the minibuffer.
+    project_search: struct { directory: []const u8, query: []const u8 },
 };
 
 pub const Minibuffer = struct {
@@ -450,7 +454,7 @@ pub const Minibuffer = struct {
                 renderer.drawRect(.{ .x = 0, .y = row_y, .width = area.width, .height = line_height }, .{ .fill_color = theme.selection_background });
             }
             if (self.source == .line_search) {
-                drawSearchLine(renderer, font, &self.source.line_search, index, left, row_y, area.x + area.width - theme.side_padding);
+                drawSearchLine(renderer, font, &self.source.line_search, index, match_index == self.selected_match, left, row_y, area.x + area.width - theme.side_padding);
                 continue;
             }
 
@@ -532,11 +536,11 @@ pub const Minibuffer = struct {
     }
 };
 
-/// One line of a line search: its number, dimmed, then the line with every match
-/// behind a highlight.
+/// One line of a line search: its number, dimmed, then the line in its syntax colours
+/// with every match behind a highlight (brighter on the selected line).
 ///
 ///     21   const bonus_consecutive = 8;
-fn drawSearchLine(renderer: *kit.Renderer, font: *const kit.Font, search: *const LineSearch, line_index: usize, left: f32, y: f32, right_edge: f32) void {
+fn drawSearchLine(renderer: *kit.Renderer, font: *const kit.Font, search: *const LineSearch, line_index: usize, is_selected: bool, left: f32, y: f32, right_edge: f32) void {
     var number_buffer: [16]u8 = undefined;
     const number_text = std.fmt.bufPrint(&number_buffer, "{d}", .{line_index + 1}) catch "";
     const character_width = draw_helpers.characterWidth(font);
@@ -544,24 +548,24 @@ fn drawSearchLine(renderer: *kit.Renderer, font: *const kit.Font, search: *const
     const text_x = left + 8 * character_width;
     const line = search.lines[line_index];
 
+    // Where the matches are (the first 64 on the line, plenty for one line).
+    const Collector = struct {
+        spans: *[64]code_line.Span,
+        count: *usize,
+        fn add(self: @This(), match: pattern_module.Match) void {
+            if (self.count.* == self.spans.len) return;
+            self.spans[self.count.*] = .{ .start = match.start, .end = match.end };
+            self.count.* += 1;
+        }
+    };
+    var spans: [64]code_line.Span = undefined;
+    var span_count: usize = 0;
+    if (search.pattern) |*pattern| pattern.findAll(line, Collector{ .spans = &spans, .count = &span_count }, Collector.add);
+
     renderer.setClip(.{ .x = text_x, .y = y, .width = @max(0, right_edge - text_x), .height = font.line_height_in_points });
     defer renderer.setClip(null);
-    if (search.pattern) |*pattern| {
-        const Highlighter = struct {
-            renderer: *kit.Renderer,
-            font: *const kit.Font,
-            line: []const u8,
-            x: f32,
-            y: f32,
-            fn highlight(self: @This(), match: pattern_module.Match) void {
-                const start_x = self.x + self.font.measureLineWidth(self.line[0..match.start]);
-                const width = self.font.measureLineWidth(self.line[match.start..match.end]);
-                self.renderer.drawRect(.{ .x = start_x, .y = self.y, .width = width, .height = self.font.line_height_in_points }, .{ .fill_color = theme.search_other_match });
-            }
-        };
-        pattern.findAll(line, Highlighter{ .renderer = renderer, .font = font, .line = line, .x = text_x, .y = y }, Highlighter.highlight);
-    }
-    renderer.drawText(font, line, text_x, y, theme.text);
+    const highlight_color = if (is_selected) theme.search_current_match else theme.search_other_match;
+    code_line.draw(renderer, font, search.language, line, text_x, y, spans[0..span_count], highlight_color);
 }
 
 fn columns(count: usize) f32 {
@@ -577,6 +581,8 @@ pub const commands = struct {
     pub const delete_backward = Command{ .name = "minibuffer-delete-backward", .description = "Delete a character (or the region), or go up a directory", .run = deleteBackward };
     pub const exit = Command{ .name = "exit-minibuffer", .description = "Choose the selection", .run = exit_ };
     pub const self_insert = Command{ .name = "minibuffer-self-insert", .description = "Type into the minibuffer", .run = selfInsert };
+    pub const line_search_to_results = Command{ .name = "line-search-to-results", .description = "Show C-s's matches as search results, to step through", .run = lineSearchToResults };
+    pub const line_search_project = Command{ .name = "line-search-project", .description = "Search the whole project for what C-s is searching for", .run = lineSearchProject };
 
     fn minibuffer(context: *Context) ?*Minibuffer {
         return if (context.editor.minibuffer) |*open_minibuffer| open_minibuffer else null;
@@ -612,13 +618,53 @@ pub const commands = struct {
         try (minibuffer(context) orelse return).typeCharacter(character, context.editor.home_path);
     }
 
+    /// C-c C-o in C-s: its matches in this file, as search results (like Ivy's occur).
+    fn lineSearchToResults(context: *Context) !void {
+        try searchFromLineSearch(context, .this_file);
+    }
+
+    /// C-c C-p in C-s: the same search, across the whole project.
+    fn lineSearchProject(context: *Context) !void {
+        try searchFromLineSearch(context, .project);
+    }
+
+    fn searchFromLineSearch(context: *Context, scope: enum { this_file, project }) !void {
+        const editor = context.editor;
+        const open_minibuffer = minibuffer(context) orelse return;
+        if (open_minibuffer.source != .line_search) return;
+        const text_view = editor.mainTextView() orelse return;
+        if (open_minibuffer.input().len == 0) return editor.showMessage("Type something to search for first", .{});
+        // Copied, since closing the minibuffer frees what's typed.
+        var query_buffer: [256]u8 = undefined;
+        const query = query_buffer[0..open_minibuffer.input().len];
+        @memcpy(query, open_minibuffer.input());
+        const file_path = text_view.path();
+        const file_directory = directory.parentPath(file_path);
+        const search_directory = switch (scope) {
+            .this_file => file_directory,
+            .project => files_under.suggestSearchDirectory(file_directory),
+        };
+        const only_file: ?[]const u8 = if (scope == .this_file) directory.lastPathComponent(file_path) else null;
+        // Closed first: that puts the file back as it was (cursor, no highlights) while
+        // it's still the main view. The paths point into the file's view, which stays.
+        editor.closeMinibuffer();
+        _ = editor.tryProjectSearch(search_directory, query, only_file);
+    }
+
     /// Return: the source decides what it means; the editor carries it out.
     fn exit_(context: *Context) !void {
         const editor = context.editor;
         const open_minibuffer = minibuffer(context) orelse return;
         switch (try open_minibuffer.accept()) {
             .stay_open => {},
-            .no_match => editor.showMessage("{s}", .{if (open_minibuffer.source == .prompt) "Please enter a number" else "[No match]"}),
+            .no_match => if (open_minibuffer.source == .prompt) {
+                if (open_minibuffer.source.prompt.question == .goto_line) editor.showMessage("Please enter a number", .{});
+            } else editor.showMessage("[No match]", .{}),
+            .project_search => |request| {
+                // Searched before closing, since the request points into the minibuffer. A
+                // problem (like a regex rg can't read) leaves it open to fix.
+                if (editor.tryProjectSearch(request.directory, request.query, null)) editor.closeMinibuffer();
+            },
             .open_path => |path| {
                 defer editor.allocator.free(path);
                 try editor.openPath(path, null);
@@ -661,4 +707,6 @@ pub const keymap = [_]command.Binding{
     bind("TAB", &commands.complete),
     bind("DEL", &commands.delete_backward),
     bind("RET", &commands.exit),
+    bind("C-c C-o", &commands.line_search_to_results),
+    bind("C-c C-p", &commands.line_search_project),
 } ++ text_view_module.single_line_keymap;

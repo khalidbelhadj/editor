@@ -90,6 +90,9 @@ pub const lane_added = kit.Color{ 0.31, 0.56, 0.36, 0.9 };
 pub const lane_scrollbar_box = kit.Color{ 0.47, 0.47, 0.47, 0.3 }; // over the part on screen
 pub const lane_scrollbar_box_dragging = kit.Color{ 0.6, 0.6, 0.6, 0.45 };
 
+// Search results: the bar naming each file.
+pub const results_header = hex(0x222222);
+
 // Git status
 pub const git_added = hex(0x6cbf7a); // the "+12" after a file's name
 pub const git_removed = hex(0xd9666f); // the "-3"
