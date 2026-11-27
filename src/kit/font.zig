@@ -142,10 +142,46 @@ pub const Font = struct {
         return &self.glyphs[character - first_baked_character];
     }
 
+    /// A tab is drawn as wide as this many spaces.
+    pub const spaces_per_tab = 4;
+
+    pub fn tabWidthInPixels(self: *const Font) f32 {
+        return self.glyphFor(' ').?.advance_in_pixels * spaces_per_tab;
+    }
+
     /// Spacing adjustment between two letters, in pixels. Pairs like "AV" sit closer together.
     pub fn kerningBetween(self: *const Font, left_character: u8, right_character: u8) f32 {
         const kerning_in_font_units = c.stbtt_GetCodepointKernAdvance(&self.stb_font_info, left_character, right_character);
         return @as(f32, @floatFromInt(kerning_in_font_units)) * self.font_units_to_pixels;
+    }
+
+    /// Where each byte of a line is drawn, as an x distance (in points) from where the line
+    /// starts: `x_offsets[i]` is the left edge of byte i, and `x_offsets[text.len]` is the
+    /// end of the line. `x_offsets` needs room for text.len + 1 numbers.
+    ///
+    /// This places characters exactly the way drawText does (advances, kerning, tabs, and
+    /// zero width for characters the font doesn't have), so anything positioned with it
+    /// (a cursor, a highlight, a mouse click) lines up with the drawn text, in any font.
+    pub fn layoutLine(self: *const Font, text: []const u8, x_offsets: []f32) void {
+        var pen_in_pixels: f32 = 0;
+        var previous_character: ?u8 = null;
+        for (text, 0..) |character, index| {
+            if (character == '\t') {
+                x_offsets[index] = pen_in_pixels / self.pixels_per_point;
+                pen_in_pixels += self.tabWidthInPixels();
+                previous_character = null;
+                continue;
+            }
+            const glyph = self.glyphFor(character) orelse {
+                x_offsets[index] = pen_in_pixels / self.pixels_per_point;
+                continue;
+            };
+            if (previous_character) |previous| pen_in_pixels += self.kerningBetween(previous, character);
+            x_offsets[index] = pen_in_pixels / self.pixels_per_point;
+            pen_in_pixels += glyph.advance_in_pixels;
+            previous_character = character;
+        }
+        x_offsets[text.len] = pen_in_pixels / self.pixels_per_point;
     }
 
     /// Width of one line of text, in points. Useful for centering.

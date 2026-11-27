@@ -1,0 +1,79 @@
+//! Colours and spacing for the whole editor, in one place so they're easy to tweak.
+//! The colours come from Emacs's Wombat theme, with your own background, modeline and prompt.
+
+const kit = @import("kit");
+
+fn hex(comptime rgb: u24) kit.Color {
+    return .{
+        @as(f32, @floatFromInt((rgb >> 16) & 0xff)) / 255.0,
+        @as(f32, @floatFromInt((rgb >> 8) & 0xff)) / 255.0,
+        @as(f32, @floatFromInt(rgb & 0xff)) / 255.0,
+        1,
+    };
+}
+
+// Surfaces
+pub const background = hex(0x171717);
+pub const modeline_background = hex(0x272727);
+/// Behind the selected candidate in the minibuffer, the current line in dired, and the
+/// minibuffer's path when it names something that exists.
+pub const selection_background = hex(0x444444);
+pub const scrollbar = kit.Color{ 1, 1, 1, 0.18 };
+/// The scrollbar while you're dragging it.
+pub const scrollbar_dragging = kit.Color{ 1, 1, 1, 0.32 };
+
+// Text
+pub const text = hex(0xf6f3e8);
+pub const dim_text = hex(0x635770); // the dashes in "-rw-r--r--"
+pub const title_text = hex(0x999999);
+
+// Accents
+pub const blue = hex(0x8ac6f2);
+pub const yellow = hex(0xe0d063);
+pub const red = hex(0xe2434c);
+pub const green = hex(0x58c858);
+pub const pink = hex(0xbf93c3);
+
+/// What each accent is used for.
+pub const prompt = blue; // "Find file:" and the "3/11" count
+pub const cursor = blue;
+pub const warning = hex(0xccaa8f); // messages shown inside the minibuffer (Wombat's warning)
+pub const annotation = hex(0x99968b); // the descriptions next to M-x's commands
+pub const match = blue; // the characters in a candidate that matched what you typed
+pub const region = hex(0x444444); // the text between the cursor and the mark (Wombat's region)
+pub const search_current_match = hex(0x5b98c2); // the match C-s is on
+pub const search_other_match = hex(0x384048); // every other match on screen (Wombat's lazy-highlight)
+pub const directory_name = blue; // directory names in dired
+pub const time = blue; // "3 days ago", "Nov 22 10:15"
+pub const size = pink; // "3.7k"
+pub const permission_read = yellow; // the r's in "drwxr-xr-x"
+pub const permission_write = red; // the w's
+pub const permission_execute = green; // the x's
+pub const permission_directory = blue; // the leading d
+
+// Syntax highlighting, measured from your Emacs (Wombat, with its Zig mode's own colours).
+pub const syntax_keyword = hex(0x8ac6f2); // const, pub, fn, if, error, ...
+pub const syntax_type = hex(0xc7b299); // u8, void, bool, ...
+pub const syntax_string = hex(0x86b187);
+pub const syntax_comment = hex(0x656868);
+pub const syntax_builtin = hex(0xf28b86); // @import, ...
+pub const syntax_constant = hex(0xf28b86); // true, false, null, undefined
+pub const syntax_function_name = hex(0xea9847); // the name after `fn`
+pub const syntax_variable_name = hex(0xbf93c3); // the name after `const` or `var`
+
+// Cursor blinking, like Emacs's blink-cursor-mode.
+/// Half a blink: the cursor is shown for this long, then hidden for this long.
+pub const cursor_blink_interval_seconds = 0.5;
+/// After this many blinks without a key press, the cursor stops blinking and stays shown.
+pub const cursor_blinks_before_stopping = 10;
+/// How thick the cursor's outline is while the window isn't focused.
+pub const cursor_outline_width = 1;
+
+// Spacing, in points
+/// Space between the window's left edge and the text, everywhere (like Emacs's fringe).
+pub const side_padding = 12;
+/// Space above the first line and below the last line of a file or directory.
+pub const top_padding = 4;
+pub const modeline_vertical_padding = 1;
+pub const scrollbar_width = 8;
+pub const scrollbar_min_height = 32;

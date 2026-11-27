@@ -94,6 +94,8 @@ pub const Renderer = struct {
 
     /// The part of the screen being drawn, in points. Anything outside it is skipped.
     visible_area: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+    /// This frame's screen pixels per point (2 on Retina), for snapping rects to pixels.
+    pixels_per_point: f32 = 1,
     /// This frame's rects, written straight into `rect_upload_buffer` while it's mapped.
     frame_rects: []GpuRect = &.{},
     rect_count: u32 = 0,
@@ -215,8 +217,9 @@ pub const Renderer = struct {
 
     /// Starts a frame: maps the upload buffer so rects can be written straight into it.
     /// Rects that fall completely outside `visible_area` will be skipped.
-    pub fn beginFrame(self: *Renderer, visible_area: Rect) !void {
+    pub fn beginFrame(self: *Renderer, visible_area: Rect, pixels_per_point: f32) !void {
         self.visible_area = visible_area;
+        self.pixels_per_point = pixels_per_point;
         // cycle = true: if the GPU is still reading last frame's rects, SDL hands us
         // a fresh buffer instead of making us wait or overwriting data in use.
         const cycle_if_in_use = true;
@@ -229,8 +232,14 @@ pub const Renderer = struct {
     }
 
     pub fn drawRect(self: *Renderer, rect: Rect, style: RectStyle) void {
+        const has_square_corners = std.mem.allEqual(f32, &style.corner_radii, 0);
+        const bounds: [4]f32 = .{ rect.x, rect.y, rect.x + rect.width, rect.y + rect.height };
         self.appendRect(self.white_texture, .{
-            .bounds = .{ rect.x, rect.y, rect.x + rect.width, rect.y + rect.height },
+            // Square, sharp rects get their edges snapped to whole pixels. Otherwise an
+            // edge between two pixels is drawn half-covered (that's the antialiasing), and
+            // two rects meeting there (like one highlighted line under another) blend to
+            // a visibly darker seam. Rounded or blurred rects keep their smooth edges.
+            .bounds = if (has_square_corners and style.edge_softness == 0) self.snappedToPixels(bounds) else bounds,
             .fill_color = style.fill_color,
             .border_color = style.border_color,
             .corner_radii = style.corner_radii,
@@ -238,6 +247,14 @@ pub const Renderer = struct {
             .edge_softness = style.edge_softness,
             .texture_region = .{ 0, 0, 1, 1 },
         });
+    }
+
+    /// Rounds each edge to the nearest whole screen pixel. Rects that share an edge round
+    /// it the same way, so they meet exactly, with no gap and no overlap.
+    fn snappedToPixels(self: *const Renderer, bounds: [4]f32) [4]f32 {
+        var snapped: [4]f32 = undefined;
+        for (bounds, &snapped) |edge, *snapped_edge| snapped_edge.* = @round(edge * self.pixels_per_point) / self.pixels_per_point;
+        return snapped;
     }
 
     /// Draws a whole image stretched to fill `rect`, with optional rounded corners.
@@ -293,6 +310,11 @@ pub const Renderer = struct {
 
         for (line) |character| {
             if (pen_x_in_pixels > visible_right_in_pixels) break; // the rest of the line is off the right edge
+            if (character == '\t') {
+                pen_x_in_pixels += font.tabWidthInPixels();
+                previous_character = null;
+                continue;
+            }
             const glyph = font.glyphFor(character) orelse continue;
             if (previous_character) |previous| pen_x_in_pixels += font.kerningBetween(previous, character);
             previous_character = character;

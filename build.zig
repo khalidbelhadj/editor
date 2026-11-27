@@ -4,8 +4,9 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // SDL3 from Homebrew (`brew install sdl3`).
-    const sdl_prefix = b.option([]const u8, "sdl-prefix", "SDL3 install prefix") orelse "/opt/homebrew";
+    // SDL3, built from source into deps/sdl by scripts/build-sdl.sh (it has a resize fix
+    // that's not in a release yet). For Homebrew's SDL: zig build -Dsdl-prefix=/opt/homebrew
+    const sdl_prefix = b.option([]const u8, "sdl-prefix", "SDL3 install prefix") orelse b.pathFromRoot("deps/sdl");
     const sdl_include = b.pathJoin(&.{ sdl_prefix, "include" });
     const sdl_lib = b.pathJoin(&.{ sdl_prefix, "lib" });
 
@@ -29,12 +30,19 @@ pub fn build(b: *std.Build) void {
     });
     kit.addLibraryPath(.{ .cwd_relative = sdl_lib });
     kit.addRPath(.{ .cwd_relative = sdl_lib });
-    kit.linkSystemLibrary("SDL3", .{});
+    // Not via pkg-config, which would find Homebrew's SDL instead of ours.
+    kit.linkSystemLibrary("SDL3", .{ .use_pkg_config = .no });
     // stb_truetype: turns .ttf fonts into letter images. Always optimized; it's not our code.
     kit.addCSourceFile(.{
         .file = b.path("src/kit/vendor/stb_truetype.c"),
         .flags = &.{ "-O2", "-fno-sanitize=undefined" },
     });
+    // A little Objective-C for window tweaks SDL doesn't offer (like the custom title bar).
+    kit.addCSourceFile(.{ .file = b.path("src/kit/macos/title_bar.m") });
+    kit.addCSourceFile(.{ .file = b.path("src/kit/macos/live_resize.m") });
+    kit.addCSourceFile(.{ .file = b.path("src/kit/macos/menu.m") });
+    kit.linkFramework("Cocoa", .{});
+    kit.linkFramework("QuartzCore", .{});
 
     // The demo app.
     const exe = b.addExecutable(.{
@@ -49,6 +57,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
+
+    // `zig build test`: the editor's tests (see src/editor/tests.zig).
+    const editor_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/editor/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kit", .module = kit }},
+        }),
+    });
+    b.step("test", "Run the editor's tests").dependOn(&b.addRunArtifact(editor_tests).step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

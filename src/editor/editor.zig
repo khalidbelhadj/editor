@@ -1,0 +1,565 @@
+//! The editor: what's on screen, how key presses become commands, and the layout.
+//!
+//!   +--------------------------------+
+//!   | title bar                      |
+//!   | the main view: a file being    |
+//!   | edited, or a directory (dired) |
+//!   | modeline                       |
+//!   | minibuffer                     |  one line when closed (the "echo area"),
+//!   +--------------------------------+  taller when C-x C-f opens it
+//!
+//! Key presses go to whatever has focus first (the minibuffer if it's open, otherwise the
+//! main view), then to the global keymap below. Each feature defines its own commands and
+//! keymap next to its code: text_view.zig, dired.zig, minibuffer.zig.
+
+const std = @import("std");
+const kit = @import("kit");
+const c = kit.c;
+const theme = @import("theme.zig");
+const keys = @import("keys.zig");
+const command = @import("command.zig");
+const Command = command.Command;
+const Context = command.Context;
+const bind = command.bind;
+const directory = @import("directory.zig");
+const minibuffer_module = @import("minibuffer.zig");
+const Minibuffer = minibuffer_module.Minibuffer;
+const visible_candidate_rows = minibuffer_module.visible_candidate_rows;
+const FileBrowser = @import("file_browser.zig").FileBrowser;
+const files_under = @import("files_under.zig");
+const dired_module = @import("dired.zig");
+const Dired = dired_module.Dired;
+const text_view_module = @import("text_view.zig");
+const KillRing = @import("kill_ring.zig").KillRing;
+const CommandList = @import("command_list.zig").CommandList;
+const TextView = text_view_module.TextView;
+
+/// Commands that work wherever you are.
+pub const commands = struct {
+    pub const find_file = Command{ .name = "find-file", .description = "Open a file or directory", .run = findFile };
+    pub const find_file_in_directory = Command{ .name = "find-file-in-directory", .description = "Pick a directory, then fuzzy-find any file under it", .run = findFileInDirectory };
+    pub const keyboard_quit = Command{ .name = "keyboard-quit", .description = "Cancel what's in progress", .run = keyboardQuit };
+    pub const quit = Command{ .name = "save-buffers-kill-terminal", .description = "Quit the editor", .run = quit_ };
+    pub const execute_extended_command = Command{ .name = "execute-extended-command", .description = "Run any command by name", .run = executeExtendedCommand };
+
+    /// M-x: lists the commands that make sense where you are, recently used first.
+    fn executeExtendedCommand(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        const available, const keymaps = editor.commandsForMainView();
+        const list = try CommandList.init(editor.allocator, available, keymaps, editor.command_history.items);
+        try editor.openMinibuffer(.{ .command_list = list });
+    }
+
+    fn findFile(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        const browser = try FileBrowser.init(editor.allocator, editor.currentDirectory(), .find_file);
+        try editor.openMinibuffer(.{ .file_browser = browser });
+    }
+
+    fn findFileInDirectory(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        const start = files_under.suggestSearchDirectory(editor.currentDirectory());
+        const browser = try FileBrowser.init(editor.allocator, start, .pick_directory);
+        try editor.openMinibuffer(.{ .file_browser = browser });
+    }
+
+    /// C-g: closes the minibuffer, cancels a search (back to where it started), or stops
+    /// showing the region.
+    fn keyboardQuit(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) {
+            editor.closeMinibuffer();
+        } else if (editor.focusedTextView()) |text_view| {
+            text_view_module.commands.cancelSearch(text_view);
+            text_view.deactivateMark();
+        }
+        editor.showMessage("Quit", .{});
+    }
+
+    /// Asks for a second C-x C-c before throwing away unsaved changes.
+    fn quit_(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.focusedTextView()) |text_view| {
+            if (text_view.buffer.is_modified and context.previous_command != &quit) {
+                return editor.showMessage("{s} has unsaved changes: C-x C-c again to quit anyway", .{directory.lastPathComponent(text_view.path())});
+            }
+        }
+        editor.should_quit = true;
+    }
+};
+
+pub const global_keymap = [_]command.Binding{
+    bind("C-x C-f", &commands.find_file),
+    bind("C-x p f", &commands.find_file_in_directory),
+    bind("M-x", &commands.execute_extended_command),
+    bind("C-x C-c", &commands.quit),
+    bind("C-g", &commands.keyboard_quit),
+    bind("ESC", &commands.keyboard_quit),
+};
+
+/// What M-x lists in each kind of view: that view's commands plus the global ones. And
+/// where to look up their key bindings. Collected by the compiler.
+const text_view_commands = command.collect(&.{ text_view_module.commands, commands });
+const dired_commands = command.collect(&.{ dired_module.commands, commands });
+const text_view_keymaps = [_][]const command.Binding{ &text_view_module.keymap, &global_keymap };
+const dired_keymaps = [_][]const command.Binding{ &dired_module.keymap, &global_keymap };
+
+/// How many M-x commands to remember.
+const max_command_history = 100;
+
+/// Where key presses go first, and what plain typing does there.
+const Focus = struct {
+    keymap: []const command.Binding,
+    /// What an unbound typed character runs, if anything.
+    self_insert: ?*const Command,
+};
+
+/// How the text cursor looks this frame.
+pub const CursorLook = enum {
+    /// A filled block: the window is focused and the cursor is in the "on" half of a blink.
+    solid,
+    /// Just a border: the window isn't focused (like Emacs).
+    outline,
+    /// The "off" half of a blink.
+    hidden,
+};
+
+/// What the main view is showing.
+const MainView = union(enum) {
+    text: TextView,
+    directory: Dired,
+
+    fn deinit(self: *MainView) void {
+        switch (self.*) {
+            .text => |*text_view| text_view.deinit(),
+            .directory => |*dired| dired.deinit(),
+        }
+    }
+};
+
+/// The fonts the editor draws with.
+pub const Fonts = struct {
+    /// JetBrains Mono: file contents, lists, the minibuffer.
+    code: *const kit.Font,
+    /// JetBrains Mono Bold: paths and names, which Emacs shows in bold.
+    code_bold: *const kit.Font,
+    /// DM Sans: the title bar.
+    title: *const kit.Font,
+};
+
+/// How fast the minibuffer slides open and closed. See `kit.glideTowards`.
+const minibuffer_slide_speed = 25;
+/// Longer than any binding; a longer run of unbound keys just starts over.
+const max_sequence_length = 8;
+
+pub const Editor = struct {
+    allocator: std.mem.Allocator,
+    code_font: *const kit.Font,
+    code_bold_font: *const kit.Font,
+    title_font: *const kit.Font,
+    /// Shown as "~" in paths. Empty if $HOME isn't set.
+    home_path: []const u8,
+
+    main_view: MainView,
+    /// Open while C-x C-f is asking for a file.
+    minibuffer: ?Minibuffer = null,
+    /// Animated, so the minibuffer slides rather than jumps.
+    minibuffer_height_in_points: f32,
+
+    /// The start of a key sequence, like "C-x", waiting for the rest.
+    pending_keys: [max_sequence_length]keys.Key = undefined,
+    pending_key_count: usize = 0,
+    /// The command that ran most recently (commands can check it, say to confirm).
+    last_command: ?*const Command = null,
+    /// Cut and copied text, shared by every view, and in step with the system clipboard.
+    kill_ring: KillRing,
+    /// A double click in dired, waiting until the end of the frame to open the entry.
+    pending_open_from_dired: bool = false,
+    /// Commands run from M-x, most recent first, no repeats: M-x lists these first.
+    command_history: std.ArrayList(*const Command) = .empty,
+    /// Shown in the echo area until the next key press, like "C-x q is undefined".
+    message_buffer: [256]u8 = undefined,
+    message_length: usize = 0,
+
+    should_quit: bool = false,
+    /// Time since the last key press, for blinking the cursor.
+    seconds_since_last_key_press: f32 = 0,
+
+    /// Opens `start_path` (a file or directory), or the current directory if null.
+    pub fn init(allocator: std.mem.Allocator, fonts: Fonts, start_path: ?[]const u8) !Editor {
+        const home_path: []const u8 = if (c.getenv("HOME")) |home| std.mem.span(home) else "";
+        const absolute_start_path = try directory.absolutePath(allocator, start_path orelse ".");
+        defer allocator.free(absolute_start_path);
+
+        return .{
+            .allocator = allocator,
+            .code_font = fonts.code,
+            .code_bold_font = fonts.code_bold,
+            .title_font = fonts.title,
+            .home_path = home_path,
+            .main_view = try openMainView(allocator, absolute_start_path, null, fonts.code),
+            .minibuffer_height_in_points = fonts.code.line_height_in_points,
+            .kill_ring = .{ .allocator = allocator },
+        };
+    }
+
+    pub fn deinit(self: *Editor) void {
+        if (self.minibuffer) |*minibuffer| minibuffer.deinit();
+        self.main_view.deinit();
+        self.kill_ring.deinit();
+        self.command_history.deinit(self.allocator);
+    }
+
+    /// One frame: handle this frame's input, then draw. Returns false to quit.
+    /// The kit calls this every frame, including while the window is being resized.
+    pub fn frame(self: *Editor, renderer: *kit.Renderer, app: *kit.App) bool {
+        // Typing shows the cursor straight away and restarts the blinking.
+        self.seconds_since_last_key_press += app.seconds_since_last_frame;
+        if (app.inputEvents().len > 0) self.seconds_since_last_key_press = 0;
+        self.handleInput(app.inputEvents());
+        self.draw(renderer, app);
+        return !self.should_quit;
+    }
+
+    // ---- Key presses ----
+
+    pub fn handleInput(self: *Editor, events: []const kit.InputEvent) void {
+        for (events) |event| self.handleKey(keys.fromInputEvent(event));
+    }
+
+    /// Adds the key to any half-typed sequence, then looks the sequence up: first where the
+    /// focus is, then in the global keymap. A match runs its command; the start of a longer
+    /// binding waits for more keys; a plain typed character falls back to self-insert.
+    fn handleKey(self: *Editor, key: keys.Key) void {
+        self.message_length = 0; // like Emacs, a new key press clears the last message
+
+        // C-g cancels from anywhere, even halfway through a sequence like "C-x C-g".
+        if (key.eql(.{ .code = 'g', .ctrl = true })) {
+            self.pending_key_count = 0;
+            return self.runCommand(&commands.keyboard_quit, null);
+        }
+
+        if (self.pending_key_count == max_sequence_length) self.pending_key_count = 0;
+        self.pending_keys[self.pending_key_count] = key;
+        self.pending_key_count += 1;
+        const sequence = self.pending_keys[0..self.pending_key_count];
+
+        // While searching, keys go to the search first. Anything it doesn't handle ends the
+        // search (staying at the match) and then does its usual thing, like Emacs.
+        if (self.focusedTextView()) |text_view| {
+            if (text_view.search != null) switch (command.lookup(&text_view_module.search_keymap, sequence)) {
+                .command => |found| return self.runSequence(found, null),
+                .prefix => return,
+                .none => {
+                    if (sequence.len == 1) if (key.typedCharacter()) |character| {
+                        return self.runSequence(&text_view_module.commands.isearch_printing_char, character);
+                    };
+                    text_view_module.commands.endSearch(text_view);
+                },
+            };
+        }
+
+        const focused = self.focus();
+        var is_prefix = false;
+        for ([_][]const command.Binding{ focused.keymap, &global_keymap }) |keymap| {
+            switch (command.lookup(keymap, sequence)) {
+                .command => |found| return self.runSequence(found, null),
+                .prefix => is_prefix = true,
+                .none => {},
+            }
+        }
+        if (is_prefix) return; // wait for the next key
+
+        // Shift held on a key that's only bound without it (S-<right>, C-S-f): run the
+        // unshifted command, selecting as it moves (Emacs's shift-select-mode).
+        if (sequence.len == 1 and key.shift) {
+            var unshifted = key;
+            unshifted.shift = false;
+            for ([_][]const command.Binding{ focused.keymap, &global_keymap }) |keymap| {
+                switch (command.lookup(keymap, &.{unshifted})) {
+                    .command => |found| {
+                        self.pending_key_count = 0;
+                        return self.runCommandWithOptions(found, .{ .shift_selected = true });
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        if (sequence.len == 1) if (key.typedCharacter()) |character| if (focused.self_insert) |self_insert| {
+            return self.runSequence(self_insert, character);
+        };
+
+        var message_writer: std.Io.Writer = .fixed(&self.message_buffer);
+        keys.formatSequence(&message_writer, sequence) catch {};
+        message_writer.writeAll(" is undefined") catch {};
+        self.pending_key_count = 0;
+        self.message_length = message_writer.buffered().len;
+    }
+
+    fn runSequence(self: *Editor, found: *const Command, typed_character: ?u8) void {
+        self.pending_key_count = 0;
+        self.runCommand(found, typed_character);
+    }
+
+    /// The command loop's one step: run the command with a fresh context, then tidy up
+    /// after it (undo grouping), and remember it as the last command.
+    pub fn runCommand(self: *Editor, to_run: *const Command, typed_character: ?u8) void {
+        self.runCommandWithOptions(to_run, .{ .typed_character = typed_character });
+    }
+
+    const RunOptions = struct { typed_character: ?u8 = null, shift_selected: bool = false };
+
+    fn runCommandWithOptions(self: *Editor, to_run: *const Command, options: RunOptions) void {
+        var context: Context = .{
+            .editor = self,
+            .typed_character = options.typed_character,
+            .shift_selected = options.shift_selected,
+            .previous_command = self.last_command,
+        };
+        const edit_count_before = if (self.focusedTextView()) |text_view| text_view.buffer.edit_count else 0;
+        to_run.run(&context) catch |err| switch (err) {
+            error.UnsavedChanges => {}, // openPath already said so
+            else => self.showError(err),
+        };
+        if (self.focusedTextView()) |text_view| {
+            const text_commands = text_view_module.commands;
+            const kind: @TypeOf(text_view.buffer.undo_log).CommandKind = if (to_run == &text_commands.self_insert)
+                .self_insert
+            else if (to_run == &text_commands.undo)
+                .undo
+            else
+                .other;
+            text_view.buffer.undo_log.finishCommand(kind);
+            // Any edit ends the highlighted region (the mark itself stays), like Emacs.
+            if (text_view.buffer.edit_count != edit_count_before) text_view.deactivateMark();
+        }
+        self.last_command = to_run;
+    }
+
+    /// The minibuffer while it's open, otherwise the main view.
+    fn focus(self: *const Editor) Focus {
+        if (self.minibuffer != null) return .{ .keymap = &minibuffer_module.keymap, .self_insert = &minibuffer_module.commands.self_insert };
+        return switch (self.main_view) {
+            .text => .{ .keymap = &text_view_module.keymap, .self_insert = &text_view_module.commands.self_insert },
+            .directory => .{ .keymap = &dired_module.keymap, .self_insert = null },
+        };
+    }
+
+    /// The commands M-x offers for the main view, and the keymaps that bind them.
+    fn commandsForMainView(self: *const Editor) struct { []const *const Command, []const []const command.Binding } {
+        return switch (self.main_view) {
+            .text => .{ text_view_commands, &text_view_keymaps },
+            .directory => .{ dired_commands, &dired_keymaps },
+        };
+    }
+
+    /// Moves a command to the front of the M-x history.
+    pub fn rememberCommand(self: *Editor, used: *const Command) void {
+        for (self.command_history.items, 0..) |entry, index| {
+            if (entry == used) {
+                _ = self.command_history.orderedRemove(index);
+                break;
+            }
+        }
+        if (self.command_history.items.len == max_command_history) _ = self.command_history.pop();
+        self.command_history.insert(self.allocator, 0, used) catch {};
+    }
+
+    pub fn focusedTextView(self: *Editor) ?*TextView {
+        return if (self.main_view == .text) &self.main_view.text else null;
+    }
+
+    pub fn focusedDired(self: *Editor) ?*Dired {
+        return if (self.main_view == .directory) &self.main_view.directory else null;
+    }
+
+    pub fn openMinibuffer(self: *Editor, source: minibuffer_module.Source) !void {
+        self.minibuffer = try Minibuffer.open(self.allocator, source);
+    }
+
+    /// Swaps what the open minibuffer shows, without it sliding closed and open again.
+    pub fn replaceMinibuffer(self: *Editor, source: minibuffer_module.Source) !void {
+        const new_minibuffer = try Minibuffer.open(self.allocator, source);
+        if (self.minibuffer) |*old| old.deinit();
+        self.minibuffer = new_minibuffer;
+    }
+
+    /// Shows a file or directory in the main view. The new view is opened before the old
+    /// one is closed, so `path` may point into the old view, and a failure changes nothing.
+    /// Refuses (with a message) while the open file has unsaved changes, since there's only
+    /// one buffer for now and switching would lose them.
+    pub fn openPath(self: *Editor, path: []const u8, name_to_select: ?[]const u8) !void {
+        if (self.focusedTextView()) |text_view| {
+            if (text_view.buffer.is_modified) {
+                self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
+                return error.UnsavedChanges;
+            }
+        }
+        const new_view = try openMainView(self.allocator, path, name_to_select, self.code_font);
+        self.main_view.deinit();
+        self.main_view = new_view;
+    }
+
+    fn openMainView(allocator: std.mem.Allocator, path: []const u8, name_to_select: ?[]const u8, font: *const kit.Font) !MainView {
+        if (directory.isDirectory(path)) return .{ .directory = try Dired.open(allocator, path, name_to_select) };
+        return .{ .text = try TextView.open(allocator, path, font) };
+    }
+
+    pub fn closeMinibuffer(self: *Editor) void {
+        if (self.minibuffer) |*minibuffer| minibuffer.deinit();
+        self.minibuffer = null;
+    }
+
+    /// Where C-x C-f starts: the directory being shown, or the open file's directory.
+    pub fn currentDirectory(self: *const Editor) []const u8 {
+        return switch (self.main_view) {
+            .directory => |dired| dired.path,
+            .text => |text_view| directory.parentPath(text_view.path()),
+        };
+    }
+
+    pub fn showMessage(self: *Editor, comptime format: []const u8, arguments: anytype) void {
+        const message = std.fmt.bufPrint(&self.message_buffer, format, arguments) catch self.message_buffer[0..0];
+        self.message_length = message.len;
+    }
+
+    fn showError(self: *Editor, err: anyerror) void {
+        self.showMessage("Error: {s}", .{@errorName(err)});
+    }
+
+    // ---- Drawing ----
+
+    pub fn draw(self: *Editor, renderer: *kit.Renderer, app: *kit.App) void {
+        const font = self.code_font;
+        const line_height = font.line_height_in_points;
+        const window_width = app.window_width_in_points;
+        const window_height = app.window_height_in_points;
+        const now_in_seconds = directory.currentTimeInSeconds();
+
+        // Layout, from the bottom up. The minibuffer's height glides towards its target,
+        // pushing the modeline up as it slides open.
+        const shows_list = if (self.minibuffer) |*open| open.showsCandidates() else false;
+        const minibuffer_line_count: f32 = if (shows_list) 1 + visible_candidate_rows else 1;
+        self.minibuffer_height_in_points = kit.glideTowards(self.minibuffer_height_in_points, minibuffer_line_count * line_height, minibuffer_slide_speed, app.seconds_since_last_frame);
+        const minibuffer: kit.Rect = .{ .x = 0, .y = window_height - self.minibuffer_height_in_points, .width = window_width, .height = self.minibuffer_height_in_points };
+        const modeline_height = line_height + 2 * theme.modeline_vertical_padding;
+        const modeline: kit.Rect = .{ .x = 0, .y = minibuffer.y - modeline_height, .width = window_width, .height = modeline_height };
+        const title_bar_height = app.title_bar_height_in_points;
+        const main_area: kit.Rect = .{ .x = 0, .y = title_bar_height, .width = window_width, .height = modeline.y - title_bar_height };
+
+        switch (self.main_view) {
+            // While the minibuffer has focus, the text cursor is an outline, like Emacs.
+            .text => |*text_view| {
+                const clicked = text_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, if (self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused));
+                if (clicked) self.afterClick();
+                app.setPointer(if (text_view.wantsTextPointer(app.mouse, main_area)) .text else .arrow);
+            },
+            .directory => |*dired| {
+                const outcome = dired.draw(renderer, font, self.code_bold_font, main_area, self.home_path, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, now_in_seconds);
+                if (outcome.clicked) self.afterClick();
+                app.setPointer(.arrow);
+                // Opened after this view is drawn, since opening replaces it.
+                if (outcome.open_selected) self.pending_open_from_dired = true;
+            },
+        }
+
+        // Drawn after the main view, so they cover anything scrolled behind them.
+        self.drawTitleBar(renderer, window_width, title_bar_height, app.title_bar_buttons_right_edge_in_points);
+        self.drawModeline(renderer, modeline);
+        renderer.drawRect(minibuffer, .{ .fill_color = theme.background });
+        if (self.minibuffer) |*open_minibuffer| {
+            open_minibuffer.draw(renderer, font, self.code_bold_font, minibuffer, self.home_path, now_in_seconds, self.cursorLook(app.window_is_focused), self.message_buffer[0..self.message_length]);
+        } else {
+            self.drawEchoArea(renderer, minibuffer);
+        }
+
+        if (self.pending_open_from_dired) {
+            self.pending_open_from_dired = false;
+            self.runCommand(&dired_module.commands.find_file, null);
+        }
+    }
+
+    /// Like Emacs: an outline while the window isn't focused; otherwise on for half a
+    /// second, off for half a second, until it has blinked 10 times, then on for good.
+    fn cursorLook(self: *const Editor, window_is_focused: bool) CursorLook {
+        if (!window_is_focused) return .outline;
+        const blink_period = 2 * theme.cursor_blink_interval_seconds;
+        const blinks_so_far = self.seconds_since_last_key_press / blink_period;
+        if (blinks_so_far >= theme.cursor_blinks_before_stopping) return .solid;
+        const is_in_on_half = @mod(self.seconds_since_last_key_press, blink_period) < theme.cursor_blink_interval_seconds;
+        return if (is_in_on_half) .solid else .hidden;
+    }
+
+    /// A click in the main view: it takes the focus back from the minibuffer (like C-g), and
+    /// ends any chain of commands (a click between two C-k's means they don't join).
+    fn afterClick(self: *Editor) void {
+        self.closeMinibuffer();
+        self.last_command = null;
+        self.pending_key_count = 0;
+    }
+
+    /// The path of what's shown, centred, like "~/Developer/kit/src/main.zig".
+    /// Shortened to fit between the close/minimise/zoom buttons and the same gap on the
+    /// right (it's centred), with folders abbreviated first.
+    fn drawTitleBar(self: *const Editor, renderer: *kit.Renderer, window_width: f32, title_bar_height: f32, buttons_right_edge: f32) void {
+        renderer.drawRect(.{ .x = 0, .y = 0, .width = window_width, .height = title_bar_height }, .{ .fill_color = theme.background });
+        var path_buffer: [1024]u8 = undefined;
+        const full_title = switch (self.main_view) {
+            .text => |text_view| directory.formatPathForDisplay(&path_buffer, text_view.path(), self.home_path, false),
+            .directory => |dired| directory.formatPathForDisplay(&path_buffer, dired.path, self.home_path, true),
+        };
+        var fitted_buffer: [1024]u8 = undefined;
+        const side_margin = buttons_right_edge + 16;
+        const title = kit.fitPath(&fitted_buffer, full_title, self.title_font, window_width - 2 * side_margin);
+        const title_width = self.title_font.measureLineWidth(title);
+        const title_left = @round((window_width - title_width) / 2);
+        const title_top = @round((title_bar_height - self.title_font.line_height_in_points) / 2);
+        renderer.drawText(self.title_font, title, title_left, title_top, theme.title_text);
+    }
+
+    /// "**  main.zig" (unsaved changes), "--  main.zig" (saved), or "%%  src/" for a
+    /// directory (read-only), like Emacs's modeline.
+    fn drawModeline(self: *const Editor, renderer: *kit.Renderer, modeline: kit.Rect) void {
+        renderer.drawRect(modeline, .{ .fill_color = theme.modeline_background });
+        var name_buffer: [512]u8 = undefined;
+        const status, const name = switch (self.main_view) {
+            .text => |text_view| .{ if (text_view.buffer.is_modified) "**" else "--", directory.lastPathComponent(text_view.path()) },
+            .directory => |dired| .{ "%%", if (std.mem.eql(u8, dired.path, "/"))
+                "/"
+            else
+                std.fmt.bufPrint(&name_buffer, "{s}/", .{directory.lastPathComponent(dired.path)}) catch "" },
+        };
+        const text_top = modeline.y + theme.modeline_vertical_padding;
+        renderer.drawText(self.code_font, status, theme.side_padding, text_top, theme.text);
+        const name_x = theme.side_padding + 4 * self.code_font.measureLineWidth("m");
+        var fitted_buffer: [512]u8 = undefined;
+        const fitted_name = kit.fitText(&fitted_buffer, name, self.code_bold_font, modeline.width - name_x - theme.side_padding, .middle);
+        renderer.drawText(self.code_bold_font, fitted_name, name_x, text_top, theme.text);
+    }
+
+    /// The minibuffer's one line while closed: a half-typed key sequence ("C-x-"), the
+    /// search being typed ("I-search: foo"), or the last message.
+    fn drawEchoArea(self: *Editor, renderer: *kit.Renderer, area: kit.Rect) void {
+        if (self.pending_key_count > 0) {
+            var echo_buffer: [160]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&echo_buffer);
+            keys.formatSequence(&writer, self.pending_keys[0..self.pending_key_count]) catch {};
+            writer.writeByte('-') catch {};
+            return renderer.drawText(self.code_font, writer.buffered(), theme.side_padding, area.y, theme.text);
+        }
+        if (self.focusedTextView()) |text_view| {
+            if (text_view.searchPromptLabel()) |label| {
+                renderer.drawText(self.code_font, label, theme.side_padding, area.y, theme.prompt);
+                const query_x = theme.side_padding + @as(f32, @floatFromInt(label.len)) * self.code_font.measureLineWidth("m");
+                return renderer.drawText(self.code_bold_font, text_view.searchPromptQuery(), query_x, area.y, theme.text);
+            }
+        }
+        var fitted_buffer: [300]u8 = undefined;
+        const message = kit.fitText(&fitted_buffer, self.message_buffer[0..self.message_length], self.code_font, area.width - 2 * theme.side_padding, .end);
+        renderer.drawText(self.code_font, message, theme.side_padding, area.y, theme.text);
+    }
+};

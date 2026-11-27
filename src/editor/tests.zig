@@ -1,0 +1,10 @@
+//! Collects the editor's tests for `zig build test`.
+
+test {
+    _ = @import("gap_buffer.zig");
+    _ = @import("buffer.zig");
+    _ = @import("keys.zig");
+    _ = @import("fuzzy.zig");
+    _ = @import("zig_highlight.zig");
+    _ = @import("text_view.zig");
+}

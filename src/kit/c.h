@@ -1,2 +1,12 @@
 #include <SDL3/SDL.h>
 #include "vendor/stb_truetype.h"
+#include "macos/title_bar.h"
+#include "macos/live_resize.h"
+#include "macos/menu.h"
+// The C library's file system functions: listing directories, file details, the time.
+#include <dirent.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <stdlib.h>
+#include <limits.h>

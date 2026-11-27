@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("c");
 const draw = @import("draw.zig");
 const Font = @import("font.zig").Font;
+const input = @import("input.zig");
 
 /// Logs SDL's description of what went wrong, then returns an error.
 pub fn reportSdlFailure(failed_function_name: []const u8) error{SdlFailure} {
@@ -17,6 +18,12 @@ pub const AppOptions = struct {
     height_in_points: i32 = 640,
     /// The color the window is cleared to every frame.
     background_color: draw.Color = .{ 0.93, 0.93, 0.95, 1 },
+    /// Draw under the title bar so the app can make its own. macOS still draws the
+    /// close/minimise/zoom buttons, and dragging the top of the window still moves it.
+    custom_title_bar: bool = false,
+    /// Take the shortcuts off the macOS menu, so every Cmd key reaches the app. For apps that
+    /// use Cmd as a modifier (an Emacs-style editor using it as Meta). Quit via the app instead.
+    remove_menu_shortcuts: bool = false,
 };
 
 /// What the renderer needs to know about the frame being drawn.
@@ -31,12 +38,21 @@ pub const Frame = struct {
     height_in_pixels: u32,
 };
 
+/// More than enough for one frame, even with fast typing and key repeat.
+const max_input_events_per_frame = 256;
+
 pub const App = struct {
     window: *c.SDL_Window,
     gpu_device: *c.SDL_GPUDevice,
     renderer: draw.Renderer,
     background_color: draw.Color,
-    current_frame: Frame = undefined,
+
+    /// The app's frame function and state, given to `run`.
+    frame_function: ?*const fn (*anyopaque, *draw.Renderer, *App) bool = null,
+    frame_context: ?*anyopaque = null,
+    keep_running: bool = true,
+    /// Whether this window has keyboard focus (is the one you're typing into).
+    window_is_focused: bool = true,
 
     /// The window's size, updated every frame.
     window_width_in_points: f32 = 0,
@@ -44,6 +60,20 @@ pub const App = struct {
     /// How far the mouse wheel or trackpad scrolled since the last frame, in points.
     /// Positive means the user scrolled up (towards the start of the content).
     scroll_delta_y_in_points: f32 = 0,
+    /// With `custom_title_bar`: the height of the strip at the top where the title bar was,
+    /// and where the close/minimise/zoom buttons end. Both 0 without a custom title bar.
+    title_bar_height_in_points: f32 = 0,
+    title_bar_buttons_right_edge_in_points: f32 = 0,
+    /// Whether the last key pressed had Ctrl or Cmd held (its text input is then ignored).
+    last_key_had_command_modifier: bool = false,
+    /// The mouse's position and left button, updated every frame.
+    mouse: input.Mouse = .{},
+    /// The system pointers (made on first use), and which one is showing.
+    pointers: [@typeInfo(input.Pointer).@"enum".fields.len]?*c.SDL_Cursor = @splat(null),
+    current_pointer: input.Pointer = .arrow,
+    /// Key presses and typed characters since the last frame, in the order they happened.
+    input_events: [max_input_events_per_frame]input.InputEvent = undefined,
+    input_event_count: usize = 0,
     /// Time between this frame and the previous one. Use it to make motion frame-rate independent.
     seconds_since_last_frame: f32 = 0,
     previous_frame_time_in_nanoseconds: u64 = 0,
@@ -61,6 +91,12 @@ pub const App = struct {
             return reportSdlFailure("SDL_CreateWindow");
         errdefer c.SDL_DestroyWindow(window);
 
+        // The NSWindow: macOS's own window object, for the tweaks SDL doesn't offer.
+        const ns_window = c.SDL_GetPointerProperty(c.SDL_GetWindowProperties(window), c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null) orelse
+            return reportSdlFailure("SDL_GetPointerProperty(cocoa window)");
+        var title_bar_size: c.KitTitleBarSize = .{ .height_in_points = 0, .buttons_right_edge_in_points = 0 };
+        if (options.custom_title_bar) title_bar_size = c.kit_extend_content_into_title_bar(ns_window);
+
         // Our shaders are written in Metal's language, so SDL picks the Metal backend.
         const enable_gpu_debug_checks = true;
         const gpu_device = c.SDL_CreateGPUDevice(c.SDL_GPU_SHADERFORMAT_MSL, enable_gpu_debug_checks, null) orelse
@@ -71,6 +107,14 @@ pub const App = struct {
         if (!c.SDL_ClaimWindowForGPUDevice(gpu_device, window)) return reportSdlFailure("SDL_ClaimWindowForGPUDevice");
         errdefer c.SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
 
+        // Without this, SDL doesn't send the characters you type (text input events).
+        if (!c.SDL_StartTextInput(window)) return reportSdlFailure("SDL_StartTextInput");
+
+        // Claiming the window created the Metal surface, so now we can stop it stretching on resize.
+        const background = options.background_color;
+        c.kit_pin_window_contents_to_top_left(ns_window, background[0], background[1], background[2]);
+        if (options.remove_menu_shortcuts) c.kit_remove_menu_shortcuts();
+
         const swapchain_format = c.SDL_GetGPUSwapchainTextureFormat(gpu_device, window);
         const renderer = try draw.Renderer.init(gpu_device, swapchain_format);
 
@@ -79,10 +123,14 @@ pub const App = struct {
             .gpu_device = gpu_device,
             .renderer = renderer,
             .background_color = options.background_color,
+            .window_is_focused = c.SDL_GetWindowFlags(window) & c.SDL_WINDOW_INPUT_FOCUS != 0,
+            .title_bar_height_in_points = title_bar_size.height_in_points,
+            .title_bar_buttons_right_edge_in_points = title_bar_size.buttons_right_edge_in_points,
         };
     }
 
     pub fn deinit(self: *App) void {
+        for (self.pointers) |pointer| if (pointer) |cursor| c.SDL_DestroyCursor(cursor);
         self.renderer.deinit();
         c.SDL_ReleaseWindowFromGPUDevice(self.gpu_device, self.window);
         c.SDL_DestroyGPUDevice(self.gpu_device);
@@ -111,16 +159,109 @@ pub const App = struct {
         font.deinit(self.gpu_device);
     }
 
-    /// Starts a frame and returns the renderer to draw it with,
-    /// or null once the window has been closed (or Esc pressed).
-    pub fn beginFrame(self: *App) !?*draw.Renderer {
-        // 1. Handle window events.
-        self.scroll_delta_y_in_points = 0;
+    /// Shows the arrow, or the I-beam used over text. Cheap to call every frame.
+    pub fn setPointer(self: *App, pointer: input.Pointer) void {
+        if (pointer == self.current_pointer) return;
+        const slot = &self.pointers[@intFromEnum(pointer)];
+        if (slot.* == null) {
+            slot.* = c.SDL_CreateSystemCursor(switch (pointer) {
+                .arrow => c.SDL_SYSTEM_CURSOR_DEFAULT,
+                .text => c.SDL_SYSTEM_CURSOR_TEXT,
+            });
+        }
+        if (slot.*) |cursor| _ = c.SDL_SetCursor(cursor);
+        self.current_pointer = pointer;
+    }
+
+    /// This frame's key presses and typed characters, in order.
+    pub fn inputEvents(self: *const App) []const input.InputEvent {
+        return self.input_events[0..self.input_event_count];
+    }
+
+    fn addInputEvent(self: *App, event: input.InputEvent) void {
+        if (self.input_event_count == max_input_events_per_frame) return;
+        self.input_events[self.input_event_count] = event;
+        self.input_event_count += 1;
+    }
+
+    /// Runs the app: calls `drawFrame(context, renderer, app)` once per frame until the
+    /// window is closed or `drawFrame` returns false. `context` is a pointer to the
+    /// app's own state, like `&editor`.
+    ///
+    /// The kit owns the loop (rather than the app) so it can also draw while the window is
+    /// being resized. During a resize macOS runs its own loop and ours is paused; SDL
+    /// then asks for redraws from inside that loop, and we call `drawFrame` from there.
+    pub fn run(
+        self: *App,
+        context: anytype,
+        comptime drawFrame: fn (@TypeOf(context), *draw.Renderer, *App) bool,
+    ) !void {
+        // Store the frame function without its type, so the resize callback can call it.
+        const TypeErased = struct {
+            fn call(erased_context: *anyopaque, renderer: *draw.Renderer, app: *App) bool {
+                return drawFrame(@ptrCast(@alignCast(erased_context)), renderer, app);
+            }
+        };
+        self.frame_context = @ptrCast(context);
+        self.frame_function = TypeErased.call;
+
+        if (!c.SDL_AddEventWatch(redrawDuringResize, self)) return reportSdlFailure("SDL_AddEventWatch");
+        defer c.SDL_RemoveEventWatch(redrawDuringResize, self);
+
+        while (self.keep_running) {
+            if (!self.collectEvents()) break;
+            try self.drawOneFrame();
+        }
+    }
+
+    /// Called by SDL for every event as it happens (an "event watch"). While the window is
+    /// being resized, SDL sends "exposed" events with data1 = 1 from inside macOS's resize
+    /// loop, so we draw a frame right then, at the new size.
+    fn redrawDuringResize(userdata: ?*anyopaque, event: [*c]c.SDL_Event) callconv(.c) bool {
+        const self: *App = @ptrCast(@alignCast(userdata));
+        const is_live_resize_redraw = event.*.type == c.SDL_EVENT_WINDOW_EXPOSED and event.*.window.data1 == 1;
+        if (is_live_resize_redraw and self.frame_function != null) {
+            self.drawOneFrame() catch |err| std.log.err("drawing during resize failed: {s}", .{@errorName(err)});
+        }
+        return true; // ignored for event watches
+    }
+
+    /// Gathers key presses, typing and scrolling since the last frame.
+    /// Returns false once the window has been closed (or Cmd+Q pressed).
+    fn collectEvents(self: *App) bool {
         var event: c.SDL_Event = undefined;
         while (c.SDL_PollEvent(&event)) {
-            const window_closed = event.type == c.SDL_EVENT_QUIT;
-            const escape_pressed = event.type == c.SDL_EVENT_KEY_DOWN and event.key.key == c.SDLK_ESCAPE;
-            if (window_closed or escape_pressed) return null;
+            if (event.type == c.SDL_EVENT_QUIT) return false;
+            // Text produced by a key pressed with Ctrl or Cmd held (say, a space from
+            // Ctrl+Space) isn't typing; the key press itself is what counts.
+            if (event.type == c.SDL_EVENT_KEY_DOWN) {
+                self.last_key_had_command_modifier = event.key.mod & (c.SDL_KMOD_CTRL | c.SDL_KMOD_GUI) != 0;
+            }
+            if (event.type == c.SDL_EVENT_WINDOW_FOCUS_GAINED) self.window_is_focused = true;
+            if (event.type == c.SDL_EVENT_WINDOW_FOCUS_LOST) self.window_is_focused = false;
+            if (event.type == c.SDL_EVENT_KEY_DOWN) {
+                if (input.keyFromSdlKeyEvent(event.key)) |key| self.addInputEvent(.{ .key_press = key });
+            }
+            if (event.type == c.SDL_EVENT_TEXT_INPUT and !self.last_key_had_command_modifier) {
+                for (std.mem.span(event.text.text)) |character| {
+                    if (input.isTypeableCharacter(character)) self.addInputEvent(.{ .typed_character = character });
+                }
+            }
+            if (event.type == c.SDL_EVENT_MOUSE_MOTION) {
+                self.mouse.x_in_points = event.motion.x;
+                self.mouse.y_in_points = event.motion.y;
+            }
+            if (event.type == c.SDL_EVENT_MOUSE_BUTTON_DOWN and event.button.button == c.SDL_BUTTON_LEFT) {
+                self.mouse.x_in_points = event.button.x;
+                self.mouse.y_in_points = event.button.y;
+                self.mouse.left_button_is_down = true;
+                self.mouse.left_button_was_pressed = true;
+                self.mouse.click_count = event.button.clicks;
+                self.mouse.shift_held = c.SDL_GetModState() & c.SDL_KMOD_SHIFT != 0;
+            }
+            if (event.type == c.SDL_EVENT_MOUSE_BUTTON_UP and event.button.button == c.SDL_BUTTON_LEFT) {
+                self.mouse.left_button_is_down = false;
+            }
             if (event.type == c.SDL_EVENT_MOUSE_WHEEL) {
                 // On macOS, SDL reports trackpad scrolling as the distance in points times 0.1.
                 // Undo that so content moves exactly as far as your fingers do.
@@ -128,8 +269,13 @@ pub const App = struct {
                 self.scroll_delta_y_in_points += event.wheel.y * sdl_wheel_units_to_points;
             }
         }
+        return true;
+    }
 
-        // 2. Start a list of GPU commands, and wait until the display gives us an image to draw into.
+    /// Draws one frame: gets an image from the display, lets the app fill the renderer,
+    /// then sends it all to the GPU.
+    fn drawOneFrame(self: *App) !void {
+        // 1. Start a list of GPU commands, and wait until the display gives us an image to draw into.
         const command_buffer = c.SDL_AcquireGPUCommandBuffer(self.gpu_device) orelse
             return reportSdlFailure("SDL_AcquireGPUCommandBuffer");
         var swapchain_texture: ?*c.SDL_GPUTexture = null;
@@ -147,7 +293,7 @@ pub const App = struct {
         else
             1;
 
-        self.current_frame = .{
+        const frame: Frame = .{
             .command_buffer = command_buffer,
             .swapchain_texture = swapchain_texture,
             .pixels_per_point = pixels_per_point,
@@ -167,21 +313,25 @@ pub const App = struct {
         self.window_width_in_points = @floatFromInt(window_width_in_points);
         self.window_height_in_points = @floatFromInt(window_height_in_points);
 
-        // 3. Hand the app an empty renderer to fill. It skips anything outside the window.
+        // 2. Hand the app an empty renderer to fill. It skips anything outside the window.
         const whole_window: draw.Rect = .{
             .x = 0,
             .y = 0,
             .width = self.window_width_in_points,
             .height = self.window_height_in_points,
         };
-        try self.renderer.beginFrame(whole_window);
-        return &self.renderer;
-    }
+        try self.renderer.beginFrame(whole_window, pixels_per_point);
+        const keep_running = self.frame_function.?(self.frame_context.?, &self.renderer, self);
+        if (!keep_running) self.keep_running = false;
 
-    /// Draws everything the app added this frame and sends it to the screen.
-    pub fn endFrame(self: *App) !void {
-        self.renderer.uploadAndDraw(&self.current_frame, self.background_color);
-        if (!c.SDL_SubmitGPUCommandBuffer(self.current_frame.command_buffer))
+        // The app has now seen this input, so don't hand it out again next frame.
+        self.input_event_count = 0;
+        self.scroll_delta_y_in_points = 0;
+        self.mouse.left_button_was_pressed = false;
+
+        // 3. Draw everything the app added and send it to the screen.
+        self.renderer.uploadAndDraw(&frame, self.background_color);
+        if (!c.SDL_SubmitGPUCommandBuffer(command_buffer))
             return reportSdlFailure("SDL_SubmitGPUCommandBuffer");
     }
 };

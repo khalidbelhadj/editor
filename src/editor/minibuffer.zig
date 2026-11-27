@@ -1,0 +1,534 @@
+//! The minibuffer: a prompt you type into, with a filtered, selectable list underneath.
+//! Like Emacs's completing-read, it's one piece of UI shared by several commands. What's
+//! in the list, how typing filters it, and what Return does all come from its source:
+//!
+//!   - `FileBrowser` (file_browser.zig): one directory at a time. Used by C-x C-f to find
+//!     a file, and by C-x p f to pick the directory to search.
+//!   - `FileList` (file_list.zig): every file under a directory, as one flat list,
+//!     fuzzy-filtered. The second step of C-x p f.
+//!
+//!   - `CommandList` (command_list.zig): commands, for M-x.
+//!   - `Prompt` (prompt.zig): no list, just a question like "Goto line: ".
+//!
+//! Later sources: open buffers (C-x b).
+
+const std = @import("std");
+const kit = @import("kit");
+const directory = @import("directory.zig");
+const theme = @import("theme.zig");
+const draw_helpers = @import("draw_helpers.zig");
+const CursorLook = @import("editor.zig").CursorLook;
+const FileBrowser = @import("file_browser.zig").FileBrowser;
+const FileList = @import("file_list.zig").FileList;
+const CommandList = @import("command_list.zig").CommandList;
+const Prompt = @import("prompt.zig").Prompt;
+const command = @import("command.zig");
+const Command = command.Command;
+const Context = command.Context;
+const bind = command.bind;
+
+/// How many candidates show under the prompt. The minibuffer stays this tall while
+/// it's open, so it doesn't jump around as the list gets shorter while you type.
+pub const visible_candidate_rows = 10;
+const max_input_length = 255;
+/// Longer names are cut off so the details still fit.
+const max_name_column_count = 60;
+
+/// Where the list's contents come from, and the rules that go with them.
+pub const Source = union(enum) {
+    file_browser: FileBrowser,
+    file_list: FileList,
+    command_list: CommandList,
+    prompt: Prompt,
+
+    pub fn deinit(self: *Source) void {
+        switch (self.*) {
+            inline else => |*source| source.deinit(),
+        }
+    }
+
+    /// How many candidates there are, before filtering.
+    pub fn count(self: *const Source) usize {
+        return switch (self.*) {
+            .file_browser => |*browser| browser.listing.entries.len,
+            .file_list => |*list| list.listing.entries.len,
+            .command_list => |*list| list.count(),
+            .prompt => 0,
+        };
+    }
+
+    /// What candidate `index` is called: what's matched against, and shown first in its row.
+    pub fn name(self: *const Source, index: usize) []const u8 {
+        return switch (self.*) {
+            .file_browser => |*browser| browser.listing.entries[index].name,
+            .file_list => |*list| list.listing.entries[index].name,
+            .command_list => |*list| list.name(index),
+            .prompt => unreachable, // it has no candidates
+        };
+    }
+
+    /// A file source's details for candidate `index` (null for other sources).
+    pub fn fileEntry(self: *const Source, index: usize) ?directory.Entry {
+        return switch (self.*) {
+            .file_browser => |*browser| browser.listing.entries[index],
+            .file_list => |*list| list.listing.entries[index],
+            .command_list, .prompt => null,
+        };
+    }
+};
+
+/// What Return asks the editor to do.
+pub const Action = union(enum) {
+    /// Nothing more for the editor to do; the minibuffer stays open (say, it entered a directory).
+    stay_open,
+    /// Nothing is selected or typed that could be opened.
+    no_match,
+    /// Open this file or directory in the main view. The editor frees the path.
+    open_path: []u8,
+    /// Search every file under this directory (C-x p f's second step). The editor frees the path.
+    find_files_in: []u8,
+    /// Run this command (M-x).
+    run_command: *const Command,
+    /// Move the cursor to this line, counting from 1 (M-g g).
+    goto_line: usize,
+};
+
+pub const Minibuffer = struct {
+    allocator: std.mem.Allocator,
+    source: Source,
+    input_buffer: [max_input_length]u8 = undefined,
+    input_length: usize = 0,
+    /// Positions (in the source) of the candidates that match the input, best first.
+    matching_entry_indices: std.ArrayList(usize) = .empty,
+    /// Position in `matching_entry_indices` of the highlighted candidate, or null when the
+    /// prompt itself is selected. The prompt can only be selected when the source says
+    /// what's typed names something real, and then it's selected by default (like Vertico).
+    selected_match: ?usize = null,
+    /// The first candidate shown, so the selection can move past the bottom of the list.
+    first_visible_match: usize = 0,
+
+    /// Takes ownership of `source`.
+    pub fn open(allocator: std.mem.Allocator, source: Source) !Minibuffer {
+        var self: Minibuffer = .{ .allocator = allocator, .source = source };
+        errdefer self.deinit();
+        try self.refilter();
+        return self;
+    }
+
+    pub fn deinit(self: *Minibuffer) void {
+        self.matching_entry_indices.deinit(self.allocator);
+        self.source.deinit();
+    }
+
+    /// Whether there's a list under the prompt (a plain question has none, and the
+    /// minibuffer stays one line tall).
+    pub fn showsCandidates(self: *const Minibuffer) bool {
+        return self.source != .prompt;
+    }
+
+    pub fn input(self: *const Minibuffer) []const u8 {
+        return self.input_buffer[0..self.input_length];
+    }
+
+    /// The highlighted candidate's position in the source, or null when the prompt is
+    /// selected (or nothing matches).
+    pub fn selectedIndex(self: *const Minibuffer) ?usize {
+        const match_index = self.selected_match orelse return null;
+        return self.matching_entry_indices.items[match_index];
+    }
+
+    /// For file sources: the highlighted file or directory.
+    pub fn selectedEntry(self: *const Minibuffer) ?directory.Entry {
+        return self.source.fileEntry(self.selectedIndex() orelse return null);
+    }
+
+    /// Whether the prompt's own text can be selected (it names something that exists).
+    pub fn promptIsSelectable(self: *const Minibuffer) bool {
+        return switch (self.source) {
+            .file_browser => |*browser| browser.inputNamesSomething(self.input()),
+            .file_list, .command_list, .prompt => false,
+        };
+    }
+
+    // ---- Editing ----
+
+    /// A printable character was typed. Sources can handle some themselves
+    /// (the file browser's "/" enters a directory); the rest are added to the input.
+    pub fn typeCharacter(self: *Minibuffer, character: u8, home_path: []const u8) !void {
+        const handled = switch (self.source) {
+            .file_browser => |*browser| try browser.handleCharacter(self, character, home_path),
+            .file_list, .command_list, .prompt => false,
+        };
+        if (handled or self.input_length == max_input_length) return;
+        self.input_buffer[self.input_length] = character;
+        self.input_length += 1;
+        try self.refilter();
+    }
+
+    /// Backspace: deletes a character, or with nothing typed, lets the source decide
+    /// (the file browser goes up a directory).
+    pub fn deleteBackward(self: *Minibuffer) !void {
+        if (self.input_length > 0) {
+            self.input_length -= 1;
+            return self.refilter();
+        }
+        switch (self.source) {
+            .file_browser => |*browser| try browser.goUpDirectory(self),
+            .file_list, .command_list, .prompt => {},
+        }
+    }
+
+    /// Tab: fills in the selected candidate.
+    pub fn complete(self: *Minibuffer) !void {
+        switch (self.source) {
+            .file_browser => |*browser| try browser.complete(self),
+            .file_list, .command_list => if (self.selectedIndex()) |index| try self.setInput(self.source.name(index)),
+            .prompt => {},
+        }
+    }
+
+    /// Return: works out what should happen, which the editor then carries out.
+    pub fn accept(self: *Minibuffer) !Action {
+        return switch (self.source) {
+            .file_browser => |*browser| browser.accept(self),
+            .file_list => |*list| list.accept(self),
+            .command_list => |*list| list.accept(self),
+            .prompt => |*prompt| prompt.accept(self),
+        };
+    }
+
+    pub fn setInput(self: *Minibuffer, text: []const u8) !void {
+        const length = @min(text.len, max_input_length);
+        @memcpy(self.input_buffer[0..length], text[0..length]);
+        self.input_length = length;
+        try self.refilter();
+    }
+
+    // ---- Matching and selection ----
+
+    /// Keeps the entries the source says match the input, best first, and resets the
+    /// selection: the prompt if it's selectable, otherwise the first candidate.
+    pub fn refilter(self: *Minibuffer) !void {
+        const Scored = struct { entry_index: usize, score: u32 };
+        var scored: std.ArrayList(Scored) = .empty;
+        defer scored.deinit(self.allocator);
+
+        for (0..self.source.count()) |entry_index| {
+            const candidate_name = self.source.name(entry_index);
+            const score = switch (self.source) {
+                .file_browser => FileBrowser.score(candidate_name, self.input()),
+                .file_list => FileList.score(candidate_name, self.input()),
+                .command_list => CommandList.score(candidate_name, self.input()),
+                .prompt => unreachable,
+            };
+            if (score) |value| try scored.append(self.allocator, .{ .entry_index = entry_index, .score = value });
+        }
+        // A stable sort, so equal scores keep the source's order.
+        std.mem.sort(Scored, scored.items, {}, struct {
+            fn higherFirst(_: void, left: Scored, right: Scored) bool {
+                return left.score > right.score;
+            }
+        }.higherFirst);
+
+        self.matching_entry_indices.clearRetainingCapacity();
+        for (scored.items) |item| try self.matching_entry_indices.append(self.allocator, item.entry_index);
+
+        self.first_visible_match = 0;
+        const has_matches = self.matching_entry_indices.items.len > 0;
+        self.selected_match = if (self.promptIsSelectable() or !has_matches) null else 0;
+    }
+
+    /// Down: from the prompt into the list, then down the list.
+    pub fn selectNext(self: *Minibuffer) void {
+        const next_match = if (self.selected_match) |match_index| match_index + 1 else 0;
+        if (next_match < self.matching_entry_indices.items.len) self.selectMatch(next_match);
+    }
+
+    /// Up: up the list, and from the first candidate back to the prompt (if it's selectable).
+    pub fn selectPrevious(self: *Minibuffer) void {
+        const match_index = self.selected_match orelse return;
+        if (match_index > 0) {
+            self.selectMatch(match_index - 1);
+        } else if (self.promptIsSelectable()) {
+            self.selected_match = null;
+        }
+    }
+
+    /// Selects a candidate and scrolls the list just enough to show it.
+    fn selectMatch(self: *Minibuffer, match_index: usize) void {
+        self.selected_match = match_index;
+        if (match_index < self.first_visible_match) self.first_visible_match = match_index;
+        if (match_index >= self.first_visible_match + visible_candidate_rows) {
+            self.first_visible_match = match_index + 1 - visible_candidate_rows;
+        }
+    }
+
+    // ---- Drawing ----
+
+    /// Draws the prompt on the first line of `area`, and the candidates below it.
+    /// `area` may be shorter than the full list while it slides open; anything below
+    /// the window's bottom edge is simply off screen.
+    ///
+    ///   */11    Find file: ~/Developer/kit/ma█
+    ///   main.zig            -rw-r--r--    3.0k    5 minutes ago
+    pub fn draw(
+        self: *const Minibuffer,
+        renderer: *kit.Renderer,
+        font: *const kit.Font,
+        bold_font: *const kit.Font,
+        area: kit.Rect,
+        home_path: []const u8,
+        now_in_seconds: i64,
+        cursor_look: CursorLook,
+        /// A message to show after what's typed, like Emacs's "[No match]". Empty for none.
+        message: []const u8,
+    ) void {
+        const line_height = font.line_height_in_points;
+        const character_width = draw_helpers.characterWidth(font);
+        const bold_character_width = draw_helpers.characterWidth(bold_font);
+        const left = theme.side_padding;
+
+        // The count: "3/11", or "*/11" while the prompt is selected.
+        const match_count = self.matching_entry_indices.items.len;
+        var count_buffer: [32]u8 = undefined;
+        const count_text = if (self.selected_match) |match_index|
+            std.fmt.bufPrint(&count_buffer, "{d}/{d}", .{ match_index + 1, match_count }) catch ""
+        else if (self.promptIsSelectable())
+            std.fmt.bufPrint(&count_buffer, "*/{d}", .{match_count}) catch ""
+        else
+            std.fmt.bufPrint(&count_buffer, "0/{d}", .{match_count}) catch "";
+        // A plain question has no list, so no count either.
+        if (self.showsCandidates()) renderer.drawText(font, count_text, left, area.y, theme.prompt);
+
+        // The prompt, in blue: "Find file: " or "Find file in ~/Developer/kit/: "
+        var label_buffer: [1100]u8 = undefined;
+        const label = switch (self.source) {
+            .file_browser => |*browser| browser.promptLabel(),
+            .file_list => |*list| list.promptLabel(&label_buffer, home_path, font, area.width / 2),
+            .command_list => "M-x ",
+            .prompt => |*prompt| prompt.label(),
+        };
+        const label_x = if (self.showsCandidates()) left + 8 * character_width else left;
+        renderer.drawText(font, label, label_x, area.y, theme.prompt);
+
+        // The path being browsed (file browser only), then what's typed, both in bold.
+        var path_buffer: [1024]u8 = undefined;
+        const full_path_text = switch (self.source) {
+            .file_browser => |*browser| directory.formatPathForDisplay(&path_buffer, browser.directory_path, home_path, true),
+            .file_list, .command_list, .prompt => "",
+        };
+        const path_x = label_x + font.measureLineWidth(label);
+        // The path gets what's left after what you've typed (plus some room to keep typing),
+        // and at least a quarter of the line; folders are abbreviated first.
+        var fitted_path_buffer: [1024]u8 = undefined;
+        const input_width = bold_font.measureLineWidth(self.input());
+        const room_for_path = @max(area.width / 4, area.x + area.width - theme.side_padding - path_x - input_width - 12 * bold_character_width);
+        const path_text = kit.fitPath(&fitted_path_buffer, full_path_text, bold_font, room_for_path);
+        const input_x = path_x + bold_font.measureLineWidth(path_text);
+        const cursor_x = input_x + input_width;
+        // Highlight the path while the prompt is selected.
+        if (self.selected_match == null and self.promptIsSelectable()) {
+            renderer.drawRect(.{ .x = path_x, .y = area.y, .width = cursor_x - path_x, .height = line_height }, .{ .fill_color = theme.selection_background });
+        }
+        renderer.drawText(bold_font, path_text, path_x, area.y, theme.text);
+        renderer.drawText(bold_font, self.input(), input_x, area.y, theme.text);
+
+        // A message (say, why Return didn't work) goes after the input, in brackets, until
+        // the next key press. The echo area it would normally use is covered right now.
+        if (message.len > 0) {
+            var message_buffer: [300]u8 = undefined;
+            const bracketed = std.fmt.bufPrint(&message_buffer, "[{s}]", .{message}) catch message;
+            const message_width = font.measureLineWidth(bracketed);
+            const after_input_x = cursor_x + 2 * bold_character_width;
+            const right_edge = area.x + area.width - theme.side_padding;
+            // If it doesn't fit after a long path, it goes at the right end of the line
+            // instead, over a patch of background so it stays readable.
+            const message_x = if (after_input_x + message_width <= right_edge) after_input_x else right_edge - message_width;
+            if (message_x != after_input_x) {
+                renderer.drawRect(.{ .x = message_x - bold_character_width, .y = area.y, .width = area.x + area.width - message_x + bold_character_width, .height = line_height }, .{ .fill_color = theme.background });
+            }
+            renderer.drawText(font, bracketed, message_x, area.y, theme.warning);
+        }
+
+        const cursor: kit.Rect = .{ .x = cursor_x, .y = area.y, .width = bold_character_width, .height = line_height };
+        switch (cursor_look) {
+            .solid => renderer.drawRect(cursor, .{ .fill_color = theme.cursor }),
+            .outline => renderer.drawRect(cursor, .{
+                .fill_color = .{ 0, 0, 0, 0 },
+                .border_width = theme.cursor_outline_width,
+                .border_color = theme.cursor,
+            }),
+            .hidden => {},
+        }
+
+        // Candidate rows: the name, then details. Files show permissions, size and age;
+        // commands show their key binding and description.
+        const name_column_count = self.nameColumnCount();
+        const details_x = left + columns(name_column_count) * character_width;
+        var row: usize = 0;
+        while (row < visible_candidate_rows) : (row += 1) {
+            const match_index = self.first_visible_match + row;
+            if (match_index >= match_count) break;
+            const index = self.matching_entry_indices.items[match_index];
+            const row_y = area.y + columns(row + 1) * line_height;
+
+            if (match_index == self.selected_match) {
+                renderer.drawRect(.{ .x = 0, .y = row_y, .width = area.width, .height = line_height }, .{ .fill_color = theme.selection_background });
+            }
+
+            const full_name = self.source.name(index);
+            // Long names are shortened to fit the column: file-list entries are paths, so
+            // their folders are abbreviated first; other names lose their middle.
+            const name_room = columns(name_column_count - 4) * character_width;
+            var name_buffer: [512]u8 = undefined;
+            const name = switch (self.source) {
+                .file_list => kit.fitPath(&name_buffer, full_name, font, name_room),
+                else => kit.fitText(&name_buffer, full_name, font, name_room, .middle),
+            };
+            // The characters that matched what you typed are drawn in blue, showing why
+            // this candidate is in the list.
+            var matched = [_]bool{false} ** (max_name_column_count + 1);
+            switch (self.source) {
+                .file_browser => FileBrowser.markMatches(name, self.input(), &matched),
+                .file_list => FileList.markMatches(name, self.input(), &matched),
+                .command_list => CommandList.markMatches(name, self.input(), &matched),
+                .prompt => unreachable,
+            }
+            draw_helpers.drawTextWithHighlights(renderer, font, name, left, row_y, theme.text, theme.match, &matched);
+            const after_name_x = left + font.measureLineWidth(name);
+
+            switch (self.source) {
+                .file_browser, .file_list => {
+                    const entry = self.source.fileEntry(index).?;
+                    if (entry.is_directory) renderer.drawText(font, "/", after_name_x, row_y, theme.text);
+                    draw_helpers.drawPermissions(renderer, font, details_x, row_y, entry);
+                    var size_buffer: [16]u8 = undefined;
+                    const size_x = details_x + 13 * character_width;
+                    draw_helpers.drawRightAligned(renderer, font, directory.formatSize(&size_buffer, entry.size_in_bytes), size_x, 6, row_y, theme.size);
+                    var time_buffer: [32]u8 = undefined;
+                    const time_x = size_x + 10 * character_width;
+                    renderer.drawText(font, directory.formatTimeAgo(&time_buffer, entry.modified_time_in_seconds, now_in_seconds), time_x, row_y, theme.time);
+                },
+                .prompt => unreachable,
+                .command_list => |*list| {
+                    var binding_buffer: [64]u8 = undefined;
+                    if (list.bindingText(index, &binding_buffer)) |binding| {
+                        renderer.drawText(font, binding, after_name_x + character_width, row_y, theme.match);
+                    }
+                    // The description, cut off with "..." if it doesn't fit.
+                    const available_columns: usize = @intFromFloat(@max(0, (area.width - details_x - theme.side_padding) / character_width));
+                    const description = list.description(index);
+                    if (description.len <= available_columns) {
+                        renderer.drawText(font, description, details_x, row_y, theme.annotation);
+                    } else if (available_columns > 3) {
+                        renderer.drawText(font, description[0 .. available_columns - 3], details_x, row_y, theme.annotation);
+                        renderer.drawText(font, "...", details_x + columns(available_columns - 3) * character_width, row_y, theme.annotation);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Width of the name column, in characters: the longest name on screen plus a
+    /// gap of 4, like Emacs's Marginalia. (Directories count their trailing "/".)
+    /// (A command's key binding counts as part of its name here.)
+    fn nameColumnCount(self: *const Minibuffer) usize {
+        var longest_name_length: usize = 0;
+        const last_visible_match = @min(self.first_visible_match + visible_candidate_rows, self.matching_entry_indices.items.len);
+        for (self.matching_entry_indices.items[self.first_visible_match..last_visible_match]) |index| {
+            var length = self.source.name(index).len;
+            switch (self.source) {
+                .file_browser, .file_list => if (self.source.fileEntry(index).?.is_directory) {
+                    length += 1;
+                },
+                .command_list => |*list| {
+                    var binding_buffer: [64]u8 = undefined;
+                    if (list.bindingText(index, &binding_buffer)) |binding| length += 1 + binding.len;
+                },
+                .prompt => unreachable,
+            }
+            longest_name_length = @max(longest_name_length, length);
+        }
+        return @min(longest_name_length, max_name_column_count - 4) + 4;
+    }
+};
+
+fn columns(count: usize) f32 {
+    return @floatFromInt(count);
+}
+
+// ---- Commands ----
+
+pub const commands = struct {
+    pub const next = Command{ .name = "minibuffer-next", .description = "Select the next candidate", .run = next_ };
+    pub const previous = Command{ .name = "minibuffer-previous", .description = "Select the previous candidate (or the prompt)", .run = previous_ };
+    pub const complete = Command{ .name = "minibuffer-complete", .description = "Fill in the selected candidate", .run = complete_ };
+    pub const delete_backward = Command{ .name = "minibuffer-delete-backward", .description = "Delete a character, or go up a directory", .run = deleteBackward };
+    pub const exit = Command{ .name = "exit-minibuffer", .description = "Choose the selection", .run = exit_ };
+    pub const self_insert = Command{ .name = "minibuffer-self-insert", .description = "Type into the minibuffer", .run = selfInsert };
+
+    fn minibuffer(context: *Context) ?*Minibuffer {
+        return if (context.editor.minibuffer) |*open_minibuffer| open_minibuffer else null;
+    }
+
+    fn next_(context: *Context) !void {
+        (minibuffer(context) orelse return).selectNext();
+    }
+
+    fn previous_(context: *Context) !void {
+        (minibuffer(context) orelse return).selectPrevious();
+    }
+
+    fn complete_(context: *Context) !void {
+        try (minibuffer(context) orelse return).complete();
+    }
+
+    fn deleteBackward(context: *Context) !void {
+        try (minibuffer(context) orelse return).deleteBackward();
+    }
+
+    fn selfInsert(context: *Context) !void {
+        const character = context.typed_character orelse return;
+        try (minibuffer(context) orelse return).typeCharacter(character, context.editor.home_path);
+    }
+
+    /// Return: the source decides what it means; the editor carries it out.
+    fn exit_(context: *Context) !void {
+        const editor = context.editor;
+        const open_minibuffer = minibuffer(context) orelse return;
+        switch (try open_minibuffer.accept()) {
+            .stay_open => {},
+            .no_match => editor.showMessage("{s}", .{if (open_minibuffer.source == .prompt) "Please enter a number" else "[No match]"}),
+            .open_path => |path| {
+                defer editor.allocator.free(path);
+                try editor.openPath(path, null);
+                editor.closeMinibuffer();
+            },
+            .find_files_in => |path| {
+                // Swap in the file list; the minibuffer stays open, so it doesn't slide.
+                defer editor.allocator.free(path);
+                try editor.replaceMinibuffer(.{ .file_list = try FileList.init(editor.allocator, path) });
+            },
+            .goto_line => |line_number| {
+                editor.closeMinibuffer();
+                if (editor.focusedTextView()) |text_view| text_view.goToLine(line_number);
+            },
+            .run_command => |chosen| {
+                // Close first, so the command acts on whatever had focus before M-x.
+                editor.closeMinibuffer();
+                editor.rememberCommand(chosen);
+                editor.runCommand(chosen, null);
+            },
+        }
+    }
+};
+
+pub const keymap = [_]command.Binding{
+    bind("C-n", &commands.next),
+    bind("<down>", &commands.next),
+    bind("C-p", &commands.previous),
+    bind("<up>", &commands.previous),
+    bind("TAB", &commands.complete),
+    bind("DEL", &commands.delete_backward),
+    bind("RET", &commands.exit),
+};
