@@ -1548,8 +1548,10 @@ pub const Editor = struct {
         renderer.drawText(self.title_font, title, title_left, title_top, theme.title_text);
     }
 
-    /// "**  main.zig" (unsaved changes), "--  main.zig" (saved), or "%%  src/" for a
-    /// directory (read-only), like Emacs's modeline. The selected pane's stands out.
+    /// "**  main.zig ..... L42  Zig" (unsaved changes), "--" (saved), or "%%  src/" for a
+    /// directory (read-only), like Emacs's modeline; the selected pane's stands out. Laid
+    /// out with kit.layout: when the pane's narrow, the line number gives way first, then
+    /// the language, then the name is shortened in the middle.
     fn drawModeline(self: *const Editor, renderer: *kit.Renderer, pane: *const Pane, modeline: kit.Rect) void {
         const is_selected = pane == self.selected;
         renderer.drawRect(modeline, .{ .fill_color = if (is_selected) theme.modeline_background else theme.modeline_inactive_background });
@@ -1567,13 +1569,39 @@ pub const Editor = struct {
             else
                 std.fmt.bufPrint(&name_buffer, "{s}/", .{directory.lastPathComponent(dired.path)}) catch "" },
         };
-        const text_top = modeline.y + theme.modeline_vertical_padding;
+        // For a file: the cursor's line, and the language.
+        var line_buffer: [24]u8 = undefined;
+        const line = if (pane.text_view) |*text_view|
+            std.fmt.bufPrint(&line_buffer, "L{d}", .{text_view.file.buffer.lineOf(text_view.cursor()) + 1}) catch ""
+        else
+            "";
+        const language = if (pane.shows.view == .text) pane.shows.view.text.language.displayName() orelse "" else "";
+
+        const font = self.code_font;
+        const bold = self.code_bold_font;
+        const space = font.measureLineWidth(" ");
+        const name_width = bold.measureLineWidth(name);
+        var items = [_]kit.layout.Item{
+            .{ .size = font.measureLineWidth(status) },
+            .{ .size = name_width, .minimum = @min(name_width, 8 * space), .shrink_order = 1 },
+            .{ .size = 0, .grow = 1 },
+            .{ .size = font.measureLineWidth(line), .shrink_order = 3 },
+            .{ .size = font.measureLineWidth(language), .shrink_order = 2 },
+        };
+        kit.layout.line(&items, modeline.width - 2 * theme.side_padding, 2 * space);
+
         const left = modeline.x + theme.side_padding;
-        renderer.drawText(self.code_font, status, left, text_top, text_color);
-        const name_x = left + 4 * self.code_font.measureLineWidth("m");
+        const text_top = modeline.y + theme.modeline_vertical_padding;
+        renderer.drawText(font, status, left + items[0].start, text_top, text_color);
         var fitted_buffer: [512]u8 = undefined;
-        const fitted_name = kit.fitText(&fitted_buffer, name, self.code_bold_font, modeline.x + modeline.width - name_x - theme.side_padding, .middle);
-        renderer.drawText(self.code_bold_font, fitted_name, name_x, text_top, text_color);
+        const fitted_name = kit.fitText(&fitted_buffer, name, bold, items[1].length + 0.5, .middle);
+        renderer.drawText(bold, fitted_name, left + items[1].start, text_top, text_color);
+        // The line and language go whole or not at all.
+        for ([_]usize{ 3, 4 }, [_][]const u8{ line, language }) |item_number, text| {
+            const item = items[item_number];
+            if (item.length + 0.5 < item.size or !item.isShown()) continue;
+            renderer.drawText(font, text, @round(left + item.start), text_top, theme.title_text);
+        }
     }
 
     /// The minibuffer's one line while closed: a half-typed key sequence ("C-x-"), the

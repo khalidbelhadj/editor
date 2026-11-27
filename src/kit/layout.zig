@@ -55,16 +55,22 @@ pub fn line(items: []Item, available: f32, gap: f32) void {
             item.length -= (item.length - item.minimum) * fraction;
         }
     }
-    // Spare room: shared out by grow.
-    const spare = available - totalLength(items, gap);
+    // Spare room: shared out by grow. A spacer of size 0 comes into the line as it
+    // grows, so it takes its gap out of the spare room first.
+    var spare = available - totalLength(items, gap);
     if (spare > 0) {
         var total_grow: f32 = 0;
+        var joining: f32 = 0;
+        var any_shown = false;
         for (items) |item| {
-            if (item.isShown()) total_grow += item.grow;
+            if (item.grow > 0) total_grow += item.grow;
+            if (item.grow > 0 and !item.isShown()) joining += 1;
+            if (item.isShown()) any_shown = true;
         }
-        if (total_grow > 0) {
+        spare -= gap * if (any_shown) joining else @max(0, joining - 1);
+        if (total_grow > 0 and spare > 0) {
             for (items) |*item| {
-                if (item.isShown()) item.length += spare * item.grow / total_grow;
+                if (item.grow > 0) item.length += spare * item.grow / total_grow;
             }
         }
     }
@@ -93,8 +99,16 @@ test "items keep their size when they fit, and spare room goes to growers" {
     try std.testing.expectEqual(20, items[0].length);
     try std.testing.expectEqual(50, items[1].length);
     try std.testing.expectEqual(30, items[3].length);
-    // The spacer starts out at nothing, so it's not shown, and takes no room.
-    try std.testing.expectEqual(78, items[3].start);
+    // The spacer takes the spare room, pushing the last item to the end.
+    try std.testing.expectEqual(170, items[3].start);
+}
+
+test "a spacer of nothing pushes what's after it to the end" {
+    var items = [_]Item{ .{ .size = 20 }, .{ .size = 0, .grow = 1 }, .{ .size = 30 } };
+    line(&items, 200, 10);
+    // 20, gap, spacer, gap, 30 = 200: the spacer gets 200 - 20 - 30 - 2 gaps.
+    try std.testing.expectEqual(130, items[1].length);
+    try std.testing.expectEqual(170, items[2].start);
 }
 
 test "the highest shrink order gives way first, then the next" {

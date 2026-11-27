@@ -37,6 +37,21 @@ pub const Language = enum {
     python,
     markdown,
 
+    /// The name shown for it (in the modeline), or null for plain text.
+    pub fn displayName(self: Language) ?[]const u8 {
+        return switch (self) {
+            .plain => null,
+            .zig => "Zig",
+            .shell => "Shell",
+            .c => "C",
+            .cpp => "C++",
+            .metal => "Metal",
+            .json => "JSON",
+            .python => "Python",
+            .markdown => "Markdown",
+        };
+    }
+
     pub fn forPath(path: []const u8) Language {
         const name = path[if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0..];
         const Rule = struct { language: Language, extensions: []const []const u8 = &.{}, names: []const []const u8 = &.{} };
