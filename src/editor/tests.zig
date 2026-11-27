@@ -5,8 +5,6 @@ test {
     _ = @import("buffer.zig");
     _ = @import("keys.zig");
     _ = @import("fuzzy.zig");
-    _ = @import("zig_highlight.zig");
-    _ = @import("metal_highlight.zig");
     _ = @import("text_view.zig");
     _ = @import("diff.zig");
     _ = @import("git.zig");
@@ -15,5 +13,6 @@ test {
     _ = @import("project_search.zig");
     _ = @import("buffer_list.zig");
     _ = @import("grammars.zig");
+    _ = @import("syntax.zig");
     _ = @import("status_view.zig");
 }

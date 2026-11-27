@@ -307,6 +307,8 @@ pub const Editor = struct {
     grammar_registry: *grammars.Registry,
     /// A grammar being installed in the background, if any.
     grammar_installation: ?*grammars.Installation = null,
+    /// Languages whose missing grammar has been mentioned (once is enough).
+    suggested_grammar: [@typeInfo(@import("syntax.zig").Language).@"enum".fields.len]bool = @splat(false),
     /// Every open buffer, most recently shown first: the first is the one on screen.
     /// Opening something you already have open shows its buffer again, as you left it.
     buffers: std.ArrayList(*OpenBuffer) = .empty,
@@ -363,7 +365,10 @@ pub const Editor = struct {
         defer allocator.free(absolute_left);
         const absolute_right = try directory.absolutePath(allocator, right_path);
         defer allocator.free(absolute_right);
-        return initShowing(allocator, io, fonts, .{ .diff = try DiffView.open(allocator, absolute_left, absolute_right, fonts.code) });
+        var editor = try initShowing(allocator, io, fonts, .{ .diff = try DiffView.open(allocator, absolute_left, absolute_right, fonts.code) });
+        // The grammars weren't ready when the diff opened.
+        editor.shownView().diff.colourSides();
+        return editor;
     }
 
     fn initShowing(allocator: std.mem.Allocator, io: std.Io, fonts: Fonts, first_view: MainView) !Editor {
@@ -385,6 +390,7 @@ pub const Editor = struct {
             .minibuffer_height_in_points = fonts.code.line_height_in_points,
             .kill_ring = .{ .allocator = allocator },
         };
+        grammars.active = grammar_registry;
         try editor.addBuffer(view);
         return editor;
     }
@@ -398,6 +404,7 @@ pub const Editor = struct {
         self.buffers.deinit(self.allocator);
         // After the buffers: their syntax trees use the grammars.
         if (self.grammar_installation) |installation| installation.finish();
+        grammars.active = null;
         self.grammar_registry.deinit();
         self.allocator.destroy(self.grammar_registry);
         self.kill_ring.deinit();
@@ -729,15 +736,21 @@ pub const Editor = struct {
         if (self.buffers.items[0].view == .status) self.buffers.items[0].view.status.refresh() catch {};
     }
 
-    /// Gives a file a syntax tree, if its language's grammar is installed.
+    /// Gives a file a syntax tree, if its language's grammar is installed. If it isn't,
+    /// says how to install it (once per language).
     fn useInstalledGrammar(self: *Editor, text_view: *TextView) void {
-        if (self.grammar_registry.forLanguage(text_view.language)) |grammar| text_view.useGrammar(grammar);
+        if (self.grammar_registry.forLanguage(text_view.language)) |grammar| return text_view.useGrammar(grammar);
+        const name = grammars.grammarNameFor(text_view.language) orelse return;
+        const index = @intFromEnum(text_view.language);
+        if (self.suggested_grammar[index]) return;
+        self.suggested_grammar[index] = true;
+        self.showMessage("No {s} grammar installed, so this file isn't coloured: M-x install-grammar", .{name});
     }
 
     /// M-x install-grammar's answer: starts downloading and building the grammar.
     pub fn installGrammar(self: *Editor, name: []const u8) void {
         if (self.grammar_installation != null) return self.showMessage("Already installing a grammar", .{});
-        const grammar = grammars.knownByName(name) orelse return self.showMessage("No grammar called {s}", .{name});
+        const grammar = grammars.installableByName(name) orelse return self.showMessage("No grammar called {s}", .{name});
         self.grammar_installation = grammars.Installation.start(self.allocator, self.io, self.grammar_registry, grammar) catch |err| {
             return self.showError(err);
         };
@@ -753,15 +766,11 @@ pub const Editor = struct {
         if (installation.failure) |failure| {
             self.showMessage("Couldn't install the {s} grammar: {s}", .{ grammar.name, failure });
         } else {
-            self.grammar_registry.retry(grammar.name);
+            self.grammar_registry.retry();
             for (self.buffers.items) |open_buffer| {
                 if (open_buffer.view == .text) self.useInstalledGrammar(&open_buffer.view.text);
             }
-            if (self.grammar_registry.forLanguage(grammar.language) != null) {
-                self.showMessage("Installed the {s} grammar", .{grammar.name});
-            } else {
-                self.showMessage("Installed the {s} grammar, but it didn't load", .{grammar.name});
-            }
+            self.showMessage("Installed the {s} grammar", .{grammar.name});
         }
         installation.finish();
         self.grammar_installation = null;

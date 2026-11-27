@@ -17,6 +17,7 @@ const Buffer = @import("buffer.zig").Buffer;
 const lane_scrollbar = @import("lane_scrollbar.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const text_view = @import("text_view.zig");
+const code_line = @import("code_line.zig");
 const syntax = @import("syntax.zig");
 const command = @import("command.zig");
 const Command = command.Command;
@@ -46,7 +47,8 @@ const Pane = struct {
     label: []u8,
     /// The text's lines (pointing into `text`).
     lines: []const []const u8,
-    language: syntax.Language,
+    /// Each byte's colour, from the language's grammar (null without one). Owned.
+    kinds: ?[]syntax.TokenKind,
     scroll: kit.Scroll = .{},
     /// Room for laying out one line with the font.
     layout_x_offsets: std.ArrayList(f32) = .empty,
@@ -67,7 +69,7 @@ const Pane = struct {
             .path = owned_path,
             .label = owned_label,
             .lines = try diff.splitLines(allocator, owned_text),
-            .language = syntax.Language.forPath(path),
+            .kinds = @import("syntax_tree.zig").highlightText(allocator, syntax.Language.forPath(path), owned_text),
         };
     }
 
@@ -79,6 +81,7 @@ const Pane = struct {
 
     fn deinit(self: *Pane, allocator: std.mem.Allocator) void {
         allocator.free(self.lines);
+        if (self.kinds) |kinds| allocator.free(kinds);
         allocator.free(self.text);
         allocator.free(self.path);
         allocator.free(self.label);
@@ -161,6 +164,14 @@ pub const DiffView = struct {
             try marks.append(allocator, .{ .start_line = range.start, .end_line = range.end, .color = color });
         }
         return marks.toOwnedSlice(allocator);
+    }
+
+    /// Colours each side that isn't coloured yet: for a diff opened before the grammars
+    /// were ready (the --diff command line).
+    pub fn colourSides(self: *DiffView) void {
+        for ([_]*Pane{ &self.left, &self.right }) |side| {
+            if (side.kinds == null) side.kinds = @import("syntax_tree.zig").highlightText(self.allocator, syntax.Language.forPath(side.path), side.text);
+        }
     }
 
     pub fn deinit(self: *DiffView) void {
@@ -525,7 +536,11 @@ pub const DiffView = struct {
             the_pane.layout_x_offsets.resize(self.allocator, text.len + 1) catch continue;
             self.font.layoutLine(text, the_pane.layout_x_offsets.items);
             const layout: text_view.RowLayout = .{ .start = 0, .text = text, .x_offsets = the_pane.layout_x_offsets.items };
-            text_view.drawHighlightedRow(renderer, self.font, the_pane.language, layout, x, y);
+            if (code_line.kindsForLine(the_pane.kinds, the_pane.text, text)) |kinds| {
+                text_view.drawRowWithKinds(renderer, self.font, layout, kinds, x, y);
+            } else {
+                renderer.drawText(self.font, text, x, y, theme.text);
+            }
         }
 
     }

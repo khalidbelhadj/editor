@@ -50,6 +50,11 @@ pub const ResultsView = struct {
     bold_font: *const kit.Font,
     results: project_search.Results,
     rows: std.ArrayList(Row) = .empty,
+    /// Each result line's syntax colours (null without a grammar), by file then line. Each
+    /// file's lines are coloured together, so a line keeps the context of its neighbours.
+    line_kinds: std.ArrayList([]?[]const syntax.TokenKind) = .empty,
+    /// What those point into, freed together.
+    colour_arena: std.heap.ArenaAllocator,
     /// The selected match (an index into `rows`, always a match line).
     selected_row: ?usize = null,
     selection_moved: bool = false,
@@ -64,8 +69,10 @@ pub const ResultsView = struct {
             .font = font,
             .bold_font = bold_font,
             .results = try project_search.run(allocator, io, directory_to_search, query_text, only_file),
+            .colour_arena = std.heap.ArenaAllocator.init(allocator),
         };
         errdefer self.deinit();
+        try self.colourLines();
         try self.layoutRows();
         self.selected_row = self.nextMatchRow(0, .forward);
         self.selection_moved = true;
@@ -73,6 +80,8 @@ pub const ResultsView = struct {
     }
 
     pub fn deinit(self: *ResultsView) void {
+        self.line_kinds.deinit(self.allocator);
+        self.colour_arena.deinit();
         self.rows.deinit(self.allocator);
         self.results.deinit();
     }
@@ -84,6 +93,7 @@ pub const ResultsView = struct {
         self.results = new_results;
         new_results = undefined;
         const previous_row = self.selected_row orelse 0;
+        try self.colourLines();
         try self.layoutRows();
         self.selected_row = self.nextMatchRow(@min(previous_row, self.rows.items.len -| 1), .forward) orelse self.nextMatchRow(self.rows.items.len -| 1, .backward);
         self.selection_moved = true;
@@ -105,6 +115,31 @@ pub const ResultsView = struct {
     pub fn selectedResult(self: *const ResultsView) ?ResultId {
         const row = self.rows.items[self.selected_row orelse return null];
         return .{ .file_index = row.file_index, .line_index = row.line_index };
+    }
+
+    /// Colours each file's result lines: joined into one text, parsed with the file's
+    /// grammar, then split back into lines.
+    fn colourLines(self: *ResultsView) !void {
+        self.line_kinds.clearRetainingCapacity();
+        _ = self.colour_arena.reset(.retain_capacity);
+        const memory = self.colour_arena.allocator();
+        for (self.results.files) |result_file| {
+            const per_line = try memory.alloc(?[]const syntax.TokenKind, result_file.lines.len);
+            @memset(per_line, null);
+            var joined: std.ArrayList(u8) = .empty;
+            for (result_file.lines, 0..) |line, index| {
+                if (index > 0) try joined.append(memory, '\n');
+                try joined.appendSlice(memory, line.text);
+            }
+            if (@import("syntax_tree.zig").highlightText(memory, syntax.Language.forPath(result_file.path), joined.items)) |kinds| {
+                var offset: usize = 0;
+                for (result_file.lines, 0..) |line, index| {
+                    per_line[index] = kinds[offset..][0..line.text.len];
+                    offset += line.text.len + 1;
+                }
+            }
+            try self.line_kinds.append(self.allocator, per_line);
+        }
     }
 
     // ---- Layout ----
@@ -227,7 +262,7 @@ pub const ResultsView = struct {
                     renderer.setClip(.{ .x = code_x, .y = area.y, .width = @max(0, right_edge - code_x), .height = area.height });
                     // The selected match stands out, like the one C-s is on.
                     const highlight_color = if (self.selected_row == row_index) theme.search_current_match else theme.search_other_match;
-                    code_line.draw(renderer, self.font, syntax.Language.forPath(result_file.path), line.text, code_x, y, line.matches, highlight_color);
+                    code_line.draw(renderer, self.font, self.line_kinds.items[row.file_index][row.line_index], line.text, code_x, y, line.matches, highlight_color);
                     renderer.setClip(area);
                 },
             }

@@ -78,33 +78,13 @@ pub const SyntaxTree = struct {
         const length = end - start;
         self.kinds.resize(self.allocator, length) catch return &.{};
         self.pattern_ranks.resize(self.allocator, length) catch return &.{};
-        @memset(self.kinds.items, .plain);
-        @memset(self.pattern_ranks.items, 0);
-        const tree = self.tree orelse return self.kinds.items;
-
-        const grammar = self.grammar;
-        _ = c.ts_query_cursor_set_byte_range(self.query_cursor, @intCast(start), @intCast(end));
-        c.ts_query_cursor_exec(self.query_cursor, grammar.query, c.ts_tree_root_node(tree));
-        var match: c.TSQueryMatch = undefined;
+        const tree = self.tree orelse {
+            @memset(self.kinds.items, .plain);
+            return self.kinds.items;
+        };
         var scratch: [256]u8 = undefined;
-        const reader: TextReader = .{ .buffer = buffer, .scratch = &scratch };
-        while (c.ts_query_cursor_next_match(self.query_cursor, &match)) {
-            if (!grammar.passes(&match, reader, TextReader.textOf)) continue;
-            // Later patterns rank higher (+1, so 0 means "nothing yet").
-            const rank = @as(u32, match.pattern_index) + 1;
-            for (match.captures[0..match.capture_count]) |capture| {
-                const kind = grammar.capture_kinds[capture.index] orelse continue;
-                const node_start = @max(c.ts_node_start_byte(capture.node), start);
-                const node_end = @min(c.ts_node_end_byte(capture.node), end);
-                var position = node_start;
-                while (position < node_end) : (position += 1) {
-                    const index = position - start;
-                    if (rank < self.pattern_ranks.items[index]) continue;
-                    self.pattern_ranks.items[index] = rank;
-                    self.kinds.items[index] = kind;
-                }
-            }
-        }
+        const reader: BufferReader = .{ .buffer = buffer, .scratch = &scratch };
+        colourRange(self.grammar, self.query_cursor, tree, start, self.kinds.items, self.pattern_ranks.items, reader, BufferReader.textOf);
         return self.kinds.items;
     }
 
@@ -137,12 +117,70 @@ fn readBuffer(payload: ?*anyopaque, byte_index: u32, position: c.TSPoint, bytes_
     return "";
 }
 
+/// Runs the grammar's highlighting query over the bytes [start, start + kinds.len) of a
+/// tree, filling in each byte's colour. Where patterns overlap, the grammar says which wins
+/// (usually the later, more specific one); `ranks` is room to keep track of that.
+fn colourRange(grammar: *const grammars.Grammar, cursor: *c.TSQueryCursor, tree: *c.TSTree, start: usize, kinds: []TokenKind, ranks: []u32, reader: anytype, comptime textOf: fn (@TypeOf(reader), c.TSNode) []const u8) void {
+    @memset(kinds, .plain);
+    @memset(ranks, 0);
+    const end = start + kinds.len;
+    _ = c.ts_query_cursor_set_byte_range(cursor, @intCast(start), @intCast(end));
+    c.ts_query_cursor_exec(cursor, grammar.query, c.ts_tree_root_node(tree));
+    var match: c.TSQueryMatch = undefined;
+    while (c.ts_query_cursor_next_match(cursor, &match)) {
+        if (!grammar.passes(&match, reader, textOf)) continue;
+        // The winning pattern ranks higher: later ones usually, earlier ones for grammars
+        // written that way. (+1, so 0 means "nothing yet".)
+        const rank = if (grammar.first_pattern_wins) grammar.pattern_count - match.pattern_index else @as(u32, match.pattern_index) + 1;
+        for (match.captures[0..match.capture_count]) |capture| {
+            const kind = grammar.capture_kinds[capture.index] orelse continue;
+            const node_start = @max(c.ts_node_start_byte(capture.node), start);
+            const node_end = @min(c.ts_node_end_byte(capture.node), end);
+            var position = node_start;
+            while (position < node_end) : (position += 1) {
+                const index = position - start;
+                if (rank < ranks[index]) continue;
+                ranks[index] = rank;
+                kinds[index] = kind;
+            }
+        }
+    }
+}
+
+/// Each byte's colour in `text`, a whole text on its own (one side of a diff, a file's
+/// lines for C-s, a search result's lines): parsed once, coloured, and the tree thrown
+/// away. Null when `language` has no grammar installed. The caller frees the result.
+pub fn highlightText(allocator: std.mem.Allocator, language: @import("syntax.zig").Language, text: []const u8) ?[]TokenKind {
+    const registry = grammars.active orelse return null;
+    const grammar = registry.forLanguage(language) orelse return null;
+    const parser = c.ts_parser_new() orelse return null;
+    defer c.ts_parser_delete(parser);
+    if (!c.ts_parser_set_language(parser, grammar.language)) return null;
+    const tree = c.ts_parser_parse_string(parser, null, text.ptr, @intCast(text.len)) orelse return null;
+    defer c.ts_tree_delete(tree);
+    const cursor = c.ts_query_cursor_new() orelse return null;
+    defer c.ts_query_cursor_delete(cursor);
+
+    const kinds = allocator.alloc(TokenKind, text.len) catch return null;
+    const ranks = allocator.alloc(u32, text.len) catch {
+        allocator.free(kinds);
+        return null;
+    };
+    defer allocator.free(ranks);
+    colourRange(grammar, cursor, tree, 0, kinds, ranks, text, sliceText);
+    return kinds;
+}
+
+fn sliceText(text: []const u8, node: c.TSNode) []const u8 {
+    return text[@min(c.ts_node_start_byte(node), text.len)..@min(c.ts_node_end_byte(node), text.len)];
+}
+
 /// Reads a node's text out of the buffer, for the grammar's text checks.
-const TextReader = struct {
+const BufferReader = struct {
     buffer: *const Buffer,
     scratch: *[256]u8,
 
-    fn textOf(self: TextReader, node: c.TSNode) []const u8 {
+    fn textOf(self: BufferReader, node: c.TSNode) []const u8 {
         const start = c.ts_node_start_byte(node);
         const end = @min(c.ts_node_end_byte(node), start + self.scratch.len);
         return self.buffer.text.readRange(start, end, self.scratch);

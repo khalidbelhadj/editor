@@ -240,7 +240,7 @@ pub const TextView = struct {
         const line_height = self.lineHeight();
         return .{
             .lines = .{ .text_and_line_starts = .{ .text = self.buffer.contiguousText(), .line_starts = self.buffer.line_starts.items } },
-            .language = self.language,
+            .syntax = if (self.syntax_tree) |*tree| .{ .tree = tree, .buffer = &self.buffer } else null,
             .font = minimap_font,
             .view_first_line = (self.scroll.offset_in_points - theme.top_padding) / line_height,
             .view_line_count = self.visible_height_in_points / line_height,
@@ -416,7 +416,7 @@ pub const TextView = struct {
             if (visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len) {
                 drawRowWithKinds(renderer, self.font, layout, visible_kinds[layout.start - kinds_start ..][0..layout.text.len], theme.side_padding, row_y);
             } else {
-                drawHighlightedRow(renderer, self.font, self.language, layout, theme.side_padding, row_y);
+                renderer.drawText(self.font, layout.text, theme.side_padding, row_y, theme.text);
             }
         }
 
@@ -1221,7 +1221,7 @@ pub const commands = struct {
         if (editor.minibuffer != null) return;
         var search = try LineSearch.init(editor.allocator, text_view.buffer.contiguousText(), text_view.cursor());
         search.start_scroll = text_view.scroll.target_offset_in_points;
-        search.language = text_view.language;
+        search.kinds = @import("syntax_tree.zig").highlightText(editor.allocator, text_view.language, search.text);
         search.text_view = text_view;
         try editor.openMinibuffer(.{ .line_search = search });
         if (seed.len > 0) try editor.minibuffer.?.setInput(seed);
@@ -1512,19 +1512,9 @@ fn findBackward(text: []const u8, query: []const u8, before: usize) ?usize {
     }
 }
 
-/// Draws a row token by token, each in its colour, at the x the layout gives its first
-/// character (so tokens sit exactly where drawing the whole row would put them).
-pub fn drawHighlightedRow(renderer: *kit.Renderer, font: *const kit.Font, language: syntax.Language, layout: RowLayout, x: f32, y: f32) void {
-    var offset: usize = 0;
-    var tokenizer: syntax.LineTokenizer = .init(language, layout.text);
-    while (tokenizer.next()) |token| : (offset += token.text.len) {
-        renderer.drawText(font, token.text, x + layout.x_offsets[offset], y, colorFor(token.kind));
-    }
-}
-
 /// Draws a row given each byte's colour (from a syntax tree): one piece of text per run
 /// of bytes with the same colour.
-fn drawRowWithKinds(renderer: *kit.Renderer, font: *const kit.Font, layout: RowLayout, kinds: []const syntax.TokenKind, x: f32, y: f32) void {
+pub fn drawRowWithKinds(renderer: *kit.Renderer, font: *const kit.Font, layout: RowLayout, kinds: []const syntax.TokenKind, x: f32, y: f32) void {
     var run_start: usize = 0;
     while (run_start < layout.text.len) {
         var run_end = run_start + 1;

@@ -1,72 +1,73 @@
-//! Syntax highlighting for whichever language a file is in: picks the right tokenizer
-//! (zig_highlight.zig, metal_highlight.zig) by the file's extension. Everything that
-//! draws highlighted text (the text view, the diff view, the minimap) goes through here.
+//! The languages the editor knows, by file name, and the kinds of token it colours.
+//! Colouring itself comes from tree-sitter: each language's grammar (grammars.zig) and
+//! the file's syntax tree (syntax_tree.zig). Without a grammar, text is uncoloured.
 
 const std = @import("std");
-const zig_highlight = @import("zig_highlight.zig");
-const metal_highlight = @import("metal_highlight.zig");
 
-pub const TokenKind = zig_highlight.TokenKind;
-pub const Token = zig_highlight.Token;
+/// What a piece of code is, which decides its colour (see `colorFor` in text_view.zig).
+pub const TokenKind = enum {
+    plain,
+    keyword,
+    /// Built-in types: u8, i32, bool, void, ...
+    type,
+    /// @import, @intCast, macros, attributes, ...
+    builtin,
+    string,
+    number,
+    /// true, false, null, undefined
+    constant,
+    comment,
+    /// The name of a function being declared (or called, in some languages).
+    function_name,
+    /// The name being declared after `const` or `var`, like `std` in `const std = ...`.
+    variable_name,
+};
 
 pub const Language = enum {
-    /// No highlighting.
+    /// No grammar: uncoloured.
     plain,
     zig,
-    metal,
-    /// Shell scripts (bash, zsh, sh). Coloured only once the bash grammar is installed.
+    /// Shell scripts (bash, zsh, sh), with the bash grammar.
     shell,
+    c,
+    cpp,
+    /// Metal shaders, with the C++ grammar and a few Metal words on top.
+    metal,
+    json,
+    python,
+    markdown,
 
     pub fn forPath(path: []const u8) Language {
-        if (std.mem.endsWith(u8, path, ".zig") or std.mem.endsWith(u8, path, ".zon")) return .zig;
-        if (std.mem.endsWith(u8, path, ".metal")) return .metal;
-        if (isShellScript(path)) return .shell;
+        const name = path[if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0..];
+        const Rule = struct { language: Language, extensions: []const []const u8 = &.{}, names: []const []const u8 = &.{} };
+        const rules = [_]Rule{
+            .{ .language = .zig, .extensions = &.{ ".zig", ".zon" } },
+            .{ .language = .metal, .extensions = &.{".metal"} },
+            .{ .language = .shell, .extensions = &.{ ".sh", ".bash", ".zsh" }, .names = &.{ ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile" } },
+            .{ .language = .c, .extensions = &.{ ".c", ".h" } },
+            .{ .language = .cpp, .extensions = &.{ ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".mm" } },
+            .{ .language = .json, .extensions = &.{".json"} },
+            .{ .language = .python, .extensions = &.{".py"} },
+            .{ .language = .markdown, .extensions = &.{ ".md", ".markdown" } },
+        };
+        for (rules) |rule| {
+            for (rule.extensions) |extension| {
+                if (std.mem.endsWith(u8, name, extension)) return rule.language;
+            }
+            for (rule.names) |exact_name| {
+                if (std.mem.eql(u8, name, exact_name)) return rule.language;
+            }
+        }
         return .plain;
     }
 };
 
-/// Shell scripts by extension, and the shells' own startup files.
-fn isShellScript(path: []const u8) bool {
-    for ([_][]const u8{ ".sh", ".bash", ".zsh" }) |extension| {
-        if (std.mem.endsWith(u8, path, extension)) return true;
-    }
-    const name = path[(std.mem.lastIndexOfScalar(u8, path, '/') orelse return false) + 1 ..];
-    for ([_][]const u8{ ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile" }) |startup_file| {
-        if (std.mem.eql(u8, name, startup_file)) return true;
-    }
-    return false;
+test "languages by file name" {
+    try std.testing.expectEqual(Language.zig, Language.forPath("/a/b/main.zig"));
+    try std.testing.expectEqual(Language.metal, Language.forPath("rect.metal"));
+    try std.testing.expectEqual(Language.shell, Language.forPath("/Users/me/.zshrc"));
+    try std.testing.expectEqual(Language.cpp, Language.forPath("x.hpp"));
+    try std.testing.expectEqual(Language.c, Language.forPath("x.h"));
+    try std.testing.expectEqual(Language.markdown, Language.forPath("README.md"));
+    try std.testing.expectEqual(Language.plain, Language.forPath("notes.txt"));
 }
-
-/// A line drawn all in one colour (no highlighter for its language).
-const PlainLine = struct { line: []const u8, done: bool = false };
-
-/// Walks one line in a language, handing out its tokens in order. Joining every token's
-/// text gives back the whole line.
-pub const LineTokenizer = union(Language) {
-    plain: PlainLine,
-    zig: zig_highlight.LineTokenizer,
-    metal: metal_highlight.LineTokenizer,
-    shell: PlainLine,
-
-    pub fn init(language: Language, line: []const u8) LineTokenizer {
-        return switch (language) {
-            .plain => .{ .plain = .{ .line = line } },
-            .shell => .{ .shell = .{ .line = line } },
-            .zig => .{ .zig = .{ .line = line } },
-            .metal => .{ .metal = .{ .line = line } },
-        };
-    }
-
-    pub fn next(self: *LineTokenizer) ?Token {
-        return switch (self.*) {
-            // The whole line as one plain token.
-            .plain, .shell => |*plain| {
-                if (plain.done or plain.line.len == 0) return null;
-                plain.done = true;
-                return .{ .text = plain.line, .kind = .plain };
-            },
-            .zig => |*tokenizer| tokenizer.next(),
-            .metal => |*tokenizer| tokenizer.next(),
-        };
-    }
-};

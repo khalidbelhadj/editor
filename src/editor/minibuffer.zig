@@ -602,7 +602,7 @@ fn drawSearchLine(renderer: *kit.Renderer, font: *const kit.Font, search: *const
     renderer.setClip(.{ .x = text_x, .y = y, .width = @max(0, right_edge - text_x), .height = font.line_height_in_points });
     defer renderer.setClip(null);
     const highlight_color = if (is_selected) theme.search_current_match else theme.search_other_match;
-    code_line.draw(renderer, font, search.language, line, text_x, y, spans[0..span_count], highlight_color);
+    code_line.draw(renderer, font, code_line.kindsForLine(search.kinds, search.text, line), line, text_x, y, spans[0..span_count], highlight_color);
 }
 
 fn columns(count: usize) f32 {

@@ -1,14 +1,15 @@
 //! tree-sitter grammars: one per language, installed when you ask for them rather than
 //! built into the editor, like Neovim's :TSInstall or Emacs's treesit-install-language-grammar.
 //!
-//! M-x install-grammar clones a grammar at a known version, compiles its parser into a
-//! shared library, and keeps it with its highlighting query:
+//! M-x install-grammar clones a grammar at a known version (from `installable`), compiles
+//! its parser into a shared library, and keeps it with its highlighting query:
 //!
 //!   ~/Library/Application Support/kit/grammars/zig/zig.dylib
 //!   ~/Library/Application Support/kit/grammars/zig/highlights.scm
 //!
-//! The editor loads an installed grammar the first time a file in its language opens.
-//! Until then, the hand-written highlighters (zig_highlight.zig, ...) are used.
+//! The editor loads an installed grammar the first time a file in its language opens
+//! (`language_grammars` says which grammar each language uses). Without one, the file
+//! is shown uncoloured.
 
 const std = @import("std");
 const kit = @import("kit");
@@ -18,50 +19,103 @@ const TokenKind = syntax.TokenKind;
 const Pattern = @import("pattern.zig").Pattern;
 
 /// A grammar the editor knows how to install.
-pub const Known = struct {
-    /// Also the name of its function: tree_sitter_<name>.
+pub const Installable = struct {
+    /// Also its folder's name, and its function's: tree_sitter_<name>.
     name: []const u8,
-    language: syntax.Language,
     repository: []const u8,
     /// A tag, so every install builds the same thing.
     version: []const u8,
-    /// Highlighting patterns added after the grammar's own (later patterns win), to keep
-    /// the editor's colours where the grammar's query is less specific.
+    /// Where in the repository its src/ and queries/ are ("" for the top).
+    path: []const u8 = "",
+    /// Grammars whose highlighting query this one's adds to (C++'s adds to C's), installed
+    /// with it and read before it.
+    inherits: []const []const u8 = &.{},
+    /// When several patterns colour the same text, which one wins. Most queries put
+    /// general patterns first and specific ones after, for the later one to win; a few
+    /// (like JSON's) are written the other way round, for the first one to win.
+    first_pattern_wins: bool = false,
+};
+
+pub const installable = [_]Installable{
+    .{ .name = "zig", .repository = "https://github.com/tree-sitter-grammars/tree-sitter-zig", .version = "v1.1.2" },
+    .{ .name = "bash", .repository = "https://github.com/tree-sitter/tree-sitter-bash", .version = "v0.25.1" },
+    .{ .name = "c", .repository = "https://github.com/tree-sitter/tree-sitter-c", .version = "v0.24.2" },
+    .{ .name = "cpp", .repository = "https://github.com/tree-sitter/tree-sitter-cpp", .version = "v0.23.4", .inherits = &.{"c"} },
+    // Its keys are matched before strings in general, so the first match must win.
+    .{ .name = "json", .repository = "https://github.com/tree-sitter/tree-sitter-json", .version = "v0.24.8", .first_pattern_wins = true },
+    .{ .name = "python", .repository = "https://github.com/tree-sitter/tree-sitter-python", .version = "v0.25.0" },
+    .{ .name = "markdown", .repository = "https://github.com/tree-sitter-grammars/tree-sitter-markdown", .version = "v0.5.4", .path = "tree-sitter-markdown" },
+};
+
+/// Which grammar colours each language, and patterns to add after the grammar's own
+/// (later patterns win): the editor's own touches, or a dialect's extra words.
+pub const LanguageGrammar = struct {
+    language: syntax.Language,
+    grammar: []const u8,
     extra_highlights: []const u8 = "",
 };
 
-pub const known = [_]Known{
+pub const language_grammars = [_]LanguageGrammar{
     .{
-        .name = "zig",
         .language = .zig,
-        .repository = "https://github.com/tree-sitter-grammars/tree-sitter-zig",
-        .version = "v1.1.2",
-        // The name after `const` / `var`, like `std` in `const std = ...`, as before.
+        .grammar = "zig",
+        // The name after `const` / `var`, like `std` in `const std = ...`.
         .extra_highlights = "(variable_declaration (identifier) @variable.declaration)\n",
     },
-    .{
-        .name = "bash",
-        .language = .shell,
-        .repository = "https://github.com/tree-sitter/tree-sitter-bash",
-        .version = "v0.25.1",
-    },
+    .{ .language = .shell, .grammar = "bash" },
+    .{ .language = .c, .grammar = "c" },
+    .{ .language = .cpp, .grammar = "cpp" },
+    // Metal is C++ with a few GPU words: what a function is (kernel, vertex, fragment),
+    // which memory a pointer points into, the vector and matrix types, and [[attributes]].
+    .{ .language = .metal, .grammar = "cpp", .extra_highlights = metal_highlights },
+    .{ .language = .json, .grammar = "json" },
+    .{ .language = .python, .grammar = "python" },
+    .{ .language = .markdown, .grammar = "markdown" },
 };
 
-pub fn knownByName(name: []const u8) ?*const Known {
-    for (&known) |*grammar| {
+const metal_highlights =
+    \\([(identifier) (type_identifier) (primitive_type)] @keyword
+    \\  (#any-of? @keyword "kernel" "vertex" "fragment" "device" "constant" "threadgroup" "thread"))
+    \\((type_identifier) @type.builtin
+    \\  (#match? @type.builtin "^(float|half|int|uint|short|ushort|char|uchar|bool)([2-4](x[2-4])?)?$"))
+    \\(attribute_declaration) @attribute
+    \\
+;
+
+pub fn installableByName(name: []const u8) ?*const Installable {
+    for (&installable) |*grammar| {
         if (std.mem.eql(u8, grammar.name, name)) return grammar;
     }
     return null;
 }
 
-fn knownForLanguage(language: syntax.Language) ?*const Known {
-    for (&known) |*grammar| {
-        if (grammar.language == language) return grammar;
+fn languageGrammarIndex(language: syntax.Language) ?usize {
+    for (language_grammars, 0..) |entry, index| {
+        if (entry.language == language) return index;
     }
     return null;
 }
 
+/// The name of the grammar that colours `language`, if there is one.
+pub fn grammarNameFor(language: syntax.Language) ?[]const u8 {
+    const index = languageGrammarIndex(language) orelse return null;
+    return language_grammars[index].grammar;
+}
+
+/// "zig, bash, ...": the grammars M-x install-grammar knows, worked out when compiling.
+pub const installable_names = names: {
+    var names: []const u8 = "";
+    for (installable, 0..) |grammar, index| {
+        names = names ++ (if (index > 0) ", " else "") ++ grammar.name;
+    }
+    break :names names;
+};
+
 // ---- Loaded grammars ----
+
+/// The editor's registry, for code that colours text without a file of its own (a diff's
+/// sides, search results). Set by the editor while it's running.
+pub var active: ?*Registry = null;
 
 /// A text check on a pattern's captures, like (#eq? @x "_") or (#lua-match? @type "^[A-Z]").
 /// tree-sitter finds the matches; these checks are the editor's job.
@@ -81,6 +135,9 @@ pub const Grammar = struct {
     capture_kinds: []?TokenKind,
     /// Each pattern's text checks (by pattern index).
     predicates: [][]Predicate,
+    /// See `Installable.first_pattern_wins`.
+    first_pattern_wins: bool,
+    pattern_count: u32,
 
     /// Whether a match passes its pattern's text checks. `textOf` reads a node's text.
     pub fn passes(self: *const Grammar, match: *const c.TSQueryMatch, context: anytype, comptime textOf: fn (@TypeOf(context), c.TSNode) []const u8) bool {
@@ -110,8 +167,12 @@ pub const Registry = struct {
     arena: std.heap.ArenaAllocator,
     /// ~/Library/Application Support/kit/grammars
     directory: []const u8,
-    loaded: [known.len]?Grammar = @splat(null),
-    tried: [known.len]bool = @splat(false),
+    /// By language (an index into `language_grammars`).
+    loaded: [language_grammars.len]?Grammar = @splat(null),
+    tried: [language_grammars.len]bool = @splat(false),
+    /// The open grammar libraries, closed with the registry (a library loaded twice is
+    /// the same library).
+    libraries: std.ArrayList(*anyopaque) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, home_path: []const u8) !Registry {
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -128,25 +189,26 @@ pub const Registry = struct {
             }
             c.ts_query_delete(grammar.query);
         }
+        for (self.libraries.items) |library| _ = c.dlclose(library);
+        self.libraries.deinit(self.allocator);
         self.arena.deinit();
     }
 
     /// The grammar for `language`, if it's installed (loading it the first time).
     pub fn forLanguage(self: *Registry, language: syntax.Language) ?*const Grammar {
-        const grammar = knownForLanguage(language) orelse return null;
-        const index = @as(usize, @intCast(@intFromPtr(grammar) - @intFromPtr(&known[0]))) / @sizeOf(Known);
+        const index = languageGrammarIndex(language) orelse return null;
         if (!self.tried[index]) {
             self.tried[index] = true;
-            self.loaded[index] = self.load(grammar) catch null;
+            self.loaded[index] = self.load(&language_grammars[index]) catch null;
         }
         return if (self.loaded[index]) |*loaded| loaded else null;
     }
 
-    /// Forgets that a grammar wasn't there, so the next request tries again (after
-    /// installing it).
-    pub fn retry(self: *Registry, name: []const u8) void {
-        for (&known, 0..) |*grammar, index| {
-            if (std.mem.eql(u8, grammar.name, name) and self.loaded[index] == null) self.tried[index] = false;
+    /// Forgets which languages' grammars weren't there, so they're looked for again
+    /// (after installing one).
+    pub fn retry(self: *Registry) void {
+        for (&self.tried, self.loaded) |*tried, loaded| {
+            if (loaded == null) tried.* = false;
         }
     }
 
@@ -154,23 +216,33 @@ pub const Registry = struct {
         return std.fmt.bufPrint(buffer, "{s}/{s}", .{ self.directory, name }) catch "";
     }
 
-    fn load(self: *Registry, grammar: *const Known) !Grammar {
+    fn load(self: *Registry, entry: *const LanguageGrammar) !Grammar {
         const memory = self.arena.allocator();
+        const grammar = installableByName(entry.grammar) orelse return error.GrammarNotInstalled;
         var directory_buffer: [1024]u8 = undefined;
         const directory = self.grammarDirectory(&directory_buffer, grammar.name);
 
         // The parser: a shared library with one function, tree_sitter_<name>.
         const library_path = try std.fmt.allocPrintSentinel(memory, "{s}/{s}.dylib", .{ directory, grammar.name }, 0);
         const handle = c.dlopen(library_path.ptr, c.RTLD_NOW | c.RTLD_LOCAL) orelse return error.GrammarNotInstalled;
+        try self.libraries.append(self.allocator, handle);
         const symbol_name = try std.fmt.allocPrintSentinel(memory, "tree_sitter_{s}", .{grammar.name}, 0);
         const symbol = c.dlsym(handle, symbol_name.ptr) orelse return error.GrammarNotInstalled;
         const languageFunction: *const fn () callconv(.c) ?*const c.TSLanguage = @ptrCast(@alignCast(symbol));
         const language = languageFunction() orelse return error.GrammarNotInstalled;
 
-        // The highlighting query, with the editor's own patterns after it.
+        // The highlighting query: the grammars it inherits from first, then its own, then
+        // the editor's patterns for this language.
+        var query_parts: std.ArrayList([]const u8) = .empty;
+        for (grammar.inherits) |inherited| {
+            var inherited_buffer: [1024]u8 = undefined;
+            const inherited_path = try std.fmt.allocPrint(memory, "{s}/highlights.scm", .{self.grammarDirectory(&inherited_buffer, inherited)});
+            try query_parts.append(memory, try readFile(memory, inherited_path));
+        }
         const query_path = try std.fmt.allocPrint(memory, "{s}/highlights.scm", .{directory});
-        const grammar_query = try readFile(memory, query_path);
-        const query_source = try std.mem.concat(memory, u8, &.{ grammar_query, "\n", grammar.extra_highlights });
+        try query_parts.append(memory, try readFile(memory, query_path));
+        try query_parts.append(memory, entry.extra_highlights);
+        const query_source = try std.mem.join(memory, "\n", query_parts.items);
         var error_offset: u32 = 0;
         var error_type: c.TSQueryError = c.TSQueryErrorNone;
         const query = c.ts_query_new(language, query_source.ptr, @intCast(query_source.len), &error_offset, &error_type) orelse {
@@ -190,6 +262,8 @@ pub const Registry = struct {
             .query = query,
             .capture_kinds = capture_kinds,
             .predicates = try readPredicates(memory, query),
+            .first_pattern_wins = grammar.first_pattern_wins,
+            .pattern_count = c.ts_query_pattern_count(query),
         };
     }
 };
@@ -199,6 +273,20 @@ pub const Registry = struct {
 fn kindForCapture(name: []const u8) ?TokenKind {
     const Rule = struct { prefix: []const u8, kind: ?TokenKind };
     const rules = [_]Rule{
+        .{ .prefix = "string.special.key", .kind = .variable_name }, // JSON's keys
+        .{ .prefix = "variable.builtin", .kind = .constant }, // this, self
+        .{ .prefix = "constructor", .kind = .type },
+        .{ .prefix = "function.special", .kind = .builtin }, // C macros
+        .{ .prefix = "attribute", .kind = .builtin }, // [[attributes]], @decorators
+        .{ .prefix = "escape", .kind = .constant }, // \n in strings
+        .{ .prefix = "text.title", .kind = .keyword }, // Markdown headings
+        .{ .prefix = "markup.heading", .kind = .keyword },
+        .{ .prefix = "text.literal", .kind = .string }, // Markdown code
+        .{ .prefix = "markup.raw", .kind = .string },
+        .{ .prefix = "text.uri", .kind = .constant }, // links
+        .{ .prefix = "text.reference", .kind = .constant },
+        .{ .prefix = "markup.link", .kind = .constant },
+        .{ .prefix = "punctuation.special", .kind = .keyword }, // Markdown's #, -, >
         .{ .prefix = "variable.declaration", .kind = .variable_name },
         // @import and @cImport stay the builtin colour, like the other @functions.
         .{ .prefix = "keyword.import", .kind = .builtin },
@@ -289,24 +377,22 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 
 // ---- Installing ----
 
-/// Installing one grammar in the background (cloning and compiling take a while), so the
-/// editor stays responsive. The editor checks `isDone` each frame.
+/// Installing a grammar in the background (cloning and compiling take a while), so the
+/// editor stays responsive. Grammars it inherits from are installed first. The editor
+/// checks `isDone` each frame.
 pub const Installation = struct {
     allocator: std.mem.Allocator,
     thread: std.Thread,
-    grammar: *const Known,
+    grammar: *const Installable,
     done: std.atomic.Value(bool) = .init(false),
     /// What went wrong, if anything (owned).
     failure: ?[]u8 = null,
 
-    pub fn start(allocator: std.mem.Allocator, io: std.Io, registry: *const Registry, grammar: *const Known) !*Installation {
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, registry: *const Registry, grammar: *const Installable) !*Installation {
         const self = try allocator.create(Installation);
         errdefer allocator.destroy(self);
         self.* = .{ .allocator = allocator, .thread = undefined, .grammar = grammar };
-        var directory_buffer: [1024]u8 = undefined;
-        const directory = try allocator.dupe(u8, registry.grammarDirectory(&directory_buffer, grammar.name));
-        errdefer allocator.free(directory);
-        self.thread = try std.Thread.spawn(.{}, run, .{ self, io, directory });
+        self.thread = try std.Thread.spawn(.{}, run, .{ self, io, registry.directory });
         return self;
     }
 
@@ -325,11 +411,11 @@ pub const Installation = struct {
     /// grammar's own scanner, if it has one) into a shared library, keep the query.
     const script =
         \\set -e
-        \\directory="$1"; repository="$2"; version="$3"; name="$4"
+        \\directory="$1"; repository="$2"; version="$3"; name="$4"; path="$5"
         \\mkdir -p "$directory"
         \\rm -rf "$directory/source"
         \\git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$version" "$repository" "$directory/source"
-        \\source="$directory/source/src"
+        \\source="$directory/source/$path/src"
         \\# The files to compile, as the script's arguments, so paths with spaces stay whole
         \\# ("Application Support").
         \\set -- "$source/parser.c"
@@ -341,18 +427,28 @@ pub const Installation = struct {
         \\export SDKROOT="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
         \\"$compiler" -O2 -std=c11 -shared -fPIC -I "$source" "$@" -o "$directory/$name.dylib.new"
         \\mv "$directory/$name.dylib.new" "$directory/$name.dylib"
-        \\cp "$directory/source/queries/highlights.scm" "$directory/highlights.scm"
+        \\cp "$directory/source/$path/queries/highlights.scm" "$directory/highlights.scm"
         \\rm -rf "$directory/source"
     ;
 
-    fn run(self: *Installation, io: std.Io, directory: []u8) void {
-        defer self.allocator.free(directory);
+    fn run(self: *Installation, io: std.Io, grammars_directory: []const u8) void {
         defer self.done.store(true, .release);
+        for (self.grammar.inherits) |inherited_name| {
+            const inherited = installableByName(inherited_name) orelse continue;
+            if (!self.installOne(io, grammars_directory, inherited)) return;
+        }
+        _ = self.installOne(io, grammars_directory, self.grammar);
+    }
+
+    /// Returns false (with `failure` set) if it didn't work.
+    fn installOne(self: *Installation, io: std.Io, grammars_directory: []const u8, grammar: *const Installable) bool {
+        const directory = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ grammars_directory, grammar.name }) catch return false;
+        defer self.allocator.free(directory);
         const result = std.process.run(self.allocator, io, .{
-            .argv = &.{ "/bin/sh", "-c", script, "install-grammar", directory, self.grammar.repository, self.grammar.version, self.grammar.name },
+            .argv = &.{ "/bin/sh", "-c", script, "install-grammar", directory, grammar.repository, grammar.version, grammar.name, grammar.path },
         }) catch |err| {
             self.failure = std.fmt.allocPrint(self.allocator, "{s}", .{@errorName(err)}) catch null;
-            return;
+            return false;
         };
         defer self.allocator.free(result.stdout);
         defer self.allocator.free(result.stderr);
@@ -366,6 +462,7 @@ pub const Installation = struct {
             const last_line = output[(std.mem.lastIndexOfScalar(u8, output, '\n') orelse 0)..];
             self.failure = self.allocator.dupe(u8, std.mem.trim(u8, last_line, "\n ")) catch null;
         }
+        return succeeded;
     }
 };
 

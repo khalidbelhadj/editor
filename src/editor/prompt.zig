@@ -7,15 +7,6 @@ const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
 const directory_module = @import("directory.zig");
 
-/// "zig, bash": the grammars M-x install-grammar knows, worked out when compiling.
-const grammar_names = names: {
-    var names: []const u8 = "";
-    for (@import("grammars.zig").known, 0..) |grammar, index| {
-        names = names ++ (if (index > 0) ", " else "") ++ grammar.name;
-    }
-    break :names names;
-};
-
 pub const Prompt = struct {
     question: Question,
     /// For a project search: the directory to search (owned, freed with `allocator`).
@@ -48,7 +39,7 @@ pub const Prompt = struct {
         return switch (self.question) {
             .goto_line => "Goto line: ",
             .project_search => self.label_buffer[0..self.label_length],
-            .install_grammar => "Install grammar (" ++ grammar_names ++ "): ",
+            .install_grammar => "Install grammar (" ++ @import("grammars.zig").installable_names ++ "): ",
         };
     }
 

@@ -11,6 +11,8 @@ const std = @import("std");
 const kit = @import("kit");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
+const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
+const Buffer = @import("buffer.zig").Buffer;
 const text_view = @import("text_view.zig");
 
 /// A run of lines to colour in, like a change in a diff.
@@ -26,7 +28,8 @@ pub const Band = struct {
 pub const Column = struct {
     /// The file's lines (without line breaks).
     lines: Lines,
-    language: syntax.Language,
+    /// The file's syntax tree, to colour the lines (uncoloured without).
+    syntax: ?struct { tree: *SyntaxTree, buffer: *const Buffer } = null,
     /// The tiny font the map's text is drawn in. Its line height is the map's.
     font: *const kit.Font,
     bands: []const Band = &.{},
@@ -129,9 +132,22 @@ pub fn draw(renderer: *kit.Renderer, area: kit.Rect, column: *const Column, is_d
     const line_count = column.lines.count();
     const first_line: usize = @intFromFloat(@max(0, map_offset / line_height));
     const last_line = @min(line_count, first_line + @as(usize, @intFromFloat(area.height / line_height)) + 2);
+    // The colours of every line shown, from the tree, in one go.
+    var kinds: []const syntax.TokenKind = &.{};
+    var kinds_start: usize = 0;
+    if (column.syntax) |source| if (first_line < last_line) {
+        kinds_start = source.buffer.lineStart(first_line);
+        kinds = source.tree.highlight(source.buffer, kinds_start, source.buffer.lineEnd(last_line - 1));
+    };
     for (first_line..last_line) |line_index| {
         const y = area.y + @as(f32, @floatFromInt(line_index)) * line_height - map_offset;
-        drawLine(renderer, column, column.lines.line(line_index), area.x + 4, y);
+        const line = column.lines.line(line_index);
+        var line_kinds: ?[]const syntax.TokenKind = null;
+        if (column.syntax) |source| {
+            const start = source.buffer.lineStart(line_index) - kinds_start;
+            if (start + line.len <= kinds.len) line_kinds = kinds[start..][0..line.len];
+        }
+        drawLine(renderer, column, line, line_kinds, area.x + 4, y);
     }
 
     // The part on screen in the view: the scrollbar's handle.
@@ -142,15 +158,18 @@ pub fn draw(renderer: *kit.Renderer, area: kit.Rect, column: *const Column, is_d
     });
 }
 
-/// One line of tiny text, token by token in its syntax colours, made faint.
-fn drawLine(renderer: *kit.Renderer, column: *const Column, line: []const u8, x: f32, y: f32) void {
-    // The font is monospaced, so each token starts its character count across.
+/// One line of tiny text in its syntax colours, made faint.
+fn drawLine(renderer: *kit.Renderer, column: *const Column, line: []const u8, kinds: ?[]const syntax.TokenKind, x: f32, y: f32) void {
+    const colours = kinds orelse return renderer.drawText(column.font, line, x, y, faint(theme.text));
+    // The font is monospaced, so each run starts its character count across.
     const character_width = column.font.measureLineWidth("m");
-    var tokenizer: syntax.LineTokenizer = .init(column.language, line);
-    var offset: usize = 0;
-    while (tokenizer.next()) |token| : (offset += token.text.len) {
-        const token_x = x + @as(f32, @floatFromInt(offset)) * character_width;
-        renderer.drawText(column.font, token.text, token_x, y, faint(text_view.colorFor(token.kind)));
+    var run_start: usize = 0;
+    while (run_start < line.len) {
+        var run_end = run_start + 1;
+        while (run_end < line.len and colours[run_end] == colours[run_start]) run_end += 1;
+        const run_x = x + @as(f32, @floatFromInt(run_start)) * character_width;
+        renderer.drawText(column.font, line[run_start..run_end], run_x, y, faint(text_view.colorFor(colours[run_start])));
+        run_start = run_end;
     }
 }
 
