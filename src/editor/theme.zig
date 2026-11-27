@@ -53,7 +53,7 @@ pub const hover_background = kit.Color{ 1, 1, 1, 0.06 };
 pub const folded_line = kit.Color{ 0.36, 0.6, 0.76, 0.12 };
 /// A folded line in the minimap: the same faint blue as in the text.
 pub const minimap_folded_line = folded_line;
-/// A folded line's "...": a faint pill.
+/// A folded line's count of hidden lines: a faint pill.
 pub const fold_marker_background = kit.Color{ 1, 1, 1, 0.08 };
 /// The line under the lines pinned along the top while scrolling.
 pub const sticky_divider = kit.Color{ 1, 1, 1, 0.08 };

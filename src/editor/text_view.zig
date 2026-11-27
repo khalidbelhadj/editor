@@ -105,7 +105,7 @@ pub const TextView = struct {
     /// band on each folded one (see `minimapColumn`).
     minimap_lines: std.ArrayList(usize) = .empty,
     minimap_bands: std.ArrayList(minimap.Band) = .empty,
-    /// From the last draw: where each folded line's "..." is, so a click can unfold it.
+    /// From the last draw: where each folded line's pill is, so a click can unfold it.
     fold_markers: std.ArrayList(FoldMarker) = .empty,
     /// From the last draw: the chevron beside the line under the mouse, if it can fold
     /// (or is folded), for a click to fold or unfold it.
@@ -323,8 +323,8 @@ pub const TextView = struct {
         }
     }
 
-    /// After a folded line's text: "..." in a pill a click opens, then how the fold ends
-    /// (`}` or `};`). With highlight-folded-lines-mode, the row is tinted too (drawn
+    /// After a folded line's text: how many lines are folded, in a pill a click opens,
+    /// then how the fold ends (`}` or `};`). With highlight-folded-lines-mode, the row is tinted too (drawn
     /// before the text, by `drawFoldedLineTint`).
     fn drawFoldMarker(self: *TextView, renderer: *kit.Renderer, row: usize, layout: RowLayout, text_left: f32, y: f32) void {
         if (!self.isFoldedRow(row)) return;
@@ -334,9 +334,10 @@ pub const TextView = struct {
         while (last_line + 2 < self.rows.line_first_rows.items.len and self.rows.line_first_rows.items[last_line + 1] == self.rows.line_first_rows.items[last_line + 2]) last_line += 1;
         const ending_text = std.mem.trim(u8, self.file.buffer.read(self.file.buffer.lineStart(last_line), self.file.buffer.lineEnd(last_line)) catch "", " \t\r");
         const ending = if (ending_text.len <= 12) ending_text else "";
-        // `{ ... }`: the pill stands for the hidden lines, between the brackets either side
-        // of it, which are drawn as ordinary text.
-        const label = "...";
+        // `{ 42 }`: the pill stands for the hidden lines, and says how many, between the
+        // brackets either side of it, which are drawn as ordinary text.
+        var count_buffer: [24]u8 = undefined;
+        const label = std.fmt.bufPrint(&count_buffer, "{d}", .{last_line - line}) catch "...";
         const space = self.font.measureLineWidth(" ");
         const padding = space / 2;
         const x = text_left + layout.x_offsets[layout.text.len] + space;
