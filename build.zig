@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
-    // `zig build test`: the editor's tests (see src/editor/tests.zig).
+    // `zig build test`: the editor's tests (see src/editor/tests.zig), and the kit's.
     const editor_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/editor/tests.zig"),
@@ -78,7 +78,11 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "kit", .module = kit }},
         }),
     });
-    b.step("test", "Run the editor's tests").dependOn(&b.addRunArtifact(editor_tests).step);
+    // And the kit's own (layout, so far: src/kit/root.zig collects them).
+    const kit_tests = b.addTest(.{ .root_module = kit });
+    const test_step = b.step("test", "Run the editor's and the kit's tests");
+    test_step.dependOn(&b.addRunArtifact(editor_tests).step);
+    test_step.dependOn(&b.addRunArtifact(kit_tests).step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

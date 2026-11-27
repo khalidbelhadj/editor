@@ -264,6 +264,8 @@ const chevron_button_size = 18;
 const chevron_button_inset = 4;
 const chevron_button_radius = 3;
 const header_text_left = chevron_button_inset + chevron_button_size + 4;
+/// The least gap between a header's name and its file, in spaces.
+const title_gap_columns = 3;
 const side_padding = 8;
 const node_min_width = 120;
 /// The widest an open box gets (longer lines are cut off).
@@ -708,9 +710,7 @@ pub const GraphView = struct {
 
     /// A box's size: the header (and the code, when it's open).
     fn sizeNode(node: *Node, code_font: *const kit.Font, title_font: *const kit.Font) void {
-        var header_width = header_text_left + code_font.measureLineWidth(node.function.name) + side_padding;
-        if (node.function.type_name) |type_name| header_width += code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".");
-        header_width += 3 * code_font.measureLineWidth(" ") + title_font.measureLineWidth(node.function.file);
+        const header_width = header_text_left + titleWidth(node.function, code_font, title_font) + side_padding;
         node.width = @max(node_min_width, @ceil(header_width));
         node.height = headerHeight(code_font);
         // Sized by hand: as wide as it was dragged (the height follows its line count).
@@ -1035,8 +1035,7 @@ pub const GraphView = struct {
         const node = &self.nodes.items[popover.anchor.node];
         const target = &self.nodes.items[popover.shows];
         const code_width = codeWidthOf(target, code_font);
-        var header_width = code_font.measureLineWidth(target.function.name) + 4 * code_font.measureLineWidth(" ") + title_font.measureLineWidth(target.function.file);
-        if (target.function.type_name) |type_name| header_width += code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".");
+        const header_width = titleWidth(target.function, code_font, title_font);
         const width = std.math.clamp(@max(gutterWidth(target, code_font) + code_width, header_width) + 2 * side_padding, popover_min_width, popover_max_width);
         const line_count: f32 = @floatFromInt(@min(target.lineCount(), popover_max_lines));
         const header_height = if (popover.anchor.hasHeader()) headerHeight(code_font) else 0;
@@ -1119,18 +1118,9 @@ pub const GraphView = struct {
 
         const header_height: f32 = if (popover.anchor.hasHeader()) headerHeight(code_font) else 0;
         if (popover.anchor.hasHeader()) {
-            var x = rect.x + side_padding;
-            const text_y = rect.y + header_padding;
-            if (target.function.type_name) |type_name| {
-                renderer.drawText(code_font, type_name, x, text_y, theme.syntax_type);
-                x += code_font.measureLineWidth(type_name);
-                renderer.drawText(code_font, ".", x, text_y, theme.text);
-                x += code_font.measureLineWidth(".");
-            }
-            renderer.drawText(code_font, target.function.name, x, text_y, theme.syntax_function_name);
-            const file_width = title_font.measureLineWidth(target.function.file);
-            const file_y = text_y + @round((code_font.line_height_in_points - title_font.line_height_in_points) / 2);
-            renderer.drawText(title_font, target.function.file, rect.x + rect.width - side_padding - file_width, file_y, theme.title_text);
+            // At full size, so in screen points: a view that changes nothing.
+            const screen: View = .{ .area = view.area, .origin_x = 0, .origin_y = 0, .zoom = 1 };
+            drawFunctionTitle(renderer, screen, code_font, title_font, target.function, rect.x + side_padding, rect.x + rect.width - side_padding, rect.y);
             renderer.drawRect(.{ .x = rect.x, .y = rect.y + header_height, .width = rect.width, .height = 1 }, .{ .fill_color = theme.graph_node_border });
         }
 
@@ -1457,18 +1447,7 @@ pub const GraphView = struct {
         const icon_size = kit.IconSize.small.points();
         const icon_inset = (chevron_button_size - icon_size) / 2;
         kit.drawIconInPoints(renderer, if (node.is_open) .chevron_down else .chevron_right, view.x(button.x + icon_inset), view.y(button.y + icon_inset), view.size(icon_size), if (on_button) theme.text else theme.title_text);
-        var x = node.x + header_text_left;
-        const text_y = view.y(node.y + header_padding);
-        if (node.function.type_name) |type_name| {
-            renderer.drawTextScaled(code_font, type_name, view.x(x), text_y, zoom, theme.syntax_type);
-            x += code_font.measureLineWidth(type_name);
-            renderer.drawTextScaled(code_font, ".", view.x(x), text_y, zoom, theme.text);
-            x += code_font.measureLineWidth(".");
-        }
-        renderer.drawTextScaled(code_font, node.function.name, view.x(x), text_y, zoom, theme.syntax_function_name);
-        const file_x = node.x + node.width - side_padding - title_font.measureLineWidth(node.function.file);
-        const file_y = node.y + header_padding + (code_font.line_height_in_points - title_font.line_height_in_points) / 2;
-        renderer.drawTextScaled(title_font, node.function.file, view.x(file_x), view.y(file_y), zoom, theme.title_text);
+        drawFunctionTitle(renderer, view, code_font, title_font, node.function, node.x + header_text_left, node.x + node.width - side_padding, node.y);
         if (!node.is_open) return;
 
         // The code: the function in colour, the lines around it greyed out, and the lines
@@ -1580,6 +1559,58 @@ pub const GraphView = struct {
 };
 
 /// The resize grip in a box's bottom-right corner (on hover): two short diagonal strokes.
+/// How wide a function's title is with nothing cut: "Type.name", the gap, the file.
+fn titleWidth(function: Function, code_font: *const kit.Font, title_font: *const kit.Font) f32 {
+    const type_width = if (function.type_name) |type_name| code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".") else 0;
+    return type_width + code_font.measureLineWidth(function.name) + title_gap_columns * code_font.measureLineWidth(" ") + title_font.measureLineWidth(function.file);
+}
+
+/// A function's title in a header: "Type.name", and its file on the right, laid out
+/// between `left` and `right` (canvas points; `top` is the header's top). When there
+/// isn't room, the file gives way first (cut short, then gone), then the type, then the
+/// name is cut short: they never overlap.
+fn drawFunctionTitle(renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, function: Function, left: f32, right: f32, top: f32) void {
+    const space = code_font.measureLineWidth(" ");
+    const name_width = code_font.measureLineWidth(function.name);
+    const type_width = if (function.type_name) |type_name| code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".") else 0;
+    var items = [_]kit.layout.Item{
+        // "Type.name": shrinks last, to about four characters.
+        .{ .size = type_width + name_width, .minimum = @min(name_width, 4 * space), .shrink_order = 1 },
+        // The gap between: never less, and it takes any spare room.
+        .{ .size = title_gap_columns * space, .grow = 1 },
+        // The file: shrinks first, all the way.
+        .{ .size = title_font.measureLineWidth(function.file), .shrink_order = 2 },
+    };
+    kit.layout.line(&items, right - left, 0);
+
+    const zoom = view.zoom;
+    const text_y = view.y(top + header_padding);
+    var x = left + items[0].start;
+    var buffer: [256]u8 = undefined;
+    // (Half a point of slack: measured widths aren't whole.)
+    if (items[0].length + 0.5 >= type_width + name_width) {
+        if (function.type_name) |type_name| {
+            renderer.drawTextScaled(code_font, type_name, view.x(x), text_y, zoom, theme.syntax_type);
+            x += code_font.measureLineWidth(type_name);
+            renderer.drawTextScaled(code_font, ".", view.x(x), text_y, zoom, theme.text);
+            x += code_font.measureLineWidth(".");
+        }
+        renderer.drawTextScaled(code_font, function.name, view.x(x), text_y, zoom, theme.syntax_function_name);
+    } else {
+        // No room for the type: the name alone, cut short if it must be.
+        const name = kit.fitText(&buffer, function.name, code_font, items[0].length, .end);
+        renderer.drawTextScaled(code_font, name, view.x(x), text_y, zoom, theme.syntax_function_name);
+    }
+    // The file, right-aligned in its room; left out when there's hardly any.
+    const file_item = items[2];
+    if (file_item.length < 3 * space) return;
+    var file_buffer: [256]u8 = undefined;
+    const file = kit.fitText(&file_buffer, function.file, title_font, file_item.length + 0.5, .end);
+    const file_x = left + file_item.start + file_item.length - title_font.measureLineWidth(file);
+    const file_y = top + header_padding + (code_font.line_height_in_points - title_font.line_height_in_points) / 2;
+    renderer.drawTextScaled(title_font, file, view.x(file_x), view.y(file_y), zoom, theme.title_text);
+}
+
 /// The chevron button at the start of a box's header (in canvas points): a square
 /// round the icon, which opens and closes the box.
 fn chevronButton(node: *const Node, code_font: *const kit.Font) kit.Rect {
