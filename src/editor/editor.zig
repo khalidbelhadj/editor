@@ -190,7 +190,7 @@ pub const commands = struct {
     fn openGraph(context: *Context) !void {
         const editor = context.editor;
         if (editor.minibuffer != null) return;
-        const graph = try GraphView.initSample(editor.allocator, editor.shownView().directoryPath());
+        const graph = try GraphView.init(editor.allocator, editor.shownView().directoryPath());
         try editor.addBuffer(.{ .graph = graph });
     }
 

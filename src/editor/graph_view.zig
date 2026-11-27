@@ -28,6 +28,7 @@ const syntax = @import("syntax.zig");
 const highlightText = @import("syntax_tree.zig").highlightText;
 const code_line = @import("code_line.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
+const directory = @import("directory.zig");
 const text_view_colors = @import("text_view.zig");
 const command = @import("command.zig");
 const Command = command.Command;
@@ -158,6 +159,8 @@ const drag_threshold = 3;
 const min_zoom = 0.25;
 const max_zoom = 2;
 const zoom_per_point = 0.006;
+/// The furthest a graph starts zoomed out (it's hard to read beyond this).
+const readable_zoom = 0.6;
 
 /// Where the canvas is on screen: canvas points to screen points.
 const View = struct {
@@ -185,8 +188,13 @@ const View = struct {
     }
 };
 
-/// Something taking a place in a column while laying out: a box, or a waypoint.
-const Slot = struct { column: usize, width: f32, height: f32, x: f32 = 0, y: f32 = 0 };
+/// Something taking a place in a column while laying out: a box, or a waypoint. Its
+/// anchor is how far down it where arrows arrive.
+const Slot = struct { column: usize, width: f32, height: f32, anchor: f32, x: f32 = 0, y: f32 = 0 };
+
+/// Part of an arrow, from one column's slot to the next's: `offset` is how far down the
+/// first slot it leaves from.
+const Link = struct { from: usize, to: usize, offset: f32 };
 
 const header_padding = 4;
 const side_padding = 8;
@@ -211,7 +219,7 @@ const resting_context_lines = 1;
 /// ...can scroll this many past either end of it...
 const scroll_margin_lines = 4;
 /// ...and shows at most this many lines at once.
-const max_visible_lines = 14;
+const max_visible_lines = 20;
 /// The gap between the line numbers and the code, in digits.
 const line_number_gap_columns = 2;
 
@@ -238,30 +246,125 @@ pub const GraphView = struct {
     needs_arranging: bool = false,
     /// Where the view is gliding to (after Cmd-click went to a box), if anywhere.
     pan_goal: ?[2]f32 = null,
+    /// The code read from the project's files (the boxes' sources point into it).
+    file_text: std.heap.ArenaAllocator,
+    /// The first time it's drawn, zoom out to fit the whole graph in view.
+    fits_on_first_draw: bool = false,
 
-    pub fn initSample(allocator: std.mem.Allocator, directory_path: []const u8) !GraphView {
-        var self: GraphView = .{ .allocator = allocator, .directory_path = try allocator.dupe(u8, directory_path) };
+    /// The graph for M-x graph-view: this project's own code, from `main` down, when it's
+    /// opened from inside the project (see `project_functions`); otherwise a small sample.
+    pub fn init(allocator: std.mem.Allocator, directory_path: []const u8) !GraphView {
+        var self: GraphView = .{
+            .allocator = allocator,
+            .directory_path = try allocator.dupe(u8, directory_path),
+            .file_text = std.heap.ArenaAllocator.init(allocator),
+        };
         errdefer self.deinit();
-        for (sample_functions) |function| {
-            var node: Node = .{ .function = function };
-            var lines = std.mem.splitScalar(u8, function.source, '\n');
-            while (lines.next()) |line| try node.lines.append(allocator, line);
-            // A method's body is indented inside its type: take off the function's own
-            // indentation (from every line that has that much), so the code sits at the
-            // left. The lines stay slices of the source, so their colours still line up.
-            const indent = indentationOf(node.lines.items[function.first_line]);
-            for (node.lines.items) |*line| line.* = line.*[@min(indent, indentationOf(line.*))..];
-            node.kinds = highlightText(allocator, .zig, function.source);
-            try self.nodes.append(allocator, node);
+        if (findProjectRoot(directory_path)) |root| {
+            try self.loadProject(root);
+            if (self.nodes.items.len > 0) return self;
         }
-        for (sample_calls) |call| {
-            var edge = call;
-            edge.call_line = self.lineCalling(edge);
-            try self.edges.append(allocator, edge);
-        }
+        for (sample_functions) |function| try self.addFunction(function);
+        for (sample_calls) |call| try self.addCall(call);
         self.nodes.items[0].is_root = true;
         self.nodes.items[0].is_visible = true;
         return self;
+    }
+
+    fn addFunction(self: *GraphView, function: Function) !void {
+        var node: Node = .{ .function = function };
+        errdefer node.lines.deinit(self.allocator);
+        var lines = std.mem.splitScalar(u8, function.source, '\n');
+        while (lines.next()) |line| try node.lines.append(self.allocator, line);
+        // A method's body is indented inside its type: take off the function's own
+        // indentation (from every line that has that much), so the code sits at the
+        // left. The lines stay slices of the source, so their colours still line up.
+        const indent = indentationOf(node.lines.items[function.first_line]);
+        for (node.lines.items) |*line| line.* = line.*[@min(indent, indentationOf(line.*))..];
+        node.kinds = highlightText(self.allocator, .zig, function.source);
+        try self.nodes.append(self.allocator, node);
+    }
+
+    fn addCall(self: *GraphView, call: Edge) !void {
+        var edge = call;
+        edge.call_line = self.lineCalling(edge);
+        try self.edges.append(self.allocator, edge);
+    }
+
+    /// Reads each of `project_functions` out of its file, and connects them with
+    /// `project_calls`, every call followed: the whole graph shows, boxes closed, laid
+    /// out in columns and zoomed to fit. Functions it can't find are left out.
+    fn loadProject(self: *GraphView, root: []const u8) !void {
+        var keys: std.ArrayList([]const u8) = .empty;
+        defer keys.deinit(self.allocator);
+        var open: std.ArrayList(bool) = .empty;
+        defer open.deinit(self.allocator);
+        for (project_functions) |spec| {
+            const function = (try self.readFunction(root, spec)) orelse continue;
+            try self.addFunction(function);
+            try keys.append(self.allocator, spec.key());
+            try open.append(self.allocator, spec.is_open);
+        }
+        for (project_calls) |call| {
+            const from = indexOfKey(keys.items, call.from) orelse continue;
+            const to = indexOfKey(keys.items, call.to) orelse continue;
+            try self.addCall(.{ .from = from, .to = to, .call = call.call, .is_followed = true });
+        }
+        for (self.nodes.items, open.items) |*node, is_open| {
+            node.is_visible = true;
+            node.is_open = is_open;
+        }
+        if (self.nodes.items.len > 0) self.nodes.items[0].is_root = true;
+        self.needs_arranging = true;
+        self.fits_on_first_draw = true;
+    }
+
+    /// Finds a function in its file (after its type's `const Type = struct`, for a method)
+    /// and takes it, with a few lines either side. Its end is the `}` lined up with its
+    /// `fn` (zig fmt makes it so). Null if it's not there.
+    fn readFunction(self: *GraphView, root: []const u8, spec: ProjectFunction) !?Function {
+        const memory = self.file_text.allocator();
+        const path = try std.fmt.allocPrintSentinel(memory, "{s}/{s}", .{ root, spec.file }, 0);
+        var length: usize = 0;
+        const data = kit.c.SDL_LoadFile(path, &length) orelse return null;
+        defer kit.c.SDL_free(data);
+        const text = try memory.dupe(u8, @as([*]const u8, @ptrCast(data))[0..length]);
+
+        var lines: std.ArrayList([]const u8) = .empty;
+        defer lines.deinit(self.allocator);
+        var splitter = std.mem.splitScalar(u8, text, '\n');
+        while (splitter.next()) |line| try lines.append(self.allocator, line);
+
+        var search_from: usize = 0;
+        if (spec.type_name) |type_name| {
+            const declaration = try std.fmt.allocPrint(self.allocator, "const {s} = struct", .{type_name});
+            defer self.allocator.free(declaration);
+            search_from = (indexOfLineContaining(lines.items, 0, declaration) orelse return null) + 1;
+        }
+        const signature = try std.fmt.allocPrint(self.allocator, "fn {s}(", .{spec.name});
+        defer self.allocator.free(signature);
+        const fn_line = indexOfLineContaining(lines.items, search_from, signature) orelse return null;
+        const indent = indentationOf(lines.items[fn_line]);
+        var end_line = fn_line + 1;
+        while (end_line < lines.items.len) : (end_line += 1) {
+            const line = std.mem.trimEnd(u8, lines.items[end_line], " \r");
+            if (line.len == indent + 1 and line[indent] == '}' and indentationOf(line) == indent) break;
+        }
+        if (end_line == lines.items.len) return null;
+
+        const first = fn_line -| project_context_lines;
+        const last = @min(end_line + project_context_lines, lines.items.len - 1);
+        const source_start = @intFromPtr(lines.items[first].ptr) - @intFromPtr(text.ptr);
+        const source_end = @intFromPtr(lines.items[last].ptr) - @intFromPtr(text.ptr) + lines.items[last].len;
+        return .{
+            .type_name = spec.type_name,
+            .name = spec.name,
+            .file = spec.file[if (std.mem.lastIndexOfScalar(u8, spec.file, '/')) |slash| slash + 1 else 0..],
+            .source = text[source_start..source_end],
+            .first_line_number = first + 1,
+            .first_line = fn_line - first,
+            .last_line = end_line - first,
+        };
     }
 
     pub fn deinit(self: *GraphView) void {
@@ -272,6 +375,7 @@ pub const GraphView = struct {
         self.nodes.deinit(self.allocator);
         self.edges.deinit(self.allocator);
         self.waypoints.deinit(self.allocator);
+        self.file_text.deinit();
         self.allocator.free(self.directory_path);
     }
 
@@ -395,8 +499,7 @@ pub const GraphView = struct {
         const caller = &self.nodes.items[edge.from];
         sizeNode(node, code_font, title_font);
         const line_height = code_font.line_height_in_points;
-        const resting_first = node.function.first_line -| resting_context_lines;
-        node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(resting_first)) * line_height, line_height);
+        node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(edge.to))) * line_height, line_height);
         _, const start_y = self.arrowStart(edge, code_font);
         node.x = caller.x + caller.width + column_gap;
         node.y = @round(start_y - headerHeight(code_font) / 2);
@@ -489,10 +592,12 @@ pub const GraphView = struct {
         node.height += @as(f32, @floatFromInt(node.visibleLineCount())) * code_font.line_height_in_points + 2 * header_padding;
     }
 
-    /// Places every box: columns left to right, rows top to bottom, each column centred
-    /// on the tallest. An arrow that skips columns gets a waypoint in each one it crosses,
-    /// which takes a place there like a thin, invisible box: so the arrow gets a lane of
-    /// its own, rather than running under a box.
+    /// Sizes every box, and when asked (`a`), lays them out: in columns left to right,
+    /// each function in the column after the furthest one calling it. Down each column,
+    /// a box sits level with the line calling it, so most arrows run straight across;
+    /// where two would overlap, the later one moves down. An arrow that skips columns
+    /// gets a waypoint in each one it crosses, which takes a place there like a thin,
+    /// invisible box: so the arrow gets a lane of its own, rather than running under a box.
     fn layOut(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) !void {
         for (self.nodes.items) |*node| sizeNode(node, code_font, title_font);
         if (!self.needs_arranging) return;
@@ -505,19 +610,22 @@ pub const GraphView = struct {
             if (node.is_visible) column_count = @max(column_count, column + 1);
         }
 
-        // A slot per box in the graph (`node_slots` says which).
+        // A slot per box in the graph (`node_slots` says which), anchored by the middle
+        // of its header (where arrows arrive).
         var slots: std.ArrayList(Slot) = .empty;
         defer slots.deinit(allocator);
         const node_slots = try allocator.alloc(usize, self.nodes.items.len);
         defer allocator.free(node_slots);
+        const header_middle = headerHeight(code_font) / 2;
         for (self.nodes.items, columns, node_slots) |node, column, *node_slot| {
             if (!node.is_visible) continue;
             node_slot.* = slots.items.len;
-            try slots.append(allocator, .{ .column = column, .width = node.width, .height = node.height });
+            try slots.append(allocator, .{ .column = column, .width = node.width, .height = node.height, .anchor = header_middle });
         }
         // Waypoints, and the links between neighbouring columns' slots (each arrow, cut
-        // into one link per column it crosses), for ordering the columns.
-        var links: std.ArrayList([2]usize) = .empty;
+        // into one link per column it crosses): each knows how far down its first slot
+        // it leaves from (the calling line, for a box).
+        var links: std.ArrayList(Link) = .empty;
         defer links.deinit(allocator);
         var waypoint_slots: std.ArrayList(usize) = .empty;
         defer waypoint_slots.deinit(allocator);
@@ -526,71 +634,76 @@ pub const GraphView = struct {
             edge.first_waypoint = self.waypoints.items.len;
             edge.waypoint_count = 0;
             if (!self.edgeIsShown(edge.*)) continue;
+            const caller = &self.nodes.items[edge.from];
+            _, const leaves_at = self.arrowStart(edge.*, code_font);
             var previous = node_slots[edge.from];
+            var offset = leaves_at - caller.y;
             var column = columns[edge.from] + 1;
             while (column < columns[edge.to]) : (column += 1) {
                 const slot = slots.items.len;
-                try slots.append(allocator, .{ .column = column, .width = 0, .height = waypoint_height });
-                try links.append(allocator, .{ previous, slot });
+                try slots.append(allocator, .{ .column = column, .width = 0, .height = waypoint_height, .anchor = waypoint_height / 2 });
+                try links.append(allocator, .{ .from = previous, .to = slot, .offset = offset });
                 try self.waypoints.append(allocator, .{});
                 try waypoint_slots.append(allocator, slot);
                 edge.waypoint_count += 1;
                 previous = slot;
+                offset = waypoint_height / 2;
             }
-            try links.append(allocator, .{ previous, node_slots[edge.to] });
+            try links.append(allocator, .{ .from = previous, .to = node_slots[edge.to], .offset = offset });
         }
 
-        // Each column's slots, in order: the first column as given; later ones by the
-        // average row of what links to them from the column before.
-        const rows = try allocator.alloc(f32, slots.items.len);
-        defer allocator.free(rows);
+        // Column by column: each slot wants its anchor level with where its links leave
+        // the column before (on average); they go down in that order, moved down only to
+        // clear the one above. The first column just stacks.
+        const wanted = try allocator.alloc(f32, slots.items.len);
+        defer allocator.free(wanted);
         const column_xs = try allocator.alloc(f32, column_count);
         defer allocator.free(column_xs);
         const column_widths = try allocator.alloc(f32, column_count);
         defer allocator.free(column_widths);
-        const column_heights = try allocator.alloc(f32, column_count);
-        defer allocator.free(column_heights);
         var order: std.ArrayList(usize) = .empty;
         defer order.deinit(allocator);
         var column_x: f32 = 0;
-        var tallest: f32 = 0;
         for (0..column_count) |column| {
             order.clearRetainingCapacity();
             for (slots.items, 0..) |slot, index| {
                 if (slot.column == column) try order.append(allocator, index);
             }
-            for (order.items) |index| rows[index] = averageLinkedRow(links.items, slots.items, rows, index) orelse @floatFromInt(index);
-            std.mem.sort(usize, order.items, rows, struct {
-                fn lessThan(row_of: []f32, a: usize, b: usize) bool {
-                    return row_of[a] < row_of[b];
+            var stack_y: f32 = 0;
+            for (order.items) |index| {
+                const slot = slots.items[index];
+                wanted[index] = if (averageLinkedY(links.items, slots.items, index)) |y| y - slot.anchor else stack_y;
+                stack_y += slot.height + row_gap;
+            }
+            std.mem.sort(usize, order.items, wanted, struct {
+                fn lessThan(wanted_y: []f32, a: usize, b: usize) bool {
+                    return wanted_y[a] < wanted_y[b];
                 }
             }.lessThan);
-            var y: f32 = 0;
+            var next_free_y: f32 = -std.math.inf(f32);
             var width: f32 = 0;
-            for (order.items, 0..) |index, row| {
+            for (order.items) |index| {
                 const slot = &slots.items[index];
                 slot.x = column_x;
-                slot.y = y;
-                rows[index] = @floatFromInt(row);
-                y += slot.height + row_gap;
+                slot.y = @round(@max(wanted[index], next_free_y));
+                next_free_y = slot.y + slot.height + row_gap;
                 width = @max(width, slot.width);
             }
             column_xs[column] = column_x;
             column_widths[column] = width;
-            column_heights[column] = @max(0, y - row_gap);
-            tallest = @max(tallest, column_heights[column]);
             column_x += width + column_gap;
         }
-        // Centre each column vertically, then put everything where its slot went.
-        for (slots.items) |*slot| slot.y += @round((tallest - column_heights[slot.column]) / 2);
+        // Everything where its slot went (from the top of the canvas).
+        var top: f32 = std.math.inf(f32);
+        for (slots.items) |slot| top = @min(top, slot.y);
         for (self.nodes.items, node_slots) |*node, node_slot| {
             if (!node.is_visible) continue;
             node.x = slots.items[node_slot].x;
-            node.y = slots.items[node_slot].y;
+            node.y = slots.items[node_slot].y - top;
         }
         for (self.waypoints.items, waypoint_slots.items) |*waypoint, slot_index| {
             const slot = slots.items[slot_index];
-            waypoint.* = .{ .left_x = column_xs[slot.column], .right_x = column_xs[slot.column] + column_widths[slot.column], .y = slot.y + waypoint_height / 2 };
+            waypoint.* = .{ .left_x = column_xs[slot.column], .right_x = column_xs[slot.column] + column_widths[slot.column], .y = slot.y - top + slot.anchor };
         }
     }
 
@@ -651,6 +764,13 @@ pub const GraphView = struct {
     /// Draws the graph, and handles the mouse over it. Returns the pointer to show.
     pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_x: f32, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) kit.Pointer {
         const line_height = code_font.line_height_in_points;
+        if (!self.has_placed_view) {
+            // Each box's code starts scrolled to its function (with a line above), before
+            // laying out, which lines boxes up with the lines calling them.
+            for (self.nodes.items, 0..) |*node, index| {
+                node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(index))) * line_height, line_height);
+            }
+        }
         if (!self.is_laid_out) {
             self.layOut(code_font, title_font) catch return .arrow;
             self.is_laid_out = true;
@@ -659,13 +779,15 @@ pub const GraphView = struct {
         if (!self.has_placed_view) {
             self.has_placed_view = true;
             // Start with the first box near the left, halfway down: the graph grows right.
-            _, const height = self.canvasSize();
-            self.pan_x = -view_margin;
-            self.pan_y = @round((height - area.height) / 2);
-            for (self.nodes.items) |*node| {
-                const resting_first = node.function.first_line -| resting_context_lines;
-                node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(resting_first)) * line_height, line_height);
+            // A whole graph shown at once is zoomed out to fit.
+            const width, const height = self.canvasSize();
+            if (self.fits_on_first_draw) {
+                // Zoomed out to fit, but no further than it can still be read: then it
+                // starts from the left, and you pan along.
+                self.zoom = std.math.clamp(@min(area.width / (width + 2 * view_margin), area.height / (height + 2 * view_margin)), readable_zoom, 1);
             }
+            self.pan_x = -view_margin / self.zoom;
+            self.pan_y = @round(height / 2 - area.height / (2 * self.zoom));
         }
         self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_x, scroll_delta_y, mouse);
         if (!self.is_laid_out) return .arrow; // a box opened or closed: drawn next frame
@@ -706,6 +828,25 @@ pub const GraphView = struct {
             renderer.drawRect(band, .{ .fill_color = theme.graph_region_fill, .border_width = 1, .border_color = theme.graph_selected_border });
         }
         return self.pointerFor(view, mouse);
+    }
+
+    /// The first line a box's code shows when it's not scrolled: a line above the
+    /// function, unless that would leave its last call out of view; then low enough to
+    /// show that call (so its arrows leave from their lines).
+    fn restingFirstLine(self: *const GraphView, node_index: usize) usize {
+        const node = &self.nodes.items[node_index];
+        var first = node.function.first_line -| resting_context_lines;
+        var last_call: ?usize = null;
+        for (self.edges.items) |edge| {
+            if (edge.from != node_index) continue;
+            const line = edge.call_line orelse continue;
+            last_call = @max(last_call orelse line, line);
+        }
+        if (last_call) |line| {
+            const visible = node.visibleLineCount();
+            if (line + 2 > first + visible) first = line + 2 - visible;
+        }
+        return first;
     }
 
     /// The box under the mouse, if any (the topmost: the last drawn).
@@ -771,8 +912,7 @@ pub const GraphView = struct {
                 if (mouse.click_count == 2) {
                     node.custom_width = null;
                     node.custom_line_count = null;
-                    const resting_first = node.function.first_line -| resting_context_lines;
-                    node.code_scroll = @as(f32, @floatFromInt(resting_first)) * line_height;
+                    node.code_scroll = @as(f32, @floatFromInt(self.restingFirstLine(index))) * line_height;
                     self.is_laid_out = false;
                     return;
                 }
@@ -1025,9 +1165,11 @@ pub const GraphView = struct {
             const center_x = view.x(x);
             const center_y = view.y(y);
             const color = if (hovered == node_index) theme.graph_edge_lit else theme.graph_port;
-            renderer.drawRect(.{ .x = center_x - port_radius, .y = center_y - port_radius, .width = 2 * port_radius, .height = 2 * port_radius }, .{
+            // Smaller as the graph zooms out, but never too small to see.
+            const radius = @max(2, port_radius * @min(1, view.zoom));
+            renderer.drawRect(.{ .x = center_x - radius, .y = center_y - radius, .width = 2 * radius, .height = 2 * radius }, .{
                 .fill_color = if (all_followed) color else theme.graph_node_background,
-                .corner_radii = @splat(port_radius),
+                .corner_radii = @splat(radius),
                 .border_width = 1.5,
                 .border_color = color,
             });
@@ -1144,13 +1286,14 @@ fn drawCurve(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, en
     }
 }
 
-/// The average row of the slots linking to `index` from earlier columns.
-fn averageLinkedRow(links: []const [2]usize, slots: []const Slot, rows: []const f32, index: usize) ?f32 {
+/// Where the links into `index` from the column before leave from, on average (null if
+/// none do).
+fn averageLinkedY(links: []const Link, slots: []const Slot, index: usize) ?f32 {
     var total: f32 = 0;
     var count: f32 = 0;
     for (links) |link| {
-        if (link[1] != index or slots[link[0]].column >= slots[index].column) continue;
-        total += rows[link[0]];
+        if (link.to != index or slots[link.from].column >= slots[index].column) continue;
+        total += slots[link.from].y + link.offset;
         count += 1;
     }
     return if (count > 0) total / count else null;
@@ -1192,6 +1335,147 @@ pub const keymap = [_]command.Binding{
     bind("TAB", &commands.toggle_all),
     bind("a", &commands.arrange),
     bind("q", &commands.back),
+};
+
+/// The project's root above `start` (the directory with build.zig and this editor's
+/// source), if `start` is inside it.
+fn findProjectRoot(start: []const u8) ?[]const u8 {
+    var candidate = start;
+    while (true) {
+        var path_buffer: [1024]u8 = undefined;
+        const marker = std.fmt.bufPrint(&path_buffer, "{s}/src/editor/graph_view.zig", .{candidate}) catch return null;
+        if (directory.exists(marker)) return candidate;
+        const slash = std.mem.lastIndexOfScalar(u8, candidate, '/') orelse return null;
+        if (slash == 0) return null;
+        candidate = candidate[0..slash];
+    }
+}
+
+fn indexOfLineContaining(lines: []const []const u8, from: usize, needle: []const u8) ?usize {
+    for (lines[from..], from..) |line, index| {
+        if (std.mem.indexOf(u8, line, needle) != null) return index;
+    }
+    return null;
+}
+
+fn indexOfKey(keys: []const []const u8, key: []const u8) ?usize {
+    for (keys, 0..) |each, index| {
+        if (std.mem.eql(u8, each, key)) return index;
+    }
+    return null;
+}
+
+// ---- This project's code ----
+// Which functions to show (read from their files when the graph opens; a few start with
+// their code showing), and the calls
+// between them: from `main`, the two things every frame does. A key press, here a
+// typed character, makes its way down to the gap buffer; drawing makes its way down to
+// the rectangles sent to the GPU.
+
+/// How many lines either side of a function to show (greyed out) from its file.
+const project_context_lines = 3;
+
+const ProjectFunction = struct {
+    file: []const u8,
+    type_name: ?[]const u8 = null,
+    name: []const u8,
+    /// How calls refer to it: "Type.name", or just "name".
+    key_text: []const u8,
+    /// Shows its code to start with.
+    is_open: bool = false,
+
+    fn key(self: ProjectFunction) []const u8 {
+        return self.key_text;
+    }
+};
+
+fn projectFunction(comptime file: []const u8, comptime type_name: ?[]const u8, comptime name: []const u8) ProjectFunction {
+    return .{ .file = file, .type_name = type_name, .name = name, .key_text = if (type_name) |t| t ++ "." ++ name else name };
+}
+
+/// One that shows its code to start with.
+fn openProjectFunction(comptime file: []const u8, comptime type_name: ?[]const u8, comptime name: []const u8) ProjectFunction {
+    var spec = projectFunction(file, type_name, name);
+    spec.is_open = true;
+    return spec;
+}
+
+const project_functions = [_]ProjectFunction{
+    projectFunction("src/main.zig", null, "main"),
+    projectFunction("src/editor/editor.zig", "Editor", "init"),
+    openProjectFunction("src/kit/platform.zig", "App", "run"),
+    projectFunction("src/kit/platform.zig", "App", "collectEvents"),
+    projectFunction("src/kit/platform.zig", "App", "drawOneFrame"),
+    projectFunction("src/kit/draw.zig", "Renderer", "beginFrame"),
+    projectFunction("src/kit/draw.zig", "Renderer", "uploadAndDraw"),
+    openProjectFunction("src/editor/editor.zig", "Editor", "frame"),
+    // A key press.
+    projectFunction("src/editor/editor.zig", "Editor", "handleInput"),
+    projectFunction("src/editor/editor.zig", "Editor", "handleKey"),
+    projectFunction("src/editor/editor.zig", "Editor", "runSequence"),
+    projectFunction("src/editor/editor.zig", "Editor", "runCommand"),
+    projectFunction("src/editor/editor.zig", "Editor", "runCommandWithOptions"),
+    openProjectFunction("src/editor/text_view.zig", "commands", "selfInsert"),
+    openProjectFunction("src/editor/text_view.zig", "commands", "insert"),
+    projectFunction("src/editor/text_view.zig", "TextView", "setCursor"),
+    openProjectFunction("src/editor/buffer.zig", "Buffer", "replace"),
+    projectFunction("src/editor/buffer.zig", "Buffer", "updateLineStarts"),
+    projectFunction("src/editor/buffer.zig", null, "adjustForEdit"),
+    openProjectFunction("src/editor/gap_buffer.zig", "GapBuffer", "insert"),
+    projectFunction("src/editor/gap_buffer.zig", "GapBuffer", "delete"),
+    projectFunction("src/editor/gap_buffer.zig", "GapBuffer", "ensureGap"),
+    projectFunction("src/editor/gap_buffer.zig", "GapBuffer", "moveGapTo"),
+    // Drawing.
+    projectFunction("src/editor/editor.zig", "Editor", "draw"),
+    projectFunction("src/editor/editor.zig", "Editor", "drawPane"),
+    projectFunction("src/editor/text_view.zig", "TextView", "draw"),
+    projectFunction("src/editor/syntax_tree.zig", "SyntaxTree", "update"),
+    projectFunction("src/editor/syntax_tree.zig", "SyntaxTree", "highlight"),
+    projectFunction("src/editor/text_view.zig", "TextView", "layoutRow"),
+    projectFunction("src/kit/font.zig", "Font", "layoutLine"),
+    openProjectFunction("src/editor/text_view.zig", null, "drawRowWithKinds"),
+    projectFunction("src/kit/draw.zig", "Renderer", "drawText"),
+    projectFunction("src/kit/draw.zig", "Renderer", "drawTextLine"),
+    projectFunction("src/kit/draw.zig", "Renderer", "appendRect"),
+};
+
+const ProjectCall = struct { from: []const u8, to: []const u8, call: []const u8 };
+
+const project_calls = [_]ProjectCall{
+    .{ .from = "main", .to = "Editor.init", .call = "Editor.init(init.gpa" },
+    .{ .from = "main", .to = "App.run", .call = "app.run(" },
+    .{ .from = "App.run", .to = "App.collectEvents", .call = "self.collectEvents()" },
+    .{ .from = "App.run", .to = "App.drawOneFrame", .call = "self.drawOneFrame()" },
+    .{ .from = "App.drawOneFrame", .to = "Renderer.beginFrame", .call = "renderer.beginFrame(" },
+    .{ .from = "App.drawOneFrame", .to = "Editor.frame", .call = "self.frame_function.?(" },
+    .{ .from = "App.drawOneFrame", .to = "Renderer.uploadAndDraw", .call = "renderer.uploadAndDraw(" },
+    .{ .from = "Editor.frame", .to = "Editor.handleInput", .call = "self.handleInput(" },
+    .{ .from = "Editor.frame", .to = "Editor.draw", .call = "self.draw(renderer" },
+    .{ .from = "Editor.handleInput", .to = "Editor.handleKey", .call = "self.handleKey(" },
+    .{ .from = "Editor.handleKey", .to = "Editor.runSequence", .call = "self.runSequence(self_insert" },
+    .{ .from = "Editor.runSequence", .to = "Editor.runCommand", .call = "self.runCommand(" },
+    .{ .from = "Editor.runCommand", .to = "Editor.runCommandWithOptions", .call = "self.runCommandWithOptions(" },
+    .{ .from = "Editor.runCommandWithOptions", .to = "commands.selfInsert", .call = "to_run.run(&context)" },
+    .{ .from = "commands.selfInsert", .to = "commands.insert", .call = "try insert(text_view" },
+    .{ .from = "commands.insert", .to = "Buffer.replace", .call = "buffer.replace(" },
+    .{ .from = "commands.insert", .to = "TextView.setCursor", .call = "text_view.setCursor(" },
+    .{ .from = "Buffer.replace", .to = "Buffer.updateLineStarts", .call = "self.updateLineStarts(" },
+    .{ .from = "Buffer.replace", .to = "GapBuffer.delete", .call = "self.text.delete(" },
+    .{ .from = "Buffer.replace", .to = "GapBuffer.insert", .call = "self.text.insert(" },
+    .{ .from = "Buffer.replace", .to = "adjustForEdit", .call = "adjustForEdit(" },
+    .{ .from = "GapBuffer.insert", .to = "GapBuffer.ensureGap", .call = "self.ensureGap(" },
+    .{ .from = "GapBuffer.insert", .to = "GapBuffer.moveGapTo", .call = "self.moveGapTo(" },
+    .{ .from = "GapBuffer.delete", .to = "GapBuffer.moveGapTo", .call = "self.moveGapTo(" },
+    .{ .from = "Editor.draw", .to = "Editor.drawPane", .call = "self.drawPane(" },
+    .{ .from = "Editor.drawPane", .to = "TextView.draw", .call = "text_view.draw(renderer" },
+    .{ .from = "TextView.draw", .to = "SyntaxTree.update", .call = "tree.update(" },
+    .{ .from = "TextView.draw", .to = "SyntaxTree.highlight", .call = "tree.highlight(" },
+    .{ .from = "TextView.draw", .to = "TextView.layoutRow", .call = "self.layoutRow(row)" },
+    .{ .from = "TextView.draw", .to = "drawRowWithKinds", .call = "drawRowWithKinds(" },
+    .{ .from = "TextView.layoutRow", .to = "Font.layoutLine", .call = "layoutLine(" },
+    .{ .from = "drawRowWithKinds", .to = "Renderer.drawText", .call = "renderer.drawText(" },
+    .{ .from = "Renderer.drawText", .to = "Renderer.drawTextLine", .call = "self.drawTextLine(" },
+    .{ .from = "Renderer.drawTextLine", .to = "Renderer.appendRect", .call = "self.appendRect(" },
 };
 
 // ---- Sample data ----
