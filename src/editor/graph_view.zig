@@ -50,6 +50,12 @@ pub const Node = struct {
     kinds: ?[]syntax.TokenKind = null,
     /// Showing the code (or just the header).
     is_open: bool = true,
+    /// Selected (click it, shift-click, or shift-drag a region over it): dragging any
+    /// selected box moves them all.
+    is_selected: bool = false,
+    /// Where it was when a drag moving it started.
+    drag_start_x: f32 = 0,
+    drag_start_y: f32 = 0,
     /// How far the code is scrolled, in points from the source's first line.
     code_scroll: f32 = 0,
     /// Where it is on the canvas (set by `layOut`), and its size.
@@ -102,9 +108,11 @@ const Press = struct {
     grabbed: union(enum) {
         /// The canvas, to pan it: where the pan was.
         canvas: struct { pan_x: f32, pan_y: f32 },
-        /// A box, to move it: where it was, and whether the press was on its header (a
-        /// click there, without dragging, opens or closes it).
-        node: struct { index: usize, x: f32, y: f32, on_header: bool },
+        /// A box, to move it (and every other selected box with it). A click on its
+        /// header (without dragging, or Shift) opens or closes it.
+        node: struct { index: usize, opens_on_click: bool },
+        /// Empty canvas with Shift held: a region, selecting the boxes it touches.
+        region,
     },
     /// It's moved far enough to be a drag, not a click.
     is_drag: bool = false,
@@ -239,11 +247,35 @@ pub const GraphView = struct {
     }
 
     /// TAB: opens every box, or closes them all if they're all open.
+    /// TAB: opens the selected boxes (every box, with none selected), or closes them if
+    /// they're all open.
     pub fn toggleAll(self: *GraphView) void {
+        var any_selected = false;
+        for (self.nodes.items) |node| any_selected = any_selected or node.is_selected;
         var all_open = true;
-        for (self.nodes.items) |node| all_open = all_open and node.is_open;
-        for (self.nodes.items) |*node| node.is_open = !all_open;
+        for (self.nodes.items) |node| {
+            if (node.is_selected or !any_selected) all_open = all_open and node.is_open;
+        }
+        for (self.nodes.items) |*node| {
+            if (node.is_selected or !any_selected) node.is_open = !all_open;
+        }
         self.is_laid_out = false;
+    }
+
+    fn clearSelection(self: *GraphView) void {
+        for (self.nodes.items) |*node| node.is_selected = false;
+    }
+
+    /// The region being dragged out with Shift, on screen, if one is.
+    fn selectionRegion(self: *const GraphView, mouse: kit.Mouse) ?kit.Rect {
+        const press = self.press orelse return null;
+        if (press.grabbed != .region or !press.is_drag) return null;
+        return .{
+            .x = @min(press.mouse_x, mouse.x_in_points),
+            .y = @min(press.mouse_y, mouse.y_in_points),
+            .width = @abs(mouse.x_in_points - press.mouse_x),
+            .height = @abs(mouse.y_in_points - press.mouse_y),
+        };
     }
 
     // ---- Layout ----
@@ -462,8 +494,14 @@ pub const GraphView = struct {
                 drawArrow(renderer, view, start_x, start_y, self.nodes.items[edge.to], waypoints, code_font, if (is_lit) theme.graph_edge_lit else theme.graph_edge);
             }
         }
+        const region = self.selectionRegion(mouse);
         for (self.nodes.items, 0..) |*node, index| {
-            self.drawNode(renderer, view, code_font, title_font, node, index, hovered);
+            // Boxes inside a region being dragged out show as selected already.
+            const in_region = if (region) |band| overlaps(band, view.rect(node.x, node.y, node.width, node.height)) else false;
+            self.drawNode(renderer, view, code_font, title_font, node, index, hovered, node.is_selected or in_region);
+        }
+        if (region) |band| {
+            renderer.drawRect(band, .{ .fill_color = theme.graph_region_fill, .border_width = 1, .border_color = theme.graph_selected_border });
         }
     }
 
@@ -507,45 +545,77 @@ pub const GraphView = struct {
             }
         }
 
-        if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
-            self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = if (hovered) |index| .{ .node = .{
-                .index = index,
-                .x = self.nodes.items[index].x,
-                .y = self.nodes.items[index].y,
-                .on_header = mouse.y_in_points < view.y(self.nodes.items[index].y + headerHeight(code_font)),
-            } } else .{ .canvas = .{ .pan_x = self.pan_x, .pan_y = self.pan_y } } };
-        }
+        if (mouse.left_button_was_pressed and mouse.isOver(view.area)) self.startPress(view, code_font, hovered, mouse);
         const press = &(self.press orelse return);
         const moved_x = mouse.x_in_points - press.mouse_x;
         const moved_y = mouse.y_in_points - press.mouse_y;
         if (@abs(moved_x) + @abs(moved_y) > drag_threshold) press.is_drag = true;
-        if (!mouse.left_button_is_down) {
-            // Released: a click on a header (that didn't drag) opens or closes the box.
-            if (!press.is_drag and press.grabbed == .node and press.grabbed.node.on_header) {
-                const node = &self.nodes.items[press.grabbed.node.index];
-                node.is_open = !node.is_open;
-                self.is_laid_out = false;
-            }
-            self.press = null;
-            return;
-        }
+        if (!mouse.left_button_is_down) return self.endPress(view, mouse);
         if (!press.is_drag) return;
         switch (press.grabbed) {
             .canvas => |start| {
                 self.pan_x = start.pan_x - moved_x / self.zoom;
                 self.pan_y = start.pan_y - moved_y / self.zoom;
             },
-            .node => |start| {
-                const node = &self.nodes.items[start.index];
-                node.x = @round(start.x + moved_x / self.zoom);
-                node.y = @round(start.y + moved_y / self.zoom);
+            .node => {
+                // Every selected box moves with the one grabbed.
+                for (self.nodes.items, 0..) |*node, index| {
+                    if (!node.is_selected) continue;
+                    node.x = @round(node.drag_start_x + moved_x / self.zoom);
+                    node.y = @round(node.drag_start_y + moved_y / self.zoom);
+                    // Its arrows' lanes were for where it was: they go straight to it now.
+                    for (self.edges.items) |*edge| {
+                        if (edge.from == index or edge.to == index) edge.waypoint_count = 0;
+                    }
+                }
                 self.has_moved_nodes = true;
-                // Its arrows' lanes were for where it was: they go straight to it now.
-                for (self.edges.items) |*edge| {
-                    if (edge.from == start.index or edge.to == start.index) edge.waypoint_count = 0;
+            },
+            .region => {},
+        }
+    }
+
+    /// A press: on a box, it selects the box (Shift adds it to the selection, or takes it
+    /// out), ready to move the selection; on empty canvas, it grabs the canvas, or with
+    /// Shift, starts a region.
+    fn startPress(self: *GraphView, view: View, code_font: *const kit.Font, hovered: ?usize, mouse: kit.Mouse) void {
+        self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .canvas = .{ .pan_x = self.pan_x, .pan_y = self.pan_y } } };
+        const index = hovered orelse {
+            if (mouse.shift_held) self.press.?.grabbed = .region;
+            return;
+        };
+        const node = &self.nodes.items[index];
+        if (mouse.shift_held) {
+            node.is_selected = !node.is_selected;
+        } else if (!node.is_selected) {
+            self.clearSelection();
+            node.is_selected = true;
+        }
+        const on_header = mouse.y_in_points < view.y(node.y + headerHeight(code_font));
+        self.press.?.grabbed = .{ .node = .{ .index = index, .opens_on_click = on_header and !mouse.shift_held } };
+        for (self.nodes.items) |*each| {
+            each.drag_start_x = each.x;
+            each.drag_start_y = each.y;
+        }
+    }
+
+    /// The button's up: a click on a header opens or closes that box; a region selects
+    /// the boxes it touches; a click on empty canvas clears the selection.
+    fn endPress(self: *GraphView, view: View, mouse: kit.Mouse) void {
+        const press = self.press orelse return;
+        switch (press.grabbed) {
+            .node => |grabbed| if (!press.is_drag and grabbed.opens_on_click) {
+                const node = &self.nodes.items[grabbed.index];
+                node.is_open = !node.is_open;
+                self.is_laid_out = false;
+            },
+            .region => if (self.selectionRegion(mouse)) |region| {
+                for (self.nodes.items) |*node| {
+                    if (overlaps(region, view.rect(node.x, node.y, node.width, node.height))) node.is_selected = true;
                 }
             },
+            .canvas => if (!press.is_drag) self.clearSelection(),
         }
+        self.press = null;
     }
 
     /// Zooms in (scrolling up) or out, keeping the canvas point under the mouse where it is.
@@ -578,7 +648,7 @@ pub const GraphView = struct {
         return .{ x, std.math.clamp(line_middle, code.y + line_height / 2, code.y + code.height - line_height / 2) };
     }
 
-    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *const Node, index: usize, hovered: ?usize) void {
+    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *const Node, index: usize, hovered: ?usize, looks_selected: bool) void {
         const area = view.area;
         const box = view.rect(node.x, node.y, node.width, node.height);
         if (box.x > area.x + area.width or box.y > area.y + area.height or box.x + box.width < area.x or box.y + box.height < area.y) return;
@@ -587,7 +657,7 @@ pub const GraphView = struct {
             .fill_color = theme.graph_node_background,
             .corner_radii = @splat(view.size(corner_radius)),
             .border_width = 1,
-            .border_color = if (hovered == index) theme.graph_edge_lit else theme.graph_node_border,
+            .border_color = if (looks_selected) theme.graph_selected_border else if (hovered == index) theme.graph_edge_lit else theme.graph_node_border,
         });
 
         // The header: a chevron, "Type.name", and the file on the right.
@@ -666,6 +736,10 @@ fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const 
 /// How many spaces a line starts with.
 fn indentationOf(line: []const u8) usize {
     return line.len - std.mem.trimStart(u8, line, " ").len;
+}
+
+fn overlaps(a: kit.Rect, b: kit.Rect) bool {
+    return a.x < b.x + b.width and b.x < a.x + a.width and a.y < b.y + b.height and b.y < a.y + a.height;
 }
 
 fn intersect(a: kit.Rect, b: kit.Rect) kit.Rect {

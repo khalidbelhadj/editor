@@ -31,6 +31,9 @@ pub const graph_edge_lit = hex(0x8a8a8a);
 pub const graph_context_text = hex(0x4e4e4e);
 pub const graph_call_line = hex(0x252525);
 pub const graph_call_line_lit = hex(0x333333);
+/// Selected boxes' borders, and the region dragged out with Shift to select them.
+pub const graph_selected_border = hex(0x7fa7d4);
+pub const graph_region_fill = kit.Color{ 0.498, 0.655, 0.831, 0.08 }; // the border colour, faint
 /// The line between two panes.
 pub const pane_divider = hex(0x272727);
 /// The line between two panes while it's under the mouse or being dragged.
