@@ -23,6 +23,7 @@ const Command = command.Command;
 const Context = command.Context;
 const bind = command.bind;
 const CursorLook = @import("editor.zig").CursorLook;
+const session = @import("session.zig");
 
 pub const TextView = struct {
     allocator: std.mem.Allocator,
@@ -141,6 +142,29 @@ pub const TextView = struct {
 
     pub fn path(self: *const TextView) []const u8 {
         return self.file.path();
+    }
+
+    // ---- Sessions (see session.zig) ----
+
+    /// Where this view is in its file, to save in a session.
+    pub fn snapshot(self: *const TextView) session.TextViewSession {
+        return .{
+            .cursor = self.cursor(),
+            .mark = if (self.mark_is_set) self.file.buffer.markerPosition(self.mark_marker) else null,
+            .scroll = self.scroll.target_offset_in_points,
+            .scroll_x = self.horizontal_scroll.target_offset_in_points,
+        };
+    }
+
+    /// Puts the view back where a session left it (positions past the end of the file,
+    /// if it got shorter, go to the end).
+    pub fn restore(self: *TextView, saved: session.TextViewSession) void {
+        const length = self.file.buffer.length();
+        self.setCursor(@min(saved.cursor, length));
+        if (saved.mark) |mark| self.setMark(@min(mark, length));
+        self.scroll = .{ .offset_in_points = saved.scroll, .target_offset_in_points = saved.scroll };
+        self.horizontal_scroll = .{ .offset_in_points = saved.scroll_x, .target_offset_in_points = saved.scroll_x };
+        self.cursor_moved = false; // keep the saved scroll, rather than scrolling to the cursor
     }
 
     // ---- Cursor positions ----
@@ -1542,11 +1566,11 @@ pub const commands = struct {
 /// moving between lines, paging, searching, saving, commenting).
 pub const single_line_keymap = single_line: {
     const multi_line_only = [_]*const Command{
-        &commands.newline_and_indent,  &commands.newline,         &commands.indent,
-        &commands.next_line,           &commands.previous_line,   &commands.scroll_up,
+        &commands.newline_and_indent,  &commands.newline,           &commands.indent,
+        &commands.next_line,           &commands.previous_line,     &commands.scroll_up,
         &commands.scroll_down,         &commands.forward_paragraph, &commands.backward_paragraph,
-        &commands.recenter_top_bottom, &commands.goto_line,       &commands.comment_line,
-        &commands.save_buffer,         &commands.isearch_forward, &commands.isearch_backward,
+        &commands.recenter_top_bottom, &commands.goto_line,         &commands.comment_line,
+        &commands.save_buffer,         &commands.isearch_forward,   &commands.isearch_backward,
     };
     var bindings: [keymap.len]command.Binding = undefined;
     var count: usize = 0;
@@ -1812,4 +1836,40 @@ test "rows break after the last space that fits" {
     try std.testing.expectEqual(4, Rows.breakPoint("abcdefgh", &x_offsets, 0, 4));
     // Spaces at the edge hang off it rather than starting the next row.
     try std.testing.expectEqual(8, Rows.breakPoint("abcde   fgh", &x_offsets, 0, 5));
+}
+
+test "every TextView field is saved in a session, or deliberately left out" {
+    session.expectEveryFieldDecided(TextView, &.{ "cursor_marker", "mark_marker", "mark_is_set", "scroll", "horizontal_scroll" }, &.{
+        // What it's a view of, and how it draws: set up again when it's made.
+        "allocator",
+        "file",
+        "font",
+        "overlay_width",
+        "wraps_lines",
+        "shows_line_numbers",
+        // Worked out again as it's drawn.
+        "layout_text",
+        "layout_x_offsets",
+        "rows",
+        "gutter_width",
+        "wrap_width",
+        "widest_row",
+        "scrolls_sideways",
+        "visible_height_in_points",
+        "cursor_moved",
+        "scrollbar",
+        "horizontal_scrollbar",
+        // Only for the moment: a drag, a region being shift-selected, C-n's column,
+        // C-l's cycle, a search going on, the syntax tree panel.
+        "drag",
+        "mark_active",
+        "mark_is_temporary",
+        "goal_x",
+        "recenter_position",
+        "search",
+        "search_preview",
+        "last_query_buffer",
+        "last_query_length",
+        "tree_panel",
+    });
 }

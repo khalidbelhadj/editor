@@ -52,6 +52,7 @@ const Buffer = @import("buffer.zig").Buffer;
 const FileBuffer = @import("file_buffer.zig").FileBuffer;
 const panes = @import("panes.zig");
 const scrollbar_module = @import("scrollbar.zig");
+const session = @import("session.zig");
 const Pane = panes.Pane;
 
 /// Commands that work wherever you are.
@@ -78,6 +79,7 @@ pub const commands = struct {
     pub const other_pane = Command{ .name = "other-pane", .description = "Select the next pane", .run = otherPane };
     pub const close_pane = Command{ .name = "close-pane", .description = "Close this pane", .run = closePane };
     pub const close_other_panes = Command{ .name = "close-other-panes", .description = "Close every pane but this one", .run = closeOtherPanes };
+    pub const reload_editor = Command{ .name = "reload-editor", .description = "Build the editor again and restart it, keeping what's open", .run = reloadEditor };
     pub const execute_extended_command = Command{ .name = "execute-extended-command", .description = "Run any command by name", .run = executeExtendedCommand };
 
     /// C-x 3: splits the selected pane, with a copy of it on the right.
@@ -134,6 +136,16 @@ pub const commands = struct {
         const available, const keymaps = editor.commandsForMainView();
         const list = try CommandList.init(editor.allocator, available, keymaps, editor.command_history.items);
         try editor.openMinibuffer(.{ .command_list = list });
+    }
+
+    /// M-x reload-editor: builds the editor (in the background), then restarts it with
+    /// the new code, keeping what's open (see session.zig). If the build fails, you get
+    /// its first error and carry on as you were.
+    fn reloadEditor(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.reload_build != null) return editor.showMessage("Already building", .{});
+        editor.reload_build = try session.Build.start(editor.allocator, editor.io);
+        editor.showMessage("Building...", .{});
     }
 
     /// M-x install-grammar: asks which language, then installs its grammar in the background.
@@ -468,6 +480,10 @@ pub const Editor = struct {
     main_area_height: f32 = 0,
 
     should_quit: bool = false,
+    /// M-x reload-editor's build, while it's running; then the session it saved, for
+    /// main.zig to restart with (see session.zig).
+    reload_build: ?*session.Build = null,
+    reload_session_path: ?[]u8 = null,
     /// Time since the last key press, for blinking the cursor.
     seconds_since_last_key_press: f32 = 0,
 
@@ -532,6 +548,8 @@ pub const Editor = struct {
         self.allocator.destroy(self.grammar_registry);
         self.kill_ring.deinit();
         self.command_history.deinit(self.allocator);
+        if (self.reload_build) |build| build.finish();
+        if (self.reload_session_path) |path| self.allocator.free(path);
     }
 
     /// One frame: handle this frame's input, then draw. Returns false to quit.
@@ -542,6 +560,7 @@ pub const Editor = struct {
         if (app.inputEvents().len > 0) self.seconds_since_last_key_press = 0;
         self.handleInput(app.inputEvents());
         self.checkGrammarInstallation();
+        self.checkReloadBuild(app);
         self.draw(renderer, app);
         return !self.should_quit;
     }
@@ -963,6 +982,225 @@ pub const Editor = struct {
         }
         installation.finish();
         self.grammar_installation = null;
+    }
+
+    // ---- Sessions (see session.zig) ----
+
+    /// Each frame, while M-x reload-editor is building: once it has, saves the session
+    /// and quits, for main.zig to start the new build in its place.
+    fn checkReloadBuild(self: *Editor, app: *const kit.App) void {
+        const build = self.reload_build orelse return;
+        if (!build.isDone()) return;
+        defer {
+            build.finish();
+            self.reload_build = null;
+        }
+        if (!build.succeeded) return self.showMessage("Build failed: {s}", .{build.failure()});
+        const path = session.defaultPath(self.allocator) catch |err| return self.showError(err);
+        self.saveSession(path, app.windowFrame()) catch |err| {
+            self.allocator.free(path);
+            return self.showMessage("Couldn't save the session: {s}", .{@errorName(err)});
+        };
+        self.reload_session_path = path;
+        self.should_quit = true;
+    }
+
+    /// Saves what's open to `path` (and unsaved text next to it).
+    pub fn saveSession(self: *Editor, path: []const u8, window: ?kit.WindowFrame) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const saved = try self.snapshot(arena.allocator(), path, window);
+        try session.save(self.allocator, saved, path);
+    }
+
+    /// What's open, as a session: the buffers, the panes and the modes. A file with unsaved
+    /// changes has its text written next to `session_path`. The session's strings point
+    /// into the editor (and `memory`), so save it before anything changes.
+    pub fn snapshot(self: *Editor, memory: std.mem.Allocator, session_path: []const u8, window: ?kit.WindowFrame) !session.Session {
+        var buffers: std.ArrayList(session.BufferSession) = .empty;
+        // Each buffer's place in the session's list (null: not saved).
+        const buffer_numbers = try memory.alloc(?usize, self.buffers.items.len);
+        for (self.buffers.items, buffer_numbers) |open_buffer, *buffer_number| {
+            buffer_number.* = null;
+            const saved: session.BufferSession = switch (open_buffer.view) {
+                .text => |*file| file: {
+                    var unsaved_text_path: ?[]const u8 = null;
+                    if (file.buffer.is_modified) {
+                        unsaved_text_path = try session.unsavedTextPath(memory, session_path, buffers.items.len);
+                        try session.writeFile(memory, unsaved_text_path.?, file.buffer.contiguousText());
+                    }
+                    break :file .{ .file = .{ .path = file.path(), .cursor = file.last_cursor, .scroll = file.last_scroll, .unsaved_text_path = unsaved_text_path } };
+                },
+                .directory => |*dired| .{ .directory = dired.path },
+                .status => |*status| .{ .status = status.root() },
+                .graph => |*graph| .{ .graph = (try graph.snapshot(memory)) orelse continue },
+                // Made from git or a search: quick to make again, and rarely worth it.
+                .diff, .commit, .results => continue,
+            };
+            buffer_number.* = buffers.items.len;
+            try buffers.append(memory, saved);
+        }
+        var saved_panes: std.ArrayList(session.PaneSession) = .empty;
+        try self.snapshotPanes(memory, self.layout, buffer_numbers, &saved_panes);
+        var pane_list = self.allPanes();
+        defer pane_list.deinit(self.allocator);
+        var history: std.ArrayList([]const u8) = .empty;
+        for (self.command_history.items) |used| try history.append(memory, used.name);
+        return .{
+            .window = window,
+            .buffers = buffers.items,
+            .panes = saved_panes.items,
+            .selected_pane = std.mem.indexOfScalar(*Pane, pane_list.items, self.selected) orelse 0,
+            .wrap_lines = self.wrap_lines,
+            .show_line_numbers = self.show_line_numbers,
+            .show_minimap = self.show_minimap,
+            .auto_hide_scroll_bars = scrollbar_module.auto_hide,
+            .command_history = history.items,
+        };
+    }
+
+    /// The pane tree, depth first (see `session.Session.panes`).
+    fn snapshotPanes(self: *const Editor, memory: std.mem.Allocator, node: *const panes.Layout, buffer_numbers: []const ?usize, list: *std.ArrayList(session.PaneSession)) !void {
+        switch (node.*) {
+            .pane => |pane| {
+                const index = std.mem.indexOfScalar(*OpenBuffer, self.buffers.items, pane.shows);
+                try list.append(memory, .{ .pane = .{
+                    .buffer = if (index) |found| buffer_numbers[found] else null,
+                    .text_view = if (pane.text_view) |*text_view| text_view.snapshot() else null,
+                } });
+            },
+            .split => |split_node| {
+                try list.append(memory, .{ .split = .{ .direction = split_node.direction, .ratio = split_node.ratio } });
+                try self.snapshotPanes(memory, split_node.first, buffer_numbers, list);
+                try self.snapshotPanes(memory, split_node.second, buffer_numbers, list);
+            },
+        }
+    }
+
+    /// Opens what a session had open, in its panes, replacing what's shown now. Anything
+    /// that can't be opened again (a file that's gone) is left out. Returns false if some
+    /// unsaved text couldn't be put back (it's still in its file, next to the session).
+    pub fn restoreSession(self: *Editor, saved: session.Session) bool {
+        var kept_all_unsaved_text = true;
+        const starting_buffer = self.buffers.items[0];
+        const restored = self.allocator.alloc(?*OpenBuffer, saved.buffers.len) catch return false;
+        defer self.allocator.free(restored);
+        // Last to first: each new buffer goes to the front, so they end up in the saved order.
+        var number = saved.buffers.len;
+        while (number > 0) {
+            number -= 1;
+            restored[number] = self.restoreBuffer(saved.buffers[number]) catch |err| failed: {
+                const buffer = saved.buffers[number];
+                if (buffer == .file and buffer.file.unsaved_text_path != null) kept_all_unsaved_text = false;
+                self.showMessage("Couldn't open {s} again: {s}", .{ switch (buffer) {
+                    .file => |file| file.path,
+                    .directory, .status => |path| path,
+                    .graph => "the graph",
+                }, @errorName(err) });
+                break :failed null;
+            };
+        }
+        const most_recent = for (restored) |buffer| {
+            if (buffer) |found| break found;
+        } else return kept_all_unsaved_text;
+
+        var next_pane: usize = 0;
+        if (self.restorePanes(saved.panes, &next_pane, restored, most_recent)) |layout| {
+            panes.destroy(self.allocator, self.layout);
+            self.layout = layout;
+            var pane_list = self.allPanes();
+            defer pane_list.deinit(self.allocator);
+            self.selected = pane_list.items[@min(saved.selected_pane, pane_list.items.len - 1)];
+        } else |_| {
+            self.selected.show(most_recent, self.code_font) catch {};
+        }
+        // The directory it started in goes, unless it's on screen.
+        if (!self.isShownInAPane(starting_buffer)) {
+            if (std.mem.indexOfScalar(*OpenBuffer, self.buffers.items, starting_buffer)) |index| self.closeBuffer(index);
+        }
+
+        self.wrap_lines = saved.wrap_lines;
+        self.show_line_numbers = saved.show_line_numbers;
+        self.show_minimap = saved.show_minimap;
+        scrollbar_module.auto_hide = saved.auto_hide_scroll_bars;
+        self.command_history.clearRetainingCapacity();
+        for (saved.command_history) |name| {
+            const used = commandNamed(name) orelse continue;
+            if (self.command_history.items.len < max_command_history) self.command_history.append(self.allocator, used) catch break;
+        }
+        return kept_all_unsaved_text;
+    }
+
+    /// Opens one of a session's buffers (at the front of the list).
+    fn restoreBuffer(self: *Editor, saved: session.BufferSession) !*OpenBuffer {
+        switch (saved) {
+            .file => |file| {
+                var view = FileBuffer.open(self.allocator, file.path) catch |err| missing: {
+                    // Gone from disk, but with unsaved text: keep that, as a new file.
+                    if (file.unsaved_text_path == null) return err;
+                    break :missing try FileBuffer.initMissing(self.allocator, file.path);
+                };
+                view.last_scroll = file.scroll;
+                const open_buffer = try self.createBuffer(.{ .text = view });
+                const file_buffer = &open_buffer.view.text;
+                if (file.unsaved_text_path) |unsaved_text_path| {
+                    const text = try session.readFile(self.allocator, unsaved_text_path);
+                    defer self.allocator.free(text);
+                    // An edit like any other: it's marked modified, and undo goes back to what's on disk.
+                    try file_buffer.buffer.replace(0, file_buffer.buffer.length(), text);
+                    file_buffer.buffer.undo_log.finishCommand(.other);
+                }
+                file_buffer.last_cursor = @min(file.cursor, file_buffer.buffer.length());
+                return open_buffer;
+            },
+            .directory => |path| return self.createBuffer(.{ .directory = try Dired.open(self.allocator, path, null) }),
+            .status => |path| return self.createBuffer(.{ .status = try StatusView.open(self.allocator, self.io, path, self.code_font, self.code_bold_font) }),
+            .graph => |graph| return self.createBuffer(.{ .graph = try GraphView.initFromSession(self.allocator, graph) }),
+        }
+    }
+
+    /// Builds the pane tree from the session's list, from `next.*` on (see
+    /// `session.Session.panes`). A pane whose buffer wasn't restored shows `fallback`.
+    fn restorePanes(self: *Editor, saved: []const session.PaneSession, next: *usize, restored: []const ?*OpenBuffer, fallback: *OpenBuffer) !*panes.Layout {
+        if (next.* >= saved.len) return error.SessionPanesIncomplete;
+        const entry = saved[next.*];
+        next.* += 1;
+        switch (entry) {
+            .pane => |saved_pane| {
+                var shows = fallback;
+                if (saved_pane.buffer) |number| {
+                    if (number < restored.len) shows = restored[number] orelse fallback;
+                }
+                const pane = try Pane.create(self.allocator, shows, self.code_font);
+                errdefer pane.destroy();
+                if (pane.text_view) |*text_view| if (saved_pane.text_view) |saved_view| text_view.restore(saved_view);
+                return panes.createLeaf(self.allocator, pane);
+            },
+            .split => |saved_split| {
+                const first = try self.restorePanes(saved, next, restored, fallback);
+                errdefer panes.destroy(self.allocator, first);
+                const second = try self.restorePanes(saved, next, restored, fallback);
+                errdefer panes.destroy(self.allocator, second);
+                const node = try self.allocator.create(panes.Layout);
+                node.* = .{ .split = .{
+                    .direction = saved_split.direction,
+                    .ratio = std.math.clamp(saved_split.ratio, 0.05, 0.95),
+                    .first = first,
+                    .second = second,
+                } };
+                return node;
+            },
+        }
+    }
+
+    /// The command called `name` (for M-x's history), from any view's list.
+    fn commandNamed(name: []const u8) ?*const Command {
+        for ([_][]const *const Command{ text_view_commands, dired_commands, diff_commands, status_commands, commit_commands, results_commands, graph_commands }) |list| {
+            for (list) |candidate| {
+                if (std.mem.eql(u8, candidate.name, name)) return candidate;
+            }
+        }
+        return null;
     }
 
     /// C-x b's choice: show that buffer.
@@ -1626,3 +1864,43 @@ pub const Editor = struct {
         renderer.drawText(self.code_font, message, theme.side_padding, area.y, theme.text);
     }
 };
+
+test "every Editor field is saved in a session, or deliberately left out" {
+    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers" }, &.{
+        // Set up again when it starts.
+        "allocator",
+        "io",
+        "code_font",
+        "code_bold_font",
+        "title_font",
+        "minimap_font",
+        "home_path",
+        "grammar_registry",
+        "suggested_grammar",
+        "kill_ring",
+        // Worked out again as it's drawn.
+        "minibuffer_height_in_points",
+        "main_area_height",
+        "seconds_since_last_key_press",
+        // Only for the moment: a drag, a half-typed key sequence, the minibuffer, a
+        // message, things waiting for the end of the frame, a reload under way.
+        "pane_pressed",
+        "dragged_divider",
+        "grammar_installation",
+        "pending_open_from_status",
+        "pending_open_from_commit",
+        "pending_open_from_results",
+        "pending_open_from_dired",
+        "minibuffer",
+        "pending_keys",
+        "pending_key_count",
+        "last_command",
+        "last_line_search_buffer",
+        "last_line_search_length",
+        "message_buffer",
+        "message_length",
+        "should_quit",
+        "reload_build",
+        "reload_session_path",
+    });
+}

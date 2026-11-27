@@ -206,6 +206,19 @@ pub const Index = struct {
         return found;
     }
 
+    /// The function `name` in the file at `file_path` (relative to the root), as a method
+    /// of `type_name` (null: at the file's top level). How a session names a function.
+    pub fn findFunction(self: *const Index, file_path: []const u8, type_name: ?[]const u8, name: []const u8) ?usize {
+        const candidates = self.functions_by_name.get(name) orelse return null;
+        for (candidates.items) |index| {
+            if (!std.mem.eql(u8, self.files.items[self.functions.items[index].file].path, file_path)) continue;
+            const found_type = self.typeNameOf(index);
+            if (found_type == null and type_name == null) return index;
+            if (found_type != null and type_name != null and std.mem.eql(u8, found_type.?, type_name.?)) return index;
+        }
+        return null;
+    }
+
     /// The function containing a position in a file (given by its full path), if any:
     /// the innermost one.
     pub fn functionAt(self: *const Index, full_path: []const u8, line: usize) ?usize {
@@ -793,4 +806,10 @@ test "indexing this project resolves its calls" {
         try std.testing.expectEqualStrings(expected.callee, callee.name);
         if (expected.callee_type) |callee_type| try std.testing.expectEqualStrings(callee_type, index.typeNameOf(call.targets[0]).?);
     }
+
+    // Finding a function by its file, type and name (as a session names it).
+    const replace = index.findFunction("src/editor/buffer.zig", "Buffer", "replace").?;
+    try std.testing.expectEqualStrings("replace", index.functions.items[replace].name);
+    try std.testing.expect(index.findFunction("src/editor/buffer.zig", null, "adjustForEdit") != null);
+    try std.testing.expect(index.findFunction("src/editor/buffer.zig", null, "replace") == null);
 }

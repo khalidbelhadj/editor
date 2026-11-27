@@ -216,3 +216,7 @@ fn findParent(node: *Layout, target: *Pane) ?*Layout {
         },
     }
 }
+
+test "every Pane field is saved in a session, or deliberately left out" {
+    @import("session.zig").expectEveryFieldDecided(Pane, &.{ "shows", "text_view" }, &.{ "allocator", "minimap" });
+}

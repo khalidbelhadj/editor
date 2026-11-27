@@ -13,6 +13,7 @@ pub const layout = @import("layout.zig");
 
 pub const App = platform.App;
 pub const AppOptions = platform.AppOptions;
+pub const WindowFrame = platform.WindowFrame;
 pub const Renderer = draw.Renderer;
 pub const Rect = draw.Rect;
 pub const RectStyle = draw.RectStyle;

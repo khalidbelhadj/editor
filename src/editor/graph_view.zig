@@ -34,6 +34,7 @@ const highlightText = @import("syntax_tree.zig").highlightText;
 const code_line = @import("code_line.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const directory = @import("directory.zig");
+const session = @import("session.zig");
 const code_index = @import("code_index.zig");
 const grammars = @import("grammars.zig");
 const text_view_colors = @import("text_view.zig");
@@ -357,11 +358,8 @@ pub const GraphView = struct {
     /// Indexes the project `directory_path` is in, and starts the graph from a function.
     /// False if there's no project, no grammar, or no function to start from.
     fn loadProject(self: *GraphView, directory_path: []const u8, start: ?StartAt) !bool {
-        const root = findProjectRoot(directory_path) orelse return false;
-        const registry = grammars.active orelse return false;
-        const grammar = registry.forLanguage(.zig) orelse return false;
-        const index = try code_index.Index.build(self.allocator, root, grammar);
-        self.index = index;
+        if (!try self.indexProject(directory_path)) return false;
+        const index = self.index.?;
         const start_function = (if (start) |at| index.functionAt(at.path, at.line) else null) orelse
             index.findTopLevel("main.zig", "main") orelse return false;
         const root_node = try self.nodeForFunction(start_function);
@@ -383,6 +381,112 @@ pub const GraphView = struct {
         self.needs_arranging = true;
         self.fits_on_first_draw = true;
         return true;
+    }
+
+    /// Indexes the project `directory_path` is in. False if there's no project, or no
+    /// Zig grammar to read it with.
+    fn indexProject(self: *GraphView, directory_path: []const u8) !bool {
+        const root = findProjectRoot(directory_path) orelse return false;
+        const registry = grammars.active orelse return false;
+        const grammar = registry.forLanguage(.zig) orelse return false;
+        self.index = try code_index.Index.build(self.allocator, root, grammar);
+        return true;
+    }
+
+    // ---- Sessions (see session.zig) ----
+
+    /// The boxes in the graph, where they are, and the calls followed between them, to
+    /// save in a session. Null for the sample graph (there's nothing to come back to).
+    /// The strings point into the index: save the session before the graph goes.
+    pub fn snapshot(self: *const GraphView, memory: std.mem.Allocator) !?session.GraphSession {
+        const index = self.index orelse return null;
+        // Each box's place in the session's list.
+        const box_numbers = try memory.alloc(?usize, self.nodes.items.len);
+        var boxes: std.ArrayList(session.BoxSession) = .empty;
+        for (self.nodes.items, box_numbers) |node, *box_number| {
+            box_number.* = null;
+            const function_id = node.function_id orelse continue;
+            if (!node.is_visible) continue;
+            const function = index.functions.items[function_id];
+            box_number.* = boxes.items.len;
+            try boxes.append(memory, .{
+                .file = index.files.items[function.file].path,
+                .type_name = index.typeNameOf(function_id),
+                .name = function.name,
+                .x = node.x,
+                .y = node.y,
+                .is_open = node.is_open,
+                .is_root = node.is_root,
+                .custom_width = node.custom_width,
+                .custom_line_count = node.custom_line_count,
+                .code_scroll = node.code_scroll,
+                .code_scroll_x = node.code_scroll_x,
+            });
+        }
+        var followed: std.ArrayList(session.FollowedSession) = .empty;
+        for (self.edges.items) |edge| {
+            if (!edge.is_followed) continue;
+            const from = box_numbers[edge.from] orelse continue;
+            const to = box_numbers[edge.to] orelse continue;
+            try followed.append(memory, .{ .from = from, .to = to, .call = edge.call });
+        }
+        return .{
+            .directory = self.directory_path,
+            .pan_x = self.pan_x,
+            .pan_y = self.pan_y,
+            .zoom = self.zoom,
+            .boxes = boxes.items,
+            .followed = followed.items,
+        };
+    }
+
+    /// The graph a session saved: the project indexed again, and the boxes put back where
+    /// they were (a function that's gone, or been renamed, is left out).
+    pub fn initFromSession(allocator: std.mem.Allocator, saved: session.GraphSession) !GraphView {
+        var self: GraphView = .{ .allocator = allocator, .directory_path = try allocator.dupe(u8, saved.directory) };
+        errdefer self.deinit();
+        if (!try self.indexProject(saved.directory)) return error.NoProjectToGraph;
+        const index = self.index.?;
+        const node_of_box = try allocator.alloc(?usize, saved.boxes.len);
+        defer allocator.free(node_of_box);
+        var any_root = false;
+        for (saved.boxes, node_of_box) |box, *node_index| {
+            node_index.* = null;
+            const function_id = index.findFunction(box.file, box.type_name, box.name) orelse continue;
+            node_index.* = try self.nodeForFunction(function_id);
+            const node = &self.nodes.items[node_index.*.?];
+            node.is_visible = true;
+            node.is_root = box.is_root;
+            node.is_open = box.is_open;
+            node.x = box.x;
+            node.y = box.y;
+            node.custom_width = box.custom_width;
+            node.custom_line_count = box.custom_line_count;
+            node.code_scroll = box.code_scroll;
+            node.code_scroll_x = box.code_scroll_x;
+            any_root = any_root or box.is_root;
+        }
+        // The boxes' calls (their ports), then which of them were followed.
+        for (node_of_box) |node_index| if (node_index) |node| try self.addCallsOf(node);
+        for (saved.followed) |call| {
+            if (call.from >= node_of_box.len or call.to >= node_of_box.len) continue;
+            const from = node_of_box[call.from] orelse continue;
+            const to = node_of_box[call.to] orelse continue;
+            for (self.edges.items) |*edge| {
+                if (edge.from == from and edge.to == to and std.mem.eql(u8, edge.call, call.call)) edge.is_followed = true;
+            }
+        }
+        // Without its starting box (its function's gone), the first box left starts it.
+        if (!any_root) for (node_of_box) |node_index| if (node_index) |node| {
+            self.nodes.items[node].is_root = true;
+            break;
+        };
+        if (self.nodes.items.len == 0) return error.NoFunctionsLeftToGraph;
+        self.pan_x = saved.pan_x;
+        self.pan_y = saved.pan_y;
+        self.zoom = saved.zoom;
+        self.has_placed_view = true;
+        return self;
     }
 
     /// The box for one of the index's functions, made the first time it's asked for: the
@@ -1974,3 +2078,40 @@ const sample_calls = [_]Edge{
     .{ .from = 9, .to = 10, .call = "self.moveGapTo(" },
     .{ .from = 9, .to = 11, .call = "self.ensureGap(" },
 };
+
+test "every GraphView and Node field is saved in a session, or deliberately left out" {
+    session.expectEveryFieldDecided(GraphView, &.{ "nodes", "edges", "directory_path", "pan_x", "pan_y", "zoom", "index" }, &.{
+        // Worked out again: the index's lookup, the arrows' routes, the layout.
+        "allocator",
+        "node_of_function",
+        "waypoints",
+        "is_laid_out",
+        "has_placed_view",
+        "needs_arranging",
+        "fits_on_first_draw",
+        // Only for the moment: a drag, a glide, a popover, the mouse.
+        "press",
+        "pan_goal",
+        "popover",
+        "popover_pending",
+        "seconds_pending",
+        "last_mouse_x",
+        "last_mouse_y",
+    });
+    session.expectEveryFieldDecided(Node, &.{ "function_id", "is_open", "is_visible", "is_root", "custom_width", "custom_line_count", "x", "y", "code_scroll", "code_scroll_x" }, &.{
+        // From the function, in the index.
+        "function",
+        "lines",
+        "kinds",
+        "has_calls",
+        // Worked out again as it's drawn.
+        "code_scrollbar",
+        "code_width",
+        "width",
+        "height",
+        // Only for the moment: selected, or being dragged.
+        "is_selected",
+        "drag_start_x",
+        "drag_start_y",
+    });
+}

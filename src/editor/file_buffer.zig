@@ -42,6 +42,20 @@ pub const FileBuffer = struct {
         };
     }
 
+    /// A file that isn't on disk (any more): empty, but with its path, for unsaved text a
+    /// session put back after the file went.
+    pub fn initMissing(allocator: std.mem.Allocator, file_path: []const u8) !FileBuffer {
+        var buffer = try Buffer.initWithText(allocator, "");
+        errdefer buffer.deinit();
+        buffer.file_path = try allocator.dupe(u8, file_path);
+        return .{
+            .allocator = allocator,
+            .buffer = buffer,
+            .language = syntax.Language.forPath(file_path),
+            .comment_prefix = commentPrefixFor(file_path),
+        };
+    }
+
     pub fn deinit(self: *FileBuffer) void {
         if (self.syntax_tree) |*tree| tree.deinit();
         self.buffer.deinit();
@@ -74,4 +88,12 @@ fn commentPrefixFor(file_path: []const u8) []const u8 {
         }
     }
     return "//";
+}
+
+test "every FileBuffer field is saved in a session, or deliberately left out" {
+    // Its text is saved only when it has unsaved changes (otherwise it's read from disk again).
+    @import("session.zig").expectEveryFieldDecided(FileBuffer, &.{ "buffer", "last_cursor", "last_scroll" }, &.{
+        // Worked out again from its path.
+        "allocator", "language", "comment_prefix", "syntax_tree",
+    });
 }

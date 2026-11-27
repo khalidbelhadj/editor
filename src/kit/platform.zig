@@ -16,6 +16,9 @@ pub const AppOptions = struct {
     title: [*:0]const u8 = "kit",
     width_in_points: i32 = 960,
     height_in_points: i32 = 640,
+    /// Where the window's top-left goes on screen. Null: wherever the system puts it.
+    x_in_points: ?i32 = null,
+    y_in_points: ?i32 = null,
     /// The color the window is cleared to every frame.
     background_color: draw.Color = .{ 0.93, 0.93, 0.95, 1 },
     /// Draw under the title bar so the app can make its own. macOS still draws the
@@ -25,6 +28,9 @@ pub const AppOptions = struct {
     /// use Cmd as a modifier (an Emacs-style editor using it as Meta). Quit via the app instead.
     remove_menu_shortcuts: bool = false,
 };
+
+/// A window's place on screen and its size, in points (see `App.windowFrame`).
+pub const WindowFrame = struct { x: i32 = 0, y: i32 = 0, width: i32 = 0, height: i32 = 0 };
 
 /// What the renderer needs to know about the frame being drawn.
 pub const Frame = struct {
@@ -93,6 +99,9 @@ pub const App = struct {
         const window = c.SDL_CreateWindow(options.title, options.width_in_points, options.height_in_points, window_flags) orelse
             return reportSdlFailure("SDL_CreateWindow");
         errdefer c.SDL_DestroyWindow(window);
+        if (options.x_in_points) |x| if (options.y_in_points) |y| {
+            _ = c.SDL_SetWindowPosition(window, x, y);
+        };
 
         // The NSWindow: macOS's own window object, for the tweaks SDL doesn't offer.
         const ns_window = c.SDL_GetPointerProperty(c.SDL_GetWindowProperties(window), c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null) orelse
@@ -177,6 +186,14 @@ pub const App = struct {
         }
         if (slot.*) |cursor| _ = c.SDL_SetCursor(cursor);
         self.current_pointer = pointer;
+    }
+
+    /// Where the window is on screen, and its size, in points.
+    pub fn windowFrame(self: *const App) WindowFrame {
+        var frame: WindowFrame = .{};
+        _ = c.SDL_GetWindowPosition(self.window, &frame.x, &frame.y);
+        _ = c.SDL_GetWindowSize(self.window, &frame.width, &frame.height);
+        return frame;
     }
 
     /// This frame's key presses and typed characters, in order.

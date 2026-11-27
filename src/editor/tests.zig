@@ -16,4 +16,9 @@ test {
     _ = @import("syntax.zig");
     _ = @import("status_view.zig");
     _ = @import("code_index.zig");
+    _ = @import("session.zig");
+    _ = @import("graph_view.zig");
+    _ = @import("editor.zig");
+    _ = @import("panes.zig");
+    _ = @import("file_buffer.zig");
 }

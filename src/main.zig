@@ -1,23 +1,52 @@
 //! The editor app. Run it with a file or directory to open, or none for the current
 //! directory:  zig build run -- src/main.zig
+//!
+//! M-x reload-editor builds it again, saves what's open, and has this process start the
+//! new build in its place (`--restore <session>`), which opens it all again. See
+//! editor/session.zig.
 
 const std = @import("std");
 const kit = @import("kit");
 const Editor = @import("editor/editor.zig").Editor;
 const theme = @import("editor/theme.zig");
 const keys = @import("editor/keys.zig");
+const session = @import("editor/session.zig");
 
 pub fn main(init: std.process.Init) !void {
+    const reload_session_path = try run(init) orelse return;
+    // M-x reload-editor: this process becomes the new build (it never comes back here).
+    const executable_path = try std.process.executablePathAlloc(init.io, init.gpa);
+    const failure = std.process.replace(init.io, .{ .argv = &.{ executable_path, "--restore", reload_session_path } });
+    std.debug.print("Couldn't restart the editor ({s}). What was open is saved in {s}\n", .{ @errorName(failure), reload_session_path });
+    return failure;
+}
+
+/// Runs the editor until its window closes. Returns the session it saved, if it's
+/// closing to reload (the caller owns the path).
+fn run(init: std.process.Init) !?[]u8 {
+    const allocator = init.gpa;
     var arguments = init.minimal.args.iterate();
     _ = arguments.next(); // the program's own path
-    // Either a file or directory to open, or "--diff old new" to compare two files.
+    // A file or directory to open, "--diff old new" to compare two files, or
+    // "--restore session" to open what a session had open.
     const first_argument = arguments.next();
     const is_diff = if (first_argument) |argument| std.mem.eql(u8, argument, "--diff") else false;
+    const is_restore = if (first_argument) |argument| std.mem.eql(u8, argument, "--restore") else false;
+
+    const restore_path = if (is_restore) arguments.next() orelse return error.RestoreNeedsASessionFile else null;
+    var restoring: ?session.Loaded = if (restore_path) |path| session.load(allocator, path) catch |err| loaded: {
+        std.debug.print("Couldn't read the session {s} ({s}): starting afresh\n", .{ path, @errorName(err) });
+        break :loaded null;
+    } else null;
+    defer if (restoring) |*loaded| loaded.deinit();
+    const window: ?kit.WindowFrame = if (restoring) |loaded| loaded.session.window else null;
 
     var app = try kit.App.init(.{
         .title = "kit",
-        .width_in_points = 1000,
-        .height_in_points = 900,
+        .width_in_points = if (window) |frame| frame.width else 1000,
+        .height_in_points = if (window) |frame| frame.height else 900,
+        .x_in_points = if (window) |frame| frame.x else null,
+        .y_in_points = if (window) |frame| frame.y else null,
         .background_color = theme.background,
         .custom_title_bar = true,
         // Cmd is Meta (see keys.zig), so it needs every Cmd key, including Cmd+W and Cmd+Q.
@@ -43,9 +72,21 @@ pub fn main(init: std.process.Init) !void {
     var editor = if (is_diff) diff: {
         const left_path = arguments.next() orelse return error.DiffNeedsTwoFiles;
         const right_path = arguments.next() orelse return error.DiffNeedsTwoFiles;
-        break :diff try Editor.initDiff(init.gpa, init.io, fonts, left_path, right_path);
-    } else try Editor.init(init.gpa, init.io, fonts, first_argument);
+        break :diff try Editor.initDiff(allocator, init.io, fonts, left_path, right_path);
+    } else try Editor.init(allocator, init.io, fonts, if (is_restore) null else first_argument);
     defer editor.deinit();
 
+    if (restoring) |*loaded| {
+        // Done with once it's open again, unless some unsaved text couldn't be put back.
+        if (editor.restoreSession(loaded.session)) {
+            session.delete(allocator, loaded, restore_path.?);
+        } else {
+            editor.showMessage("Some unsaved changes couldn't be opened again: they're saved next to {s}", .{restore_path.?});
+        }
+    }
+
     try app.run(&editor, Editor.frame);
+    const reload_session_path = editor.reload_session_path;
+    editor.reload_session_path = null;
+    return reload_session_path;
 }
