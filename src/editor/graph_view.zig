@@ -87,7 +87,8 @@ pub const Node = struct {
     /// The widest line of code (set by `sizeNode`).
     code_width: f32 = 0,
     /// A size set by dragging the box's corner: its width, and how many lines of code it
-    /// shows. Null: sized to fit (double-clicking the corner goes back to that).
+    /// shows. Null: the usual size. Double-clicking the corner goes back to the usual
+    /// size, and from there to the whole function (see `toggleFullSize`).
     custom_width: ?f32 = null,
     custom_line_count: ?usize = null,
     /// Where it is on the canvas (set by `layOut`), and its size.
@@ -1377,16 +1378,11 @@ pub const GraphView = struct {
         if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
             self.pan_goal = null;
             self.popover = null;
-            // A box's corner: a drag resizes it; a double-click sizes it to fit again.
+            // A box's corner: a drag resizes it; a double-click goes between the usual
+            // size and the whole function.
             if (self.cornerAt(view, mouse)) |index| {
                 const node = &self.nodes.items[index];
-                if (mouse.click_count == 2) {
-                    node.custom_width = null;
-                    node.custom_line_count = null;
-                    node.code_scroll = @as(f32, @floatFromInt(self.restingFirstLine(index))) * line_height;
-                    self.is_laid_out = false;
-                    return;
-                }
+                if (mouse.click_count == 2) return self.toggleFullSize(index, code_font, title_font);
                 self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .corner = .{ .index = index, .width = node.width, .height = node.height } } };
                 return;
             }
@@ -1487,6 +1483,40 @@ pub const GraphView = struct {
             .corner => {},
         }
         self.press = null;
+    }
+
+    /// Double-clicking a box's corner: a box sized by hand goes back to the usual size; a
+    /// box at the usual size grows to show its whole function, every line at full width
+    /// (opening it, if it's closed).
+    ///
+    ///   usual:  ┌ Buffer.replace ──┐      whole:  ┌ Buffer.replace ─────────────────┐
+    ///           │ pub fn replace(… │              │ pub fn replace(self, start, …) {│
+    ///           │     const remo…  │              │     const removed = try self.r… │
+    ///           └──────────────────┘              │     ...                         │
+    ///                                             │ }                               │
+    ///                                             └─────────────────────────────────┘
+    fn toggleFullSize(self: *GraphView, index: usize, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const node = &self.nodes.items[index];
+        const line_height = code_font.line_height_in_points;
+        const is_usual_size = node.custom_width == null and node.custom_line_count == null;
+        if (is_usual_size or !node.is_open) {
+            // The function and a line either side, all of it.
+            const first = node.function.first_line -| resting_context_lines;
+            const end = @min(node.function.last_line + 1 + resting_context_lines, node.lineCount());
+            var code_width: f32 = 0;
+            for (node.lines.items[first..end]) |line| code_width = @max(code_width, code_font.measureLineWidth(line));
+            const header_width = header_text_left + titleWidth(node.function, code_font, title_font) + side_padding;
+            node.is_open = true;
+            node.custom_width = @ceil(@max(header_width, gutterWidth(node, code_font) + code_width + 2 * side_padding));
+            node.custom_line_count = end - first;
+            node.code_scroll = @as(f32, @floatFromInt(first)) * line_height;
+            node.code_scroll_x = 0;
+        } else {
+            node.custom_width = null;
+            node.custom_line_count = null;
+            node.code_scroll = @as(f32, @floatFromInt(self.restingFirstLine(index))) * line_height;
+        }
+        self.is_laid_out = false;
     }
 
     /// The box whose bottom-right corner is under the mouse, if any (the topmost).
