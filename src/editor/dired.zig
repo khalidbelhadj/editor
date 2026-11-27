@@ -61,6 +61,14 @@ pub const Dired = struct {
         self.selected_index = new_selected_index;
     }
 
+    /// Selects the entry called `name`, if there is one.
+    pub fn selectName(self: *Dired, name: []const u8) void {
+        if (self.listing.indexOfName(name)) |index| {
+            self.selected_index = index;
+            self.selection_moved = true;
+        }
+    }
+
     pub fn selectedEntry(self: *const Dired) ?directory.Entry {
         if (self.listing.entries.len == 0) return null;
         return self.listing.entries[self.selected_index];

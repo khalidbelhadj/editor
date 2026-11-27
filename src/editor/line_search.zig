@@ -29,6 +29,8 @@ pub const LineSearch = struct {
     start_line: usize,
     /// Where the view was scrolled to when the search started, for C-g to go back to.
     start_scroll: f32 = 0,
+    /// The file being searched, to put back as it was afterwards.
+    text_view: ?*@import("text_view.zig").TextView = null,
     /// The file's language, so the listed lines are syntax-coloured like the file.
     language: syntax.Language = .plain,
     /// The search, compiled; null while the input is empty (every line matches) or isn't

@@ -174,6 +174,15 @@ pub const DiffView = struct {
         return self.right.path;
     }
 
+    /// What each side is called, like "fuzzy.zig (HEAD)" and "fuzzy.zig".
+    pub fn leftLabel(self: *const DiffView) []const u8 {
+        return self.left.label;
+    }
+
+    pub fn rightLabel(self: *const DiffView) []const u8 {
+        return self.right.label;
+    }
+
     /// Scrolls to the first change (the top if there's none).
     pub fn showFirstChange(self: *DiffView) void {
         for (self.blocks) |block| {

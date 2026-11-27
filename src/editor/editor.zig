@@ -42,6 +42,7 @@ const CommitView = commit_view_module.CommitView;
 const results_view_module = @import("results_view.zig");
 const ResultsView = results_view_module.ResultsView;
 const Prompt = @import("prompt.zig").Prompt;
+const buffer_list = @import("buffer_list.zig");
 const git = @import("git.zig");
 const minimap = @import("minimap.zig");
 const Buffer = @import("buffer.zig").Buffer;
@@ -52,6 +53,8 @@ pub const commands = struct {
     pub const find_file_in_directory = Command{ .name = "find-file-in-directory", .description = "Pick a directory, then fuzzy-find any file under it", .run = findFileInDirectory };
     pub const keyboard_quit = Command{ .name = "keyboard-quit", .description = "Cancel what's in progress", .run = keyboardQuit };
     pub const quit = Command{ .name = "save-buffers-kill-terminal", .description = "Quit the editor", .run = quit_ };
+    pub const switch_to_buffer = Command{ .name = "switch-to-buffer", .description = "Show another open buffer", .run = switchToBuffer_ };
+    pub const kill_buffer = Command{ .name = "kill-buffer", .description = "Close this buffer", .run = killBuffer };
     pub const project_search = Command{ .name = "project-search", .description = "Search every file in the project for a regex", .run = projectSearch };
     pub const next_result = Command{ .name = "next-error", .description = "Open the next search result", .run = nextResult };
     pub const previous_result = Command{ .name = "previous-error", .description = "Open the previous search result", .run = previousResult };
@@ -67,6 +70,27 @@ pub const commands = struct {
         const available, const keymaps = editor.commandsForMainView();
         const list = try CommandList.init(editor.allocator, available, keymaps, editor.command_history.items);
         try editor.openMinibuffer(.{ .command_list = list });
+    }
+
+    /// C-x b: the open buffers, files first, then everything else.
+    fn switchToBuffer_(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        if (editor.buffers.items.len < 2) return editor.showMessage("No other buffers", .{});
+        try editor.openMinibuffer(.{ .buffer_list = try editor.listBuffers() });
+    }
+
+    /// C-x k: closes the buffer on screen. A file with unsaved changes needs a second
+    /// C-x k, like quitting.
+    fn killBuffer(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        if (editor.mainTextView()) |text_view| {
+            if (text_view.buffer.is_modified and context.previous_command != &kill_buffer) {
+                return editor.showMessage("{s} has unsaved changes: C-x k again to close it anyway", .{directory.lastPathComponent(text_view.path())});
+            }
+        }
+        editor.closeBuffer(0);
     }
 
     /// C-x p s: asks what to search for, in the project around the current directory
@@ -129,12 +153,13 @@ pub const commands = struct {
     }
 
     /// Asks for a second C-x C-c before throwing away unsaved changes.
+    /// Asks for a second C-x C-c while any open file has unsaved changes.
     fn quit_(context: *Context) !void {
         const editor = context.editor;
-        if (editor.mainTextView()) |text_view| {
-            if (text_view.buffer.is_modified and context.previous_command != &quit) {
-                return editor.showMessage("{s} has unsaved changes: C-x C-c again to quit anyway", .{directory.lastPathComponent(text_view.path())});
-            }
+        const unsaved = editor.unsavedFiles();
+        if (unsaved.count > 0 and context.previous_command != &quit) {
+            if (unsaved.count == 1) return editor.showMessage("{s} has unsaved changes: C-x C-c again to quit anyway", .{unsaved.first});
+            return editor.showMessage("{s} and {d} more have unsaved changes: C-x C-c again to quit anyway", .{ unsaved.first, unsaved.count - 1 });
         }
         editor.should_quit = true;
     }
@@ -144,6 +169,8 @@ pub const global_keymap = [_]command.Binding{
     bind("C-x C-f", &commands.find_file),
     bind("C-x p f", &commands.find_file_in_directory),
     bind("C-x g", &commands.git_status),
+    bind("C-x b", &commands.switch_to_buffer),
+    bind("C-x k", &commands.kill_buffer),
     bind("C-x p s", &commands.project_search),
     bind("M-,", &commands.go_back),
     bind("M-g n", &commands.next_result),
@@ -212,7 +239,32 @@ const MainView = union(enum) {
             .results => |*results_view| results_view.deinit(),
         }
     }
+
+    /// The directory this view is in: where C-x C-f starts, and C-x p s searches from.
+    pub fn directoryPath(self: *const MainView) []const u8 {
+        return switch (self.*) {
+            .directory => |*dired| dired.path,
+            .text => |*text_view| directory.parentPath(text_view.path()),
+            .diff => |*diff_view| directory.parentPath(diff_view.rightPath()),
+            .status => |*status_view| status_view.root(),
+            .commit => |*commit_view| commit_view.root,
+            .results => |*results_view| results_view.directory(),
+        };
+    }
 };
+
+/// One open buffer: a view of something (a file, a directory, the git status, a commit,
+/// a diff, search results), kept open while you switch between them. Allocated, so it
+/// stays at the same address and anything can point into it.
+pub const OpenBuffer = struct {
+    view: MainView,
+};
+
+fn copyInto(buffer: []u8, text: []const u8) []const u8 {
+    const length = @min(buffer.len, text.len);
+    @memcpy(buffer[0..length], text[0..length]);
+    return buffer[0..length];
+}
 
 /// The fonts the editor draws with.
 pub const Fonts = struct {
@@ -242,12 +294,11 @@ pub const Editor = struct {
     /// Shown as "~" in paths. Empty if $HOME isn't set.
     home_path: []const u8,
 
-    main_view: MainView,
-    /// Views to go back to with q, most recent last: say the git status, then a commit
-    /// opened from it, while one of the commit's diffs is showing.
-    previous_views: std.ArrayList(MainView) = .empty,
+    /// Every open buffer, most recently shown first: the first is the one on screen.
+    /// Opening something you already have open shows its buffer again, as you left it.
+    buffers: std.ArrayList(*OpenBuffer) = .empty,
     /// A double click in the git status or a commit asking to open something, opened at
-    /// the end of the frame (opening replaces the view being drawn).
+    /// the end of the frame (after the view being drawn is done with).
     pending_open_from_status: ?status_view_module.OpenRequest = null,
     pending_open_from_commit: ?usize = null,
     pending_open_from_results: ?results_view_module.ResultId = null,
@@ -302,8 +353,10 @@ pub const Editor = struct {
         return initShowing(allocator, io, fonts, .{ .diff = try DiffView.open(allocator, absolute_left, absolute_right, fonts.code) });
     }
 
-    fn initShowing(allocator: std.mem.Allocator, io: std.Io, fonts: Fonts, main_view: MainView) Editor {
-        return .{
+    fn initShowing(allocator: std.mem.Allocator, io: std.Io, fonts: Fonts, first_view: MainView) !Editor {
+        var view = first_view;
+        errdefer view.deinit();
+        var editor: Editor = .{
             .allocator = allocator,
             .io = io,
             .code_font = fonts.code,
@@ -311,17 +364,20 @@ pub const Editor = struct {
             .title_font = fonts.title,
             .minimap_font = fonts.minimap,
             .home_path = if (c.getenv("HOME")) |home| std.mem.span(home) else "",
-            .main_view = main_view,
             .minibuffer_height_in_points = fonts.code.line_height_in_points,
             .kill_ring = .{ .allocator = allocator },
         };
+        try editor.addBuffer(view);
+        return editor;
     }
 
     pub fn deinit(self: *Editor) void {
         if (self.minibuffer) |*minibuffer| minibuffer.deinit();
-        self.main_view.deinit();
-        self.forgetPreviousViews();
-        self.previous_views.deinit(self.allocator);
+        for (self.buffers.items) |open_buffer| {
+            open_buffer.view.deinit();
+            self.allocator.destroy(open_buffer);
+        }
+        self.buffers.deinit(self.allocator);
         self.kill_ring.deinit();
         self.command_history.deinit(self.allocator);
     }
@@ -460,7 +516,7 @@ pub const Editor = struct {
     /// The minibuffer while it's open, otherwise the main view.
     fn focus(self: *const Editor) Focus {
         if (self.minibuffer != null) return .{ .keymap = &minibuffer_module.keymap, .self_insert = &minibuffer_module.commands.self_insert };
-        return switch (self.main_view) {
+        return switch (self.shownView().*) {
             .text => .{ .keymap = &text_view_module.keymap, .self_insert = &text_view_module.commands.self_insert },
             .directory => .{ .keymap = &dired_module.keymap, .self_insert = null },
             .diff => .{ .keymap = &diff_view_module.keymap, .self_insert = null },
@@ -472,7 +528,7 @@ pub const Editor = struct {
 
     /// The commands M-x offers for the main view, and the keymaps that bind them.
     fn commandsForMainView(self: *const Editor) struct { []const *const Command, []const []const command.Binding } {
-        return switch (self.main_view) {
+        return switch (self.shownView().*) {
             .text => .{ text_view_commands, &text_view_keymaps },
             .directory => .{ dired_commands, &dired_keymaps },
             .diff => .{ diff_commands, &diff_keymaps },
@@ -503,27 +559,27 @@ pub const Editor = struct {
 
     /// The file in the main view, if it's showing one (even while the minibuffer is open).
     pub fn mainTextView(self: *Editor) ?*TextView {
-        return if (self.main_view == .text) &self.main_view.text else null;
+        return if (self.shownView().* == .text) &self.shownView().*.text else null;
     }
 
     pub fn focusedDiff(self: *Editor) ?*DiffView {
-        return if (self.main_view == .diff) &self.main_view.diff else null;
+        return if (self.shownView().* == .diff) &self.shownView().*.diff else null;
     }
 
     pub fn focusedStatus(self: *Editor) ?*StatusView {
-        return if (self.main_view == .status) &self.main_view.status else null;
+        return if (self.shownView().* == .status) &self.shownView().*.status else null;
     }
 
     pub fn focusedCommit(self: *Editor) ?*CommitView {
-        return if (self.main_view == .commit) &self.main_view.commit else null;
+        return if (self.shownView().* == .commit) &self.shownView().*.commit else null;
     }
 
     pub fn focusedResults(self: *Editor) ?*ResultsView {
-        return if (self.main_view == .results) &self.main_view.results else null;
+        return if (self.shownView().* == .results) &self.shownView().*.results else null;
     }
 
     pub fn focusedDired(self: *Editor) ?*Dired {
-        return if (self.main_view == .directory) &self.main_view.directory else null;
+        return if (self.shownView().* == .directory) &self.shownView().*.directory else null;
     }
 
     pub fn openMinibuffer(self: *Editor, source: minibuffer_module.Source) !void {
@@ -537,72 +593,188 @@ pub const Editor = struct {
         self.minibuffer = new_minibuffer;
     }
 
-    /// Shows a file or directory in the main view. The new view is opened before the old
-    /// one is closed, so `path` may point into the old view, and a failure changes nothing.
-    /// Refuses (with a message) while the open file has unsaved changes, since there's only
-    /// one buffer for now and switching would lose them.
+    // ---- Buffers ----
+
+    /// The view on screen: the most recently shown buffer's.
+    pub fn shownView(self: *const Editor) *MainView {
+        return &self.buffers.items[0].view;
+    }
+
+    /// Adds a buffer for `view` and shows it. Takes ownership of `view`, even on failure.
+    fn addBuffer(self: *Editor, view: MainView) !void {
+        var owned_view = view;
+        errdefer owned_view.deinit();
+        const open_buffer = try self.allocator.create(OpenBuffer);
+        errdefer self.allocator.destroy(open_buffer);
+        open_buffer.* = .{ .view = owned_view };
+        try self.buffers.insert(self.allocator, 0, open_buffer);
+        if (view == .text) self.closeOldFiles();
+    }
+
+    /// Shows the buffer at `index` (moving it to the front). The git status is read again
+    /// whenever it's shown, so it's never out of date.
+    fn showBuffer(self: *Editor, index: usize) void {
+        const open_buffer = self.buffers.orderedRemove(index);
+        self.buffers.insert(self.allocator, 0, open_buffer) catch unreachable; // it had room
+        if (open_buffer.view == .status) open_buffer.view.status.refresh() catch {};
+    }
+
+    /// Closes the buffer at `index`. If it was the only one, shows the directory it was in.
+    fn closeBuffer(self: *Editor, index: usize) void {
+        var fallback_buffer: [1024]u8 = undefined;
+        const fallback = copyInto(&fallback_buffer, self.buffers.items[index].view.directoryPath());
+        const open_buffer = self.buffers.orderedRemove(index);
+        open_buffer.view.deinit();
+        self.allocator.destroy(open_buffer);
+        if (self.buffers.items.len == 0) {
+            const dired = Dired.open(self.allocator, fallback, null) catch Dired.open(self.allocator, "/", null) catch @panic("can't open any directory");
+            self.addBuffer(.{ .directory = dired }) catch @panic("out of memory");
+        } else if (index == 0 and self.buffers.items[0].view == .status) {
+            self.buffers.items[0].view.status.refresh() catch {};
+        }
+    }
+
+    /// The buffer showing `view_kind` for which `matches` says yes, if one's open.
+    fn findBuffer(self: *const Editor, context: anytype, comptime matches: fn (@TypeOf(context), *const MainView) bool) ?usize {
+        for (self.buffers.items, 0..) |open_buffer, index| {
+            if (matches(context, &open_buffer.view)) return index;
+        }
+        return null;
+    }
+
+    /// Shows the buffer `matches` finds, if there is one. Returns whether it did.
+    fn showExisting(self: *Editor, context: anytype, comptime matches: fn (@TypeOf(context), *const MainView) bool) bool {
+        const index = self.findBuffer(context, matches) orelse return false;
+        self.showBuffer(index);
+        return true;
+    }
+
+    /// Unmodified files past this many are closed, least recently shown first (reopening
+    /// one just reads it again). Files with unsaved changes are never closed this way.
+    const max_open_files = 20;
+
+    fn closeOldFiles(self: *Editor) void {
+        var file_count: usize = 0;
+        for (self.buffers.items) |open_buffer| {
+            if (open_buffer.view == .text) file_count += 1;
+        }
+        var index = self.buffers.items.len;
+        while (file_count > max_open_files and index > 1) {
+            index -= 1;
+            const view = &self.buffers.items[index].view;
+            if (view.* != .text or view.text.buffer.is_modified) continue;
+            self.closeBuffer(index);
+            file_count -= 1;
+        }
+    }
+
+    /// Shows a file or directory: its buffer if it's open, otherwise a new one. `path`
+    /// may point into a buffer: a new one is opened before anything else changes.
     pub fn openPath(self: *Editor, path: []const u8, name_to_select: ?[]const u8) !void {
-        if (self.mainTextView()) |text_view| {
-            if (text_view.buffer.is_modified) {
-                self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
-                return error.UnsavedChanges;
+        if (directory.isDirectory(path)) {
+            if (self.showExisting(path, isDirectoryAt)) {
+                if (name_to_select) |name| self.shownView().directory.selectName(name);
+                return;
             }
+            return self.addBuffer(.{ .directory = try Dired.open(self.allocator, path, name_to_select) });
         }
-        const new_view = try openMainView(self.allocator, path, name_to_select, self.code_font);
-        self.main_view.deinit();
-        self.main_view = new_view;
-        self.forgetPreviousViews();
+        if (self.showExisting(path, isFileAt)) return;
+        var text_view = try TextView.open(self.allocator, path, self.code_font);
+        text_view.visible_height_in_points = self.main_area_height;
+        try self.addBuffer(.{ .text = text_view });
     }
 
-    fn forgetPreviousViews(self: *Editor) void {
-        for (self.previous_views.items) |*view| view.deinit();
-        self.previous_views.clearRetainingCapacity();
+    fn isFileAt(path: []const u8, view: *const MainView) bool {
+        return view.* == .text and std.mem.eql(u8, view.text.path(), path);
     }
 
-    /// Shows `new_view`, keeping the current one for q to come back to.
-    fn showKeepingCurrent(self: *Editor, new_view: MainView) !void {
-        try self.previous_views.append(self.allocator, self.main_view); // moved, not copied
-        self.main_view = new_view;
+    fn isDirectoryAt(path: []const u8, view: *const MainView) bool {
+        return view.* == .directory and std.mem.eql(u8, view.directory.path, path);
     }
 
-    /// q (or M-,): back to the view before this one (a refreshed git status, a commit,
-    /// search results). Refuses to leave a file with unsaved changes, which would lose them.
+    /// q (or M-,): back to the buffer shown before this one. This one goes to the back of
+    /// the list (it stays open), except search results, which q closes: a new search
+    /// replaces them anyway.
     pub fn goBack(self: *Editor) void {
-        if (self.previous_views.items.len == 0) return;
-        if (self.mainTextView()) |text_view| {
-            if (text_view.buffer.is_modified) {
-                return self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
+        if (self.minibuffer != null or self.buffers.items.len < 2) return;
+        if (self.shownView().* == .results) return self.closeBuffer(0);
+        const shown = self.buffers.orderedRemove(0);
+        self.buffers.append(self.allocator, shown) catch unreachable; // it had room
+        if (self.buffers.items[0].view == .status) self.buffers.items[0].view.status.refresh() catch {};
+    }
+
+    /// C-x b's choice: show that buffer.
+    pub fn switchToBuffer(self: *Editor, target: *const anyopaque) void {
+        for (self.buffers.items, 0..) |open_buffer, index| {
+            if (@as(*const anyopaque, open_buffer) == target) return self.showBuffer(index);
+        }
+    }
+
+    /// The buffers for C-x b, apart from the one on screen: files first, then the rest,
+    /// each group most recently shown first.
+    fn listBuffers(self: *Editor) !buffer_list.BufferList {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer arena.deinit();
+        const memory = arena.allocator();
+        var entries: std.ArrayList(buffer_list.Entry) = .empty;
+        for ([_]bool{ true, false }) |files_pass| {
+            for (self.buffers.items[1..]) |open_buffer| {
+                const view = &open_buffer.view;
+                if ((view.* == .text) != files_pass) continue;
+                var path_buffer: [1024]u8 = undefined;
+                const detail = try memory.dupe(u8, directory.formatPathForDisplay(&path_buffer, view.directoryPath(), self.home_path, true));
+                const name = switch (view.*) {
+                    .text => |*text_view| try memory.dupe(u8, directory.lastPathComponent(text_view.path())),
+                    .directory => |*dired| try std.fmt.allocPrint(memory, "{s}/", .{directory.lastPathComponent(dired.path)}),
+                    .status => |*status_view| try std.fmt.allocPrint(memory, "status {s}", .{directory.lastPathComponent(status_view.root())}),
+                    .commit => |*commit_view| try std.fmt.allocPrint(memory, "commit {s} {s}", .{ commit_view.details.short_hash, firstLine(commit_view.details.message) }),
+                    .diff => |*diff_view| try std.fmt.allocPrint(memory, "diff {s}", .{diff_view.rightLabel()}),
+                    .results => |*results_view| try std.fmt.allocPrint(memory, "search {s}", .{results_view.query()}),
+                };
+                try entries.append(memory, .{ .buffer = open_buffer, .name = name, .detail = detail, .is_file = files_pass });
             }
         }
-        var previous = self.previous_views.pop().?;
-        if (previous == .status) previous.status.refresh() catch {};
-        self.main_view.deinit();
-        self.main_view = previous;
+        const entry_slice = entries.items;
+        // The arena is moved in last, after everything is allocated from it.
+        return buffer_list.BufferList.init(self.allocator, arena, entry_slice);
+    }
+
+    fn firstLine(text: []const u8) []const u8 {
+        return text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
+    }
+
+    /// The files with unsaved changes: how many, and the first one's name.
+    fn unsavedFiles(self: *const Editor) struct { count: usize, first: []const u8 } {
+        var count: usize = 0;
+        var first: []const u8 = "";
+        for (self.buffers.items) |open_buffer| {
+            if (open_buffer.view != .text or !open_buffer.view.text.buffer.is_modified) continue;
+            if (count == 0) first = directory.lastPathComponent(open_buffer.view.text.path());
+            count += 1;
+        }
+        return .{ .count = count, .first = first };
     }
 
     // ---- Git ----
 
-    /// C-x g: shows the git status of the repository around the current directory
-    /// (the one kept from before a commit or diff, refreshed, if there is one).
+    /// C-x g: the git status of the repository around the current directory. There's one
+    /// buffer per repository, read again each time it's shown.
     pub fn openStatus(self: *Editor) !void {
-        if (self.mainTextView()) |text_view| {
-            if (text_view.buffer.is_modified) {
-                return self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
-            }
-        }
-        if (self.main_view == .status) return self.main_view.status.refresh();
-        const kept_status = self.previous_views.items.len > 0 and self.previous_views.items[0] == .status;
-        var view = if (kept_status) kept: {
-            const status = self.previous_views.orderedRemove(0).status;
-            self.forgetPreviousViews(); // anything opened from it
-            break :kept status;
-        } else StatusView.open(self.allocator, self.io, self.currentDirectory(), self.code_font, self.code_bold_font) catch |err| switch (err) {
+        if (self.shownView().* == .status) return self.shownView().status.refresh();
+        var view = StatusView.open(self.allocator, self.io, self.currentDirectory(), self.code_font, self.code_bold_font) catch |err| switch (err) {
             error.GitFailed => return self.showMessage("Not inside a git repository", .{}),
             else => return err,
         };
-        view.refresh() catch {};
-        self.main_view.deinit();
-        self.main_view = .{ .status = view };
+        // Already open for this repository: show that one (refreshed) instead.
+        if (self.findBuffer(view.root(), isStatusOf)) |index| {
+            view.deinit();
+            return self.showBuffer(index);
+        }
+        try self.addBuffer(.{ .status = view });
+    }
+
+    fn isStatusOf(root: []const u8, view: *const MainView) bool {
+        return view.* == .status and std.mem.eql(u8, view.status.root(), root);
     }
 
     /// RET in the git status: a file's diff, or a commit.
@@ -611,12 +783,31 @@ pub const Editor = struct {
         try self.openDiffFromStatus(request);
     }
 
-    /// A commit from the git status's "Recent commits". The status is kept, for q.
+    /// A commit from the git status's "Recent commits": its buffer if it's open.
     fn openCommit(self: *Editor, index: usize) !void {
         const status_view = self.focusedStatus() orelse return;
-        var commit_view = try CommitView.open(self.allocator, self.io, status_view.root(), status_view.commit(index).hash, self.code_font, self.code_bold_font);
-        errdefer commit_view.deinit();
-        try self.showKeepingCurrent(.{ .commit = commit_view });
+        const hash = status_view.commit(index).hash;
+        if (self.showExisting(hash, isCommit)) return;
+        try self.addBuffer(.{ .commit = try CommitView.open(self.allocator, self.io, status_view.root(), hash, self.code_font, self.code_bold_font) });
+    }
+
+    fn isCommit(hash: []const u8, view: *const MainView) bool {
+        return view.* == .commit and std.mem.eql(u8, view.commit.details.hash, hash);
+    }
+
+    /// Shows a diff in a buffer of its own. One already open for the same two versions of
+    /// the same file is replaced (the file may have changed since).
+    fn addDiffBuffer(self: *Editor, diff_view: DiffView) !void {
+        var owned = diff_view;
+        if (self.findBuffer(&owned, isSameDiff)) |index| self.closeBuffer(index);
+        try self.addBuffer(.{ .diff = owned });
+    }
+
+    fn isSameDiff(diff_view: *const DiffView, view: *const MainView) bool {
+        if (view.* != .diff) return false;
+        const other = &view.diff;
+        return std.mem.eql(u8, other.leftLabel(), diff_view.leftLabel()) and std.mem.eql(u8, other.rightLabel(), diff_view.rightLabel()) and
+            std.mem.eql(u8, other.rightPath(), diff_view.rightPath());
     }
 
     /// RET on a file in a commit: the file before the commit and after it, side by side,
@@ -650,9 +841,8 @@ pub const Editor = struct {
             .{ .text = after_text, .path = absolute_path, .label = after_label },
             self.code_font,
         );
-        errdefer diff_view.deinit();
         diff_view.showFirstChange();
-        try self.showKeepingCurrent(.{ .diff = diff_view });
+        try self.addDiffBuffer(diff_view);
     }
 
     /// RET on a file in the git status: its full diff, side by side, scrolled to `line`.
@@ -696,19 +886,22 @@ pub const Editor = struct {
             .{ .text = right_text, .path = absolute_path, .label = right_label },
             self.code_font,
         );
-        errdefer diff_view.deinit();
         diff_view.showRightLine(request.line);
-        try self.showKeepingCurrent(.{ .diff = diff_view });
+        try self.addDiffBuffer(diff_view);
     }
 
     // ---- Project search ----
 
     /// Runs a search (of every file under the directory, or just `only_file` in it) and
-    /// shows its results, keeping the current view for q to come back to.
+    /// shows its results. There's one results buffer: a new search replaces it.
     pub fn openProjectSearch(self: *Editor, directory_to_search: []const u8, query: []const u8, only_file: ?[]const u8) !void {
-        var results_view = try ResultsView.open(self.allocator, self.io, directory_to_search, query, only_file, self.code_font, self.code_bold_font);
-        errdefer results_view.deinit();
-        try self.showKeepingCurrent(.{ .results = results_view });
+        const results_view = try ResultsView.open(self.allocator, self.io, directory_to_search, query, only_file, self.code_font, self.code_bold_font);
+        if (self.findBuffer({}, isResults)) |index| self.closeBuffer(index);
+        try self.addBuffer(.{ .results = results_view });
+    }
+
+    fn isResults(_: void, view: *const MainView) bool {
+        return view.* == .results;
     }
 
     /// Like `openProjectSearch`, but explains what went wrong instead of failing. Returns
@@ -726,42 +919,32 @@ pub const Editor = struct {
     }
 
     /// M-g n / M-g p (Emacs's next-error): the next or previous search result, opened,
-    /// from the results or from a file opened from them, without going back to the list.
+    /// from anywhere (the results buffer stays open while you visit the files).
     pub fn stepSearchResult(self: *Editor, direction: enum { next, previous }) !void {
-        const results_view = if (self.focusedResults()) |focused| focused else stacked: {
-            const top = if (self.previous_views.items.len > 0) &self.previous_views.items[self.previous_views.items.len - 1] else null;
-            if (top == null or top.?.* != .results) return self.showMessage("No search results to step through", .{});
-            break :stacked &top.?.results;
-        };
+        if (self.minibuffer != null) return;
+        const index = self.findBuffer({}, isResults) orelse return self.showMessage("No search results to step through", .{});
+        const results_view = &self.buffers.items[index].view.results;
         const moved = switch (direction) {
             .next => results_view.selectNeighbour(.next),
             .previous => results_view.selectNeighbour(.previous),
         };
         if (!moved) return self.showMessage("No more matches", .{});
-        // From a file: close it (back to the results), then open the new match.
-        if (self.main_view != .results) {
-            if (self.mainTextView()) |text_view| if (text_view.buffer.is_modified) {
-                return self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
-            };
-            self.goBack();
-        }
-        try self.openSearchResult(self.main_view.results.selectedResult() orelse return);
+        try self.openSearchResult(results_view, results_view.selectedResult() orelse return);
     }
 
-    /// RET on a match: its file, with the cursor on the match. M-, comes back.
-    pub fn openSearchResult(self: *Editor, id: results_view_module.ResultId) !void {
-        const results_view = self.focusedResults() orelse return;
+    /// RET on a match: its file (its buffer, if it's open), with the cursor on the match.
+    /// M-, comes back to the results.
+    pub fn openSearchResult(self: *Editor, results_view: *ResultsView, id: results_view_module.ResultId) !void {
         const result_file = results_view.file(id.file_index);
         const line = result_file.lines[id.line_index];
         const path = try directory.joinPath(self.allocator, results_view.directory(), result_file.path);
         defer self.allocator.free(path);
-        var text_view = try TextView.open(self.allocator, path, self.code_font);
-        errdefer text_view.deinit();
+        try self.openPath(path, null);
+        const text_view = self.mainTextView() orelse return;
         text_view.visible_height_in_points = self.main_area_height;
         text_view.goToLine(line.number);
         const column = if (line.matches.len > 0) line.matches[0].start else 0;
         text_view.setCursor(@min(text_view.cursor() + column, text_view.buffer.lineEnd(line.number -| 1)));
-        try self.showKeepingCurrent(.{ .text = text_view });
     }
 
     /// `git show <spec>`: a file as it is in a commit or staged. Empty if it isn't there
@@ -806,8 +989,9 @@ pub const Editor = struct {
             @memcpy(self.last_line_search_buffer[0..length], typed[0..length]);
             self.last_line_search_length = length;
         }
-        const text_view = self.mainTextView() orelse return;
+        // The file it was searching (still open: it's a buffer).
         const search = &minibuffer.source.line_search;
+        const text_view = search.text_view orelse return;
         text_view.search_preview = null;
         text_view.setCursor(search.start_position);
         text_view.scroll.target_offset_in_points = search.start_scroll;
@@ -837,14 +1021,7 @@ pub const Editor = struct {
 
     /// Where C-x C-f starts: the directory being shown, or the open file's directory.
     pub fn currentDirectory(self: *const Editor) []const u8 {
-        return switch (self.main_view) {
-            .directory => |dired| dired.path,
-            .text => |text_view| directory.parentPath(text_view.path()),
-            .diff => |diff_view| directory.parentPath(diff_view.rightPath()),
-            .status => |status_view| status_view.root(),
-            .commit => |commit_view| commit_view.root,
-            .results => |results_view| results_view.directory(),
-        };
+        return self.shownView().directoryPath();
     }
 
     pub fn showMessage(self: *Editor, comptime format: []const u8, arguments: anytype) void {
@@ -877,7 +1054,7 @@ pub const Editor = struct {
         const main_area: kit.Rect = .{ .x = 0, .y = title_bar_height, .width = window_width, .height = modeline.y - title_bar_height };
         self.main_area_height = main_area.height;
 
-        switch (self.main_view) {
+        switch (self.shownView().*) {
             // While the minibuffer has focus, the text cursor is an outline, like Emacs.
             .text => |*text_view| {
                 // The minimap lies over the right edge, in place of the scrollbar, when
@@ -947,7 +1124,7 @@ pub const Editor = struct {
         if (self.pending_open_from_results) |id| {
             self.pending_open_from_results = null;
             self.afterClick();
-            self.openSearchResult(id) catch |err| self.showError(err);
+            if (self.focusedResults()) |results_view| self.openSearchResult(results_view, id) catch |err| self.showError(err);
         }
         if (self.pending_open_from_commit) |file_index| {
             self.pending_open_from_commit = null;
@@ -985,7 +1162,7 @@ pub const Editor = struct {
     fn drawTitleBar(self: *const Editor, renderer: *kit.Renderer, window_width: f32, title_bar_height: f32, buttons_right_edge: f32) void {
         renderer.drawRect(.{ .x = 0, .y = 0, .width = window_width, .height = title_bar_height }, .{ .fill_color = theme.background });
         var path_buffer: [1024]u8 = undefined;
-        const full_title = switch (self.main_view) {
+        const full_title = switch (self.shownView().*) {
             .text => |text_view| directory.formatPathForDisplay(&path_buffer, text_view.path(), self.home_path, false),
             .directory => |dired| directory.formatPathForDisplay(&path_buffer, dired.path, self.home_path, true),
             // "old.zig  vs  new.zig", or just the path for two versions of one file.
@@ -1011,7 +1188,7 @@ pub const Editor = struct {
     fn drawModeline(self: *const Editor, renderer: *kit.Renderer, modeline: kit.Rect) void {
         renderer.drawRect(modeline, .{ .fill_color = theme.modeline_background });
         var name_buffer: [512]u8 = undefined;
-        const status, const name = switch (self.main_view) {
+        const status, const name = switch (self.shownView().*) {
             .text => |text_view| .{ if (text_view.buffer.is_modified) "**" else "--", directory.lastPathComponent(text_view.path()) },
             .diff => |diff_view| .{ "%%", directory.lastPathComponent(diff_view.rightPath()) },
             .status => |status_view| .{ "%%", directory.lastPathComponent(status_view.root()) },

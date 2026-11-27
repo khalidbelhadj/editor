@@ -13,5 +13,6 @@ test {
     _ = @import("pattern.zig");
     _ = @import("line_search.zig");
     _ = @import("project_search.zig");
+    _ = @import("buffer_list.zig");
     _ = @import("status_view.zig");
 }

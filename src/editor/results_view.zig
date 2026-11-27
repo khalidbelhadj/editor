@@ -289,7 +289,7 @@ pub const commands = struct {
 
     fn visitMatch(context: *Context) !void {
         const view = resultsView(context) orelse return;
-        try context.editor.openSearchResult(view.selectedResult() orelse return);
+        try context.editor.openSearchResult(view, view.selectedResult() orelse return);
     }
 
     fn refreshResults(context: *Context) !void {
