@@ -154,8 +154,10 @@ const Popover = struct {
     anchor: PopoverAnchor,
     /// The box whose code it shows.
     shows: usize,
-    /// How far its code is scrolled, in points.
+    /// How far its code is scrolled, in points, down and sideways; and the sideways bar.
     scroll: f32,
+    scroll_x: f32 = 0,
+    scrollbar: Scrollbar = .{ .axis = .horizontal },
     /// How long the mouse has been away from it (it closes after a moment).
     seconds_away: f32 = 0,
 };
@@ -164,6 +166,8 @@ const Popover = struct {
 /// be away before the popover closes (time to cross the gap into it).
 const popover_open_delay = 0.5;
 const popover_close_delay = 0.2;
+/// How far (in points) the mouse can drift in a frame and still count as resting.
+const rest_tolerance = 1;
 /// The gap between a box and its popover, the widest it gets, and the most lines it shows.
 const popover_gap = 10;
 const popover_max_width = 520;
@@ -301,6 +305,10 @@ pub const GraphView = struct {
     popover: ?Popover = null,
     popover_pending: ?PopoverAnchor = null,
     seconds_pending: f32 = 0,
+    /// Where the mouse was last frame: the wait starts over whenever it moves, so a
+    /// popover only opens once the mouse rests (not while it passes over).
+    last_mouse_x: f32 = 0,
+    last_mouse_y: f32 = 0,
 
     /// The graph for M-x graph-view: this project's own code, from `main` down, when it's
     /// opened from inside the project (see `project_functions`); otherwise a small sample.
@@ -949,7 +957,10 @@ pub const GraphView = struct {
             self.popover_pending = null;
             return;
         };
-        if (self.popover_pending == null or !self.popover_pending.?.eql(anchor)) {
+        const mouse_moved = @abs(mouse.x_in_points - self.last_mouse_x) + @abs(mouse.y_in_points - self.last_mouse_y) > rest_tolerance;
+        self.last_mouse_x = mouse.x_in_points;
+        self.last_mouse_y = mouse.y_in_points;
+        if (self.popover_pending == null or !self.popover_pending.?.eql(anchor) or mouse_moved) {
             self.popover_pending = anchor;
             self.seconds_pending = 0;
         }
@@ -989,8 +1000,7 @@ pub const GraphView = struct {
     fn popoverRect(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, popover: Popover) kit.Rect {
         const node = &self.nodes.items[popover.anchor.node];
         const target = &self.nodes.items[popover.shows];
-        var code_width: f32 = 0;
-        for (target.lines.items) |line| code_width = @max(code_width, code_font.measureLineWidth(line));
+        const code_width = codeWidthOf(target, code_font);
         var header_width = code_font.measureLineWidth(target.function.name) + 4 * code_font.measureLineWidth(" ") + title_font.measureLineWidth(target.function.file);
         if (target.function.type_name) |type_name| header_width += code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".");
         const width = std.math.clamp(@max(gutterWidth(target, code_font) + code_width, header_width) + 2 * side_padding, popover_min_width, popover_max_width);
@@ -1010,6 +1020,15 @@ pub const GraphView = struct {
         const x = if (fits_right) right_of_box else view.x(node.x) - popover_gap - width;
         const y = std.math.clamp(anchor_y, view.area.y, @max(view.area.y, view.area.y + view.area.height - height));
         return .{ .x = @round(x), .y = @round(y), .width = width, .height = height };
+    }
+
+    /// How far a popover's code can scroll sideways: the widest line, less the room for it.
+    fn popoverMaxScrollX(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font) f32 {
+        const popover = self.popover orelse return 0;
+        const target = &self.nodes.items[popover.shows];
+        const rect = self.popoverRect(view, code_font, title_font, popover);
+        const text_width = rect.width - 2 * side_padding - gutterWidth(target, code_font);
+        return @max(0, codeWidthOf(target, code_font) - text_width);
     }
 
     fn firstEdgeOfPort(self: *const GraphView, node_index: usize, port: ?usize) ?usize {
@@ -1056,7 +1075,7 @@ pub const GraphView = struct {
 
     /// The popover: the header ("Type.name" and the file), then the code, the function in
     /// colour and the lines around it greyed out, scrolled by the wheel.
-    fn drawPopover(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn drawPopover(self: *GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font) void {
         const popover = self.popover orelse return;
         const rect = self.popoverRect(view, code_font, title_font, popover);
         const target = &self.nodes.items[popover.shows];
@@ -1089,6 +1108,8 @@ pub const GraphView = struct {
         const digit_width = code_font.measureLineWidth("0");
         const first_line: usize = @intFromFloat(@max(0, popover.scroll / line_height));
         const last_line = @min(target.lineCount(), first_line + popover_max_lines + 1);
+        // The call marks and line numbers stay put; the code scrolls sideways under its
+        // own clip, right of the numbers.
         for (first_line..last_line) |line| {
             const y = code.y + @as(f32, @floatFromInt(line)) * line_height - popover.scroll;
             if (self.callFrom(popover.shows, line) != null) {
@@ -1098,8 +1119,14 @@ pub const GraphView = struct {
             const number = std.fmt.bufPrint(&number_buffer, "{d}", .{target.function.first_line_number + line}) catch "";
             const number_right = rect.x + side_padding + gutter - line_number_gap_columns * digit_width;
             renderer.drawText(code_font, number, number_right - code_font.measureLineWidth(number), y, theme.line_number);
+        }
+        const text_left = rect.x + side_padding + gutter;
+        const text_area: kit.Rect = .{ .x = text_left, .y = code.y, .width = code.x + code.width - text_left, .height = code.height };
+        renderer.setClip(intersect(text_area, view.area));
+        for (first_line..last_line) |line| {
+            const y = code.y + @as(f32, @floatFromInt(line)) * line_height - popover.scroll;
             const text = target.lines.items[line];
-            const text_x = rect.x + side_padding + gutter;
+            const text_x = text_left - popover.scroll_x;
             const is_in_function = line >= target.function.first_line and line <= target.function.last_line;
             if (is_in_function) {
                 drawCodeLine(renderer, code_font, code_line.kindsForLine(target.kinds, target.function.source, text), text, text_x, y, 1);
@@ -1107,6 +1134,9 @@ pub const GraphView = struct {
                 renderer.drawText(code_font, text, text_x, y, theme.graph_context_text);
             }
         }
+        renderer.setClip(view.area);
+        const max_x = self.popoverMaxScrollX(view, code_font, title_font);
+        if (max_x > 0) self.popover.?.scrollbar.draw(renderer, text_area, text_area.width + max_x, popover.scroll_x);
     }
 
     /// The first line a box's code shows when it's not scrolled: a line above the
@@ -1171,6 +1201,10 @@ pub const GraphView = struct {
         if (self.popover != null and self.press == null and self.isOverPopover(view, code_font, title_font, mouse)) {
             const rect = self.popoverRect(view, code_font, title_font, self.popover.?);
             if (scroll_delta_y != 0) self.popover.?.scroll = self.clampPopoverScroll(self.popover.?.scroll - scroll_delta_y, code_font);
+            if (scroll_delta_x != 0) {
+                const max_x = self.popoverMaxScrollX(view, code_font, title_font);
+                self.popover.?.scroll_x = std.math.clamp(self.popover.?.scroll_x - scroll_delta_x, 0, max_x);
+            }
             if (mouse.left_button_was_pressed and mouse.isOver(rect)) {
                 const on_header = self.popover.?.anchor.hasHeader() and mouse.y_in_points < rect.y + headerHeight(code_font);
                 if (on_header) self.clickPopoverHeader(code_font, title_font);
@@ -1500,6 +1534,13 @@ pub const GraphView = struct {
 };
 
 /// The resize grip in a box's bottom-right corner (on hover): two short diagonal strokes.
+/// The widest line of a box's code, in points (at zoom 1).
+fn codeWidthOf(node: *const Node, code_font: *const kit.Font) f32 {
+    var width: f32 = 0;
+    for (node.lines.items) |line| width = @max(width, code_font.measureLineWidth(line));
+    return width;
+}
+
 fn drawGrip(renderer: *kit.Renderer, corner_x: f32, corner_y: f32) void {
     const inset = 3;
     const x = corner_x - inset;
