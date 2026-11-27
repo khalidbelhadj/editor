@@ -263,6 +263,8 @@ pub const commands = struct {
         const editor = context.editor;
         if (editor.minibuffer != null) {
             editor.closeMinibuffer();
+        } else if (editor.focusedGraph()) |graph| {
+            _ = graph.cancelCallerRing();
         } else if (editor.focusedTextView()) |text_view| {
             text_view_module.commands.cancelSearch(text_view);
             text_view.deactivateMark();

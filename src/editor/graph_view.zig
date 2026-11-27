@@ -163,7 +163,7 @@ const Waypoint = struct { left_x: f32 = 0, right_x: f32 = 0, y: f32 = 0 };
 /// how near the port letting go of the ball cancels, and how fast the bracket and the
 /// dots glide as callers are caught.
 const ring_dot_spacing = 16;
-const ring_radius = 160;
+const ring_radius = 190;
 const ring_most_degrees = 240;
 const ring_ball_radius = 9;
 const ring_cancel_distance = 30;
@@ -172,8 +172,6 @@ const ring_glide_speed = 22;
 /// it shows.
 const ring_preview_gap = 40;
 const ring_preview_lines = 12;
-/// How far out from a box its left port sits (in canvas points), clear of the chevron.
-const left_port_gap = 10;
 
 /// Dragging the ball out of a box's left port, to bring in the functions calling it (see
 /// the top of the file). The callers sit on a ring around the port, in project order,
@@ -1920,11 +1918,11 @@ pub const GraphView = struct {
 
     // ---- Callers (the ring) ----
 
-    /// Where a box's left port is, in canvas points: a little out from the middle of its
-    /// header's left edge (where arrows into it arrive).
+    /// Where a box's left port is, in canvas points: on the middle of its header's left
+    /// edge (where arrows into it arrive).
     fn leftPort(self: *const GraphView, node_index: usize, code_font: *const kit.Font) struct { f32, f32 } {
         const node = &self.nodes.items[node_index];
-        return .{ node.x - left_port_gap, node.y + headerHeight(code_font) / 2 };
+        return .{ node.x, node.y + headerHeight(code_font) / 2 };
     }
 
     /// The box whose left port is under the mouse, if any (only boxes with callers have one).
@@ -2022,6 +2020,15 @@ pub const GraphView = struct {
             const other = in_the_way orelse break;
             node.y = other.y + other.height + row_gap;
         }
+    }
+
+    /// C-g (or ESC) while the ball's out: puts it back, bringing nothing in. Returns
+    /// whether there was one out.
+    pub fn cancelCallerRing(self: *GraphView) bool {
+        if (self.caller_ring == null) return false;
+        self.caller_ring.?.deinit(self.allocator);
+        self.caller_ring = null;
+        return true;
     }
 
     /// Each frame while the ball's out: resting it on a caller inside the ring for a
