@@ -51,6 +51,7 @@ const minimap = @import("minimap.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const FileBuffer = @import("file_buffer.zig").FileBuffer;
 const panes = @import("panes.zig");
+const scrollbar_module = @import("scrollbar.zig");
 const Pane = panes.Pane;
 
 /// Commands that work wherever you are.
@@ -69,6 +70,7 @@ pub const commands = struct {
     pub const visual_line_mode = Command{ .name = "visual-line-mode", .description = "Wrap long lines to fit, or don't", .run = toggleLineWrapping };
     pub const display_line_numbers_mode = Command{ .name = "display-line-numbers-mode", .description = "Show or hide line numbers", .run = toggleLineNumbers };
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
+    pub const auto_hide_scroll_bars_mode = Command{ .name = "auto-hide-scroll-bars-mode", .description = "Show scrollbars only while scrolling, or always", .run = toggleAutoHideScrollBars };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
@@ -190,6 +192,12 @@ pub const commands = struct {
         if (editor.minibuffer != null) return;
         const graph = try GraphView.initSample(editor.allocator, editor.shownView().directoryPath());
         try editor.addBuffer(.{ .graph = graph });
+    }
+
+    /// M-x auto-hide-scroll-bars-mode: scrollbars show only while scrolling (on), or
+    /// whenever there's something to scroll.
+    fn toggleAutoHideScrollBars(_: *Context) !void {
+        scrollbar_module.auto_hide = !scrollbar_module.auto_hide;
     }
 
     fn toggleMinimap(context: *Context) !void {
@@ -1293,6 +1301,7 @@ pub const Editor = struct {
     // ---- Drawing ----
 
     pub fn draw(self: *Editor, renderer: *kit.Renderer, app: *kit.App) void {
+        scrollbar_module.seconds_since_last_frame = app.seconds_since_last_frame;
         const font = self.code_font;
         const line_height = font.line_height_in_points;
         const window_width = app.window_width_in_points;
@@ -1365,7 +1374,7 @@ pub const Editor = struct {
             const area: kit.Rect = .{ .x = item.rect.x, .y = item.rect.y, .width = item.rect.width, .height = item.rect.height - modeline_height };
             const has_mouse = item.pane == pane_with_mouse;
             if (item.pane == self.selected) self.main_area_height = area.height;
-            self.drawPane(renderer, app, item.pane, area, if (has_mouse) panes_mouse else .{}, if (has_mouse) app.scroll_delta_y_in_points else 0, now_in_seconds);
+            self.drawPane(renderer, app, item.pane, area, if (has_mouse) panes_mouse else .{}, if (has_mouse) app.scroll_delta_y_in_points else 0, if (has_mouse) app.scroll_delta_x_in_points else 0, now_in_seconds);
             self.drawModeline(renderer, item.pane, .{ .x = area.x, .y = area.y + area.height, .width = area.width, .height = modeline_height });
         }
         // The divider under the mouse (or being dragged) lights up.
@@ -1407,7 +1416,7 @@ pub const Editor = struct {
 
     /// Draws what `pane` shows in `area`. `mouse` and `scroll_delta` are nothing unless the
     /// mouse is this pane's.
-    fn drawPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, area: kit.Rect, mouse: kit.Mouse, scroll_delta: f32, now_in_seconds: i64) void {
+    fn drawPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, area: kit.Rect, mouse: kit.Mouse, scroll_delta: f32, scroll_delta_x: f32, now_in_seconds: i64) void {
         const seconds = app.seconds_since_last_frame;
         const is_selected = pane == self.selected;
         const owns_pointer = mouse.is_in_window;
@@ -1433,10 +1442,12 @@ pub const Editor = struct {
             }
             // The wheel scrolls whichever side the mouse is over. Only the selected pane
             // shows a live cursor; the others show where theirs is with an outline.
-            const text_scroll = if (panel_area != null and mouse.isOver(panel_area.?)) 0 else scroll_delta;
+            const over_panel = panel_area != null and mouse.isOver(panel_area.?);
+            const text_scroll = if (over_panel) 0 else scroll_delta;
+            const text_scroll_x = if (over_panel) 0 else scroll_delta_x;
             const look: CursorLook = if (!is_selected or self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused);
             renderer.setClip(text_area);
-            const clicked = text_view.draw(renderer, text_area, text_scroll, seconds, mouse, look);
+            const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, mouse, look);
             renderer.setClip(null);
             if (clicked) self.afterClick();
             if (shows_minimap) {
@@ -1467,7 +1478,7 @@ pub const Editor = struct {
             .results => |*results_view| {
                 if (results_view.draw(renderer, area, scroll_delta, seconds, mouse)) |id| self.pending_open_from_results = id;
             },
-            .graph => |*graph_view| graph_view.draw(renderer, self.code_font, self.title_font, area, scroll_delta, seconds, mouse),
+            .graph => |*graph_view| graph_view.draw(renderer, self.code_font, self.title_font, area, scroll_delta_x, scroll_delta, seconds, mouse),
             .directory => |*dired| {
                 const outcome = dired.draw(renderer, self.code_font, self.code_bold_font, area, self.home_path, scroll_delta, seconds, mouse, now_in_seconds);
                 if (outcome.clicked) self.afterClick();

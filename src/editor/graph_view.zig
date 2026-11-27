@@ -27,6 +27,7 @@ const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
 const highlightText = @import("syntax_tree.zig").highlightText;
 const code_line = @import("code_line.zig");
+const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const text_view_colors = @import("text_view.zig");
 const command = @import("command.zig");
 const Command = command.Command;
@@ -67,6 +68,11 @@ pub const Node = struct {
     drag_start_y: f32 = 0,
     /// How far the code is scrolled, in points from the source's first line.
     code_scroll: f32 = 0,
+    /// And sideways (lines wider than the box are cut off), with a bar showing where.
+    code_scroll_x: f32 = 0,
+    code_scrollbar: Scrollbar = .{ .axis = .horizontal },
+    /// The widest line of code (set by `sizeNode`).
+    code_width: f32 = 0,
     /// Where it is on the canvas (set by `layOut`), and its size.
     x: f32 = 0,
     y: f32 = 0,
@@ -409,7 +415,7 @@ pub const GraphView = struct {
             if (edge.from != node_index or edge.call_line != line) continue;
             const start, const end = self.callNameSpan(edge) orelse continue;
             const text = node.lines.items[line];
-            const text_x = view.x(node.x + side_padding + gutterWidth(node, code_font));
+            const text_x = view.x(node.x + side_padding + gutterWidth(node, code_font) - node.code_scroll_x);
             const left = text_x + code_font.measureLineWidth(text[0..start]) * view.zoom;
             const right = text_x + code_font.measureLineWidth(text[0..end]) * view.zoom;
             if (mouse.x_in_points >= left and mouse.x_in_points < right) return index;
@@ -463,6 +469,7 @@ pub const GraphView = struct {
         if (!node.is_open) return;
         var code_width: f32 = 0;
         for (node.lines.items) |line| code_width = @max(code_width, code_font.measureLineWidth(line));
+        node.code_width = code_width;
         node.width = @min(node_max_width, @max(node.width, @ceil(gutterWidth(node, code_font) + code_width + 2 * side_padding)));
         node.height += @as(f32, @floatFromInt(node.visibleLineCount())) * code_font.line_height_in_points + 2 * header_padding;
     }
@@ -626,7 +633,7 @@ pub const GraphView = struct {
     // Everything is laid out in canvas points; `View` turns those into screen points, with
     // the pan and the zoom.
 
-    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) void {
+    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_x: f32, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) void {
         const line_height = code_font.line_height_in_points;
         if (!self.is_laid_out) {
             self.layOut(code_font, title_font) catch return;
@@ -644,7 +651,7 @@ pub const GraphView = struct {
                 node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(resting_first)) * line_height, line_height);
             }
         }
-        self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_y, mouse);
+        self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_x, scroll_delta_y, mouse);
         if (!self.is_laid_out) return; // a box opened or closed: drawn next frame
         if (self.pan_goal) |goal| {
             self.pan_x = kit.glideTowards(self.pan_x, goal[0], glide_speed, seconds);
@@ -671,6 +678,7 @@ pub const GraphView = struct {
         const region = self.selectionRegion(mouse);
         for (self.nodes.items, 0..) |*node, index| {
             if (!node.is_visible) continue;
+            if (self.is_laid_out) node.code_scroll_x = @min(node.code_scroll_x, maxScrollX(node, code_font));
             // Boxes inside a region being dragged out show as selected already.
             const in_region = if (region) |band| overlaps(band, view.rect(node.x, node.y, node.width, node.height)) else false;
             self.drawNode(renderer, view, code_font, title_font, node, index, hovered, node.is_selected or in_region, mouse);
@@ -701,13 +709,26 @@ pub const GraphView = struct {
         };
     }
 
+    /// Where an open box's code text is (right of its line numbers), in canvas points: it
+    /// scrolls sideways under this.
+    fn codeTextArea(node: *const Node, code_font: *const kit.Font) kit.Rect {
+        const code = codeArea(node, code_font);
+        const left = node.x + side_padding + gutterWidth(node, code_font);
+        return .{ .x = left, .y = code.y, .width = node.x + node.width - 1 - left, .height = code.height };
+    }
+
+    /// How far a box's code can scroll sideways.
+    fn maxScrollX(node: *const Node, code_font: *const kit.Font) f32 {
+        return @max(0, node.code_width + side_padding - codeTextArea(node, code_font).width);
+    }
+
     /// The wheel zooms (around the mouse), or, over an open box's code, scrolls the code.
     /// A press on a box grabs it, to move it (or, a click on its header, to open or close
     /// it); a press anywhere else grabs the canvas, to pan it.
-    fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_y: f32, mouse: kit.Mouse) void {
+    fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) void {
         const line_height = code_font.line_height_in_points;
         const hovered = self.nodeAt(view, mouse);
-        if (scroll_delta_y != 0 and mouse.isOver(view.area) and self.press == null) {
+        if ((scroll_delta_y != 0 or scroll_delta_x != 0) and mouse.isOver(view.area) and self.press == null) {
             self.pan_goal = null;
             const scrolls_code = if (hovered) |index| over_code: {
                 const node = &self.nodes.items[index];
@@ -717,7 +738,8 @@ pub const GraphView = struct {
             if (scrolls_code) {
                 const node = &self.nodes.items[hovered.?];
                 node.code_scroll = clampScroll(node, node.code_scroll - scroll_delta_y / self.zoom, line_height);
-            } else {
+                node.code_scroll_x = std.math.clamp(node.code_scroll_x - scroll_delta_x / self.zoom, 0, maxScrollX(node, code_font));
+            } else if (scroll_delta_y != 0) {
                 self.zoomAround(view, mouse.x_in_points, mouse.y_in_points, scroll_delta_y);
             }
         }
@@ -834,7 +856,7 @@ pub const GraphView = struct {
         return .{ x, std.math.clamp(line_middle, code.y + line_height / 2, code.y + code.height - line_height / 2) };
     }
 
-    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *const Node, index: usize, hovered: ?usize, looks_selected: bool, mouse: kit.Mouse) void {
+    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *Node, index: usize, hovered: ?usize, looks_selected: bool, mouse: kit.Mouse) void {
         const area = view.area;
         const box = view.rect(node.x, node.y, node.width, node.height);
         if (box.x > area.x + area.width or box.y > area.y + area.height or box.x + box.width < area.x or box.y + box.height < area.y) return;
@@ -880,9 +902,9 @@ pub const GraphView = struct {
         const call_under_mouse = if (mouse.command_held and hovered == index) self.callUnderMouse(view, code_font, index, mouse) else null;
         const first_line: usize = @intFromFloat(@max(0, node.code_scroll / line_height));
         const last_line = @min(node.lineCount(), first_line + node.visibleLineCount() + 1);
+        // First the call lines' marks and the line numbers, which stay put...
         for (first_line..last_line) |line| {
             const line_y = code.y + @as(f32, @floatFromInt(line)) * line_height - node.code_scroll;
-            const is_in_function = line >= node.function.first_line and line <= node.function.last_line;
             if (self.callFrom(index, line)) |call| {
                 const is_lit = hovered != null and (hovered.? == index or hovered.? == call.to);
                 renderer.drawRect(view.rect(code.x + 1, line_y, code.width - 2, line_height), .{ .fill_color = if (is_lit) theme.graph_call_line_lit else theme.graph_call_line });
@@ -891,8 +913,16 @@ pub const GraphView = struct {
             const number = std.fmt.bufPrint(&number_buffer, "{d}", .{node.function.first_line_number + line}) catch "";
             const number_right = node.x + side_padding + gutter - line_number_gap_columns * digit_width;
             renderer.drawTextScaled(code_font, number, view.x(number_right - code_font.measureLineWidth(number)), view.y(line_y), zoom, theme.line_number);
+        }
+        // ...then the code, which scrolls sideways under its own clip.
+        const text_area = codeTextArea(node, code_font);
+        const text_rect = view.rect(text_area.x, text_area.y, text_area.width, text_area.height);
+        renderer.setClip(intersect(text_rect, area));
+        for (first_line..last_line) |line| {
+            const line_y = code.y + @as(f32, @floatFromInt(line)) * line_height - node.code_scroll;
+            const is_in_function = line >= node.function.first_line and line <= node.function.last_line;
             const text = node.lines.items[line];
-            const text_x = view.x(node.x + side_padding + gutter);
+            const text_x = view.x(text_area.x - node.code_scroll_x);
             if (call_under_mouse) |edge_index| if (self.edges.items[edge_index].call_line == line) {
                 if (self.callNameSpan(self.edges.items[edge_index])) |span| {
                     const left = text_x + code_font.measureLineWidth(text[0..span[0]]) * zoom;
@@ -906,6 +936,9 @@ pub const GraphView = struct {
                 renderer.drawTextScaled(code_font, text, text_x, view.y(line_y), zoom, theme.graph_context_text);
             }
         }
+        renderer.setClip(area);
+        const max_scroll_x = maxScrollX(node, code_font);
+        if (max_scroll_x > 0) node.code_scrollbar.draw(renderer, text_rect, view.size(text_area.width + max_scroll_x), view.size(node.code_scroll_x));
     }
 
     /// The ports on a box's right edge: one per line making calls (or one on the header,

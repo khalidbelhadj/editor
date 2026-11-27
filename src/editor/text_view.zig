@@ -51,6 +51,14 @@ pub const TextView = struct {
     drag: ?Drag = null,
     scroll: kit.Scroll = .{},
     scrollbar: Scrollbar = .{},
+    /// Sideways, when lines don't wrap: how far, and the bar along the bottom. How far it
+    /// can go comes from the widest row on screen (last frame), so it's only as wide as
+    /// what you can see needs.
+    horizontal_scroll: kit.Scroll = .{},
+    horizontal_scrollbar: Scrollbar = .{ .axis = .horizontal },
+    widest_row: f32 = 0,
+    /// Set each draw: whether it scrolls sideways (lines don't wrap, and some are too wide).
+    scrolls_sideways: bool = false,
     /// How wide an overlay over the right edge is (the minimap), which takes the
     /// scrollbar's place and its clicks. 0: none, so the scrollbar shows.
     overlay_width: f32 = 0,
@@ -328,6 +336,18 @@ pub const TextView = struct {
         return area.x + theme.side_padding + self.gutter_width;
     }
 
+    /// Where a row's text starts, scrolled sideways (off to the left when scrolled).
+    fn contentLeft(self: *const TextView, area: kit.Rect) f32 {
+        return self.textLeft(area) - self.horizontal_scroll.offset_in_points;
+    }
+
+    /// The part of the view the text is drawn in: right of the line numbers. Text
+    /// scrolled sideways is cut off at its left edge.
+    fn textRegion(self: *const TextView, area: kit.Rect) kit.Rect {
+        const left = self.textLeft(area) - theme.cursor_outline_width;
+        return .{ .x = left, .y = area.y, .width = area.x + area.width - left, .height = area.height };
+    }
+
     /// Lays out one row with the font: its text, and where each byte of it is drawn. Valid
     /// until the next call. Drawing, the cursor, highlights and mouse clicks all use this,
     /// so they always agree with each other, whatever the font.
@@ -445,6 +465,7 @@ pub const TextView = struct {
         renderer: *kit.Renderer,
         area: kit.Rect,
         scroll_delta_in_points: f32,
+        scroll_delta_x_in_points: f32,
         seconds_since_last_frame: f32,
         mouse: kit.Mouse,
         cursor_look: CursorLook,
@@ -455,28 +476,48 @@ pub const TextView = struct {
         const right_edge_width = if (self.overlay_width > 0) self.overlay_width else theme.scrollbar_width;
         self.wrap_width = @max(self.font.measureLineWidth("m"), area.x + area.width - right_edge_width - theme.side_padding - self.textLeft(area));
         const content_height = self.contentHeight();
+        // Sideways: only without wrapping, as far as the widest row (or the cursor) needs.
+        const character_width = self.font.measureLineWidth("m");
+        const text_width = self.wrap_width;
+        const cursor_x = if (self.wraps_lines) 0 else self.xOfPosition(self.cursor());
+        const content_width = if (self.wraps_lines) 0 else @max(self.widest_row, cursor_x) + 2 * character_width;
+        self.scrolls_sideways = content_width > text_width;
+        const text_region = self.textRegion(area);
 
-        // The scrollbar gets the mouse first; then the text.
+        // The scrollbars get the mouse first; then the text.
         if (self.overlay_width == 0) self.scrollbar.handleMouse(&self.scroll, area, content_height, mouse);
-        const clicked = if (self.scrollbar.isDragging()) false else self.handleMouse(mouse, area, content_height) catch false;
+        if (self.scrolls_sideways) self.horizontal_scrollbar.handleMouse(&self.horizontal_scroll, text_region, content_width, mouse);
+        const is_dragging_a_bar = self.scrollbar.isDragging() or self.horizontal_scrollbar.isDragging();
+        const clicked = if (is_dragging_a_bar) false else self.handleMouse(mouse, area, content_height) catch false;
 
         if (self.cursor_moved) {
             // Keep a row of context above and below the cursor. (While dragging past the
-            // top or bottom edge, this is also what scrolls the view along.)
+            // top or bottom edge, this is also what scrolls the view along.) Sideways, a
+            // couple of characters either side.
             const row = self.rowOfPosition(self.cursor());
             self.scroll.keepInView(self.rowTop(row) - self.rowHeight(row), 3 * self.rowHeight(row), area.height);
+            if (!self.wraps_lines) self.horizontal_scroll.keepInView(self.xOfPosition(self.cursor()) - 2 * character_width, 4 * character_width, text_width);
             self.cursor_moved = false;
         }
         self.scroll.update(scroll_delta_in_points, @max(0, content_height - area.height), seconds_since_last_frame);
+        self.horizontal_scroll.update(scroll_delta_x_in_points, @max(0, content_width - text_width), seconds_since_last_frame);
         const offset = self.scroll.offset_in_points;
 
         // Only the rows that can be on screen.
         const first_row = self.rowAt(offset);
         const last_row = self.rowAt(offset + area.height);
         const region = self.activeRegion();
-        // Where the text starts: the pane's left edge, plus padding and line numbers.
-        const text_left = self.textLeft(area);
+        // Where the text starts: the pane's left edge, plus padding and line numbers, less
+        // how far it's scrolled sideways.
+        const text_left = self.contentLeft(area);
         const cursor_line = self.file.buffer.lineOf(self.cursor());
+        // The line numbers stay put; the text scrolls sideways under its own clip.
+        if (self.shows_line_numbers) for (first_row..last_row + 1) |row| {
+            if (!self.isFirstRowOfLine(row)) continue;
+            self.drawLineNumber(renderer, self.rowRange(row).start, cursor_line, self.textLeft(area), area.y + self.rowTop(row) - offset);
+        };
+        renderer.setClip(text_region);
+        var widest_row: f32 = 0;
         // With a syntax tree: bring it up to date, then the colour of every byte on screen.
         var visible_kinds: []const syntax.TokenKind = &.{};
         var kinds_start: usize = 0;
@@ -489,7 +530,7 @@ pub const TextView = struct {
             const layout = self.layoutRow(row) catch continue;
             const row_y = area.y + self.rowTop(row) - offset;
             const row_height = self.rowHeight(row);
-            if (self.shows_line_numbers and self.isFirstRowOfLine(row)) self.drawLineNumber(renderer, layout.start, cursor_line, text_left, row_y);
+            widest_row = @max(widest_row, layout.x_offsets[layout.text.len]);
             // With the tree panel open: the node the cursor is in, faintly.
             if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
                 drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.hover_background);
@@ -504,8 +545,11 @@ pub const TextView = struct {
             }
         }
 
+        self.widest_row = widest_row;
         self.drawCursor(renderer, area, cursor_look);
+        renderer.setClip(area);
         if (self.overlay_width == 0) self.scrollbar.draw(renderer, area, content_height, offset);
+        if (self.scrolls_sideways) self.horizontal_scrollbar.draw(renderer, text_region, content_width, self.horizontal_scroll.offset_in_points);
         return clicked;
     }
 
@@ -536,7 +580,7 @@ pub const TextView = struct {
         // As wide as the character under it; at the end of a line, as wide as a space.
         const character_width = layout.x_offsets[@min(index + 1, layout.text.len)] - layout.x_offsets[index];
         const width = if (character_width > 0) character_width else self.font.measureLineWidth(" ");
-        const x = self.textLeft(area) + layout.x_offsets[index];
+        const x = self.contentLeft(area) + layout.x_offsets[index];
         const y = area.y + self.rowTop(row) - self.scroll.offset_in_points;
         const block: kit.Rect = .{ .x = x, .y = y, .width = width, .height = self.rowHeight(row) };
         switch (cursor_look) {
@@ -618,8 +662,10 @@ pub const TextView = struct {
 
     fn isInTextArea(self: *const TextView, mouse: kit.Mouse, area: kit.Rect, content_height: f32) bool {
         const scrollbar_width: f32 = if (self.overlay_width > 0) self.overlay_width else if (content_height > area.height) theme.scrollbar_width else 0;
+        // The sideways scrollbar's strip along the bottom isn't text either.
+        const bottom_bar_height: f32 = if (self.scrolls_sideways) theme.scrollbar_width else 0;
         return mouse.x_in_points >= area.x and mouse.x_in_points < area.x + area.width - scrollbar_width and
-            mouse.y_in_points >= area.y and mouse.y_in_points < area.y + area.height;
+            mouse.y_in_points >= area.y and mouse.y_in_points < area.y + area.height - bottom_bar_height;
     }
 
     /// Whether the I-beam pointer should show (the mouse is over the text).
@@ -632,7 +678,7 @@ pub const TextView = struct {
     /// and the row's ends.
     fn positionUnderMouse(self: *TextView, mouse: kit.Mouse, area: kit.Rect) usize {
         const row = self.rowAt(mouse.y_in_points - area.y + self.scroll.offset_in_points);
-        return self.positionAtX(row, mouse.x_in_points - self.textLeft(area));
+        return self.positionAtX(row, mouse.x_in_points - self.contentLeft(area));
     }
 
     /// Press: a click places the cursor (and the mark, for dragging); a double click selects
