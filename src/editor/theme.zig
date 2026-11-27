@@ -20,6 +20,12 @@ pub const modeline_inactive_background = hex(0x1e1e1e);
 /// Line numbers, and the cursor's line's number.
 pub const line_number = hex(0x4a4a4a);
 pub const line_number_current = hex(0x9a9a9a);
+/// The graph view (M-x graph-view): its boxes, and the arrows between them (brighter
+/// for the box under the mouse).
+pub const graph_node_background = hex(0x1f1f1f);
+pub const graph_node_border = hex(0x333333);
+pub const graph_edge = hex(0x404040);
+pub const graph_edge_lit = hex(0x8a8a8a);
 /// The line between two panes.
 pub const pane_divider = hex(0x272727);
 /// The line between two panes while it's under the mouse or being dragged.

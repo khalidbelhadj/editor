@@ -60,6 +60,9 @@ pub const App = struct {
     /// How far the mouse wheel or trackpad scrolled since the last frame, in points.
     /// Positive means the user scrolled up (towards the start of the content).
     scroll_delta_y_in_points: f32 = 0,
+    /// The same sideways (a trackpad, or Shift with a wheel). Positive means the user
+    /// scrolled left (towards the start of a line).
+    scroll_delta_x_in_points: f32 = 0,
     /// With `custom_title_bar`: the height of the strip at the top where the title bar was,
     /// and where the close/minimise/zoom buttons end. Both 0 without a custom title bar.
     title_bar_height_in_points: f32 = 0,
@@ -272,6 +275,8 @@ pub const App = struct {
                 // Undo that so content moves exactly as far as your fingers do.
                 const sdl_wheel_units_to_points = 10;
                 self.scroll_delta_y_in_points += event.wheel.y * sdl_wheel_units_to_points;
+                // SDL's x is positive to the right: the other way round from ours.
+                self.scroll_delta_x_in_points -= event.wheel.x * sdl_wheel_units_to_points;
             }
         }
         return true;
@@ -332,6 +337,7 @@ pub const App = struct {
         // The app has now seen this input, so don't hand it out again next frame.
         self.input_event_count = 0;
         self.scroll_delta_y_in_points = 0;
+        self.scroll_delta_x_in_points = 0;
         self.mouse.left_button_was_pressed = false;
 
         // 3. Draw everything the app added and send it to the screen.

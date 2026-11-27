@@ -42,6 +42,8 @@ const CommitView = commit_view_module.CommitView;
 const results_view_module = @import("results_view.zig");
 const ResultsView = results_view_module.ResultsView;
 const Prompt = @import("prompt.zig").Prompt;
+const graph_view_module = @import("graph_view.zig");
+const GraphView = graph_view_module.GraphView;
 const buffer_list = @import("buffer_list.zig");
 const grammars = @import("grammars.zig");
 const git = @import("git.zig");
@@ -66,6 +68,7 @@ pub const commands = struct {
     pub const go_back = Command{ .name = "go-back", .description = "Go back to the view you came from (like search results)", .run = goBack_ };
     pub const visual_line_mode = Command{ .name = "visual-line-mode", .description = "Wrap long lines to fit, or don't", .run = toggleLineWrapping };
     pub const display_line_numbers_mode = Command{ .name = "display-line-numbers-mode", .description = "Show or hide line numbers", .run = toggleLineNumbers };
+    pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
@@ -181,6 +184,14 @@ pub const commands = struct {
         context.editor.goBack();
     }
 
+    /// M-x graph-view: a sample graph, in a buffer of its own.
+    fn openGraph(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        const graph = try GraphView.initSample(editor.allocator, editor.shownView().directoryPath());
+        try editor.addBuffer(.{ .graph = graph });
+    }
+
     fn toggleMinimap(context: *Context) !void {
         context.editor.show_minimap = !context.editor.show_minimap;
     }
@@ -276,6 +287,8 @@ const commit_commands = command.collect(&.{ commit_view_module.commands, command
 const commit_keymaps = [_][]const command.Binding{ &commit_view_module.keymap, &global_keymap };
 const results_commands = command.collect(&.{ results_view_module.commands, commands });
 const results_keymaps = [_][]const command.Binding{ &results_view_module.keymap, &global_keymap };
+const graph_commands = command.collect(&.{ graph_view_module.commands, commands });
+const graph_keymaps = [_][]const command.Binding{ &graph_view_module.keymap, &global_keymap };
 
 /// How many M-x commands to remember.
 const max_command_history = 100;
@@ -310,6 +323,8 @@ const MainView = union(enum) {
     commit: CommitView,
     /// Search results from C-x p s.
     results: ResultsView,
+    /// Things connected by arrows (M-x graph-view, an experiment).
+    graph: GraphView,
 
     fn deinit(self: *MainView) void {
         switch (self.*) {
@@ -319,6 +334,7 @@ const MainView = union(enum) {
             .status => |*status_view| status_view.deinit(),
             .commit => |*commit_view| commit_view.deinit(),
             .results => |*results_view| results_view.deinit(),
+            .graph => |*graph_view| graph_view.deinit(),
         }
     }
 
@@ -331,6 +347,7 @@ const MainView = union(enum) {
             .status => |*status_view| status_view.root(),
             .commit => |*commit_view| commit_view.root,
             .results => |*results_view| results_view.directory(),
+            .graph => |*graph_view| graph_view.directory_path,
         };
     }
 };
@@ -640,6 +657,7 @@ pub const Editor = struct {
             .status => .{ .keymap = &status_view_module.keymap, .self_insert = null },
             .commit => .{ .keymap = &commit_view_module.keymap, .self_insert = null },
             .results => .{ .keymap = &results_view_module.keymap, .self_insert = null },
+            .graph => .{ .keymap = &graph_view_module.keymap, .self_insert = null },
         };
     }
 
@@ -652,6 +670,7 @@ pub const Editor = struct {
             .status => .{ status_commands, &status_keymaps },
             .commit => .{ commit_commands, &commit_keymaps },
             .results => .{ results_commands, &results_keymaps },
+            .graph => .{ graph_commands, &graph_keymaps },
         };
     }
 
@@ -951,6 +970,7 @@ pub const Editor = struct {
                     .commit => |*commit_view| try std.fmt.allocPrint(memory, "commit {s} {s}", .{ commit_view.details.short_hash, firstLine(commit_view.details.message) }),
                     .diff => |*diff_view| try std.fmt.allocPrint(memory, "diff {s}", .{diff_view.rightLabel()}),
                     .results => |*results_view| try std.fmt.allocPrint(memory, "search {s}", .{results_view.query()}),
+                    .graph => try memory.dupe(u8, "graph"),
                 };
                 try entries.append(memory, .{ .buffer = open_buffer, .name = name, .detail = detail, .is_file = files_pass });
             }
@@ -1443,6 +1463,7 @@ pub const Editor = struct {
             .results => |*results_view| {
                 if (results_view.draw(renderer, area, scroll_delta, seconds, mouse)) |id| self.pending_open_from_results = id;
             },
+            .graph => |*graph_view| graph_view.draw(renderer, self.title_font, area, if (mouse.is_in_window) app.scroll_delta_x_in_points else 0, scroll_delta, mouse),
             .directory => |*dired| {
                 const outcome = dired.draw(renderer, self.code_font, self.code_bold_font, area, self.home_path, scroll_delta, seconds, mouse, now_in_seconds);
                 if (outcome.clicked) self.afterClick();
@@ -1487,6 +1508,7 @@ pub const Editor = struct {
             .status => |status_view| directory.formatPathForDisplay(&path_buffer, status_view.root(), self.home_path, true),
             .commit => |commit_view| directory.formatPathForDisplay(&path_buffer, commit_view.root, self.home_path, true),
             .results => |results_view| directory.formatPathForDisplay(&path_buffer, results_view.directory(), self.home_path, true),
+            .graph => |graph_view| directory.formatPathForDisplay(&path_buffer, graph_view.directory_path, self.home_path, true),
         };
         var fitted_buffer: [1024]u8 = undefined;
         const side_margin = buttons_right_edge + 16;
@@ -1510,6 +1532,7 @@ pub const Editor = struct {
             .status => |*status_view| .{ "%%", directory.lastPathComponent(status_view.root()) },
             .commit => |*commit_view| .{ "%%", commit_view.details.short_hash },
             .results => |*results_view| .{ "%%", results_view.query() },
+            .graph => .{ "%%", "graph" },
             .directory => |*dired| .{ "%%", if (std.mem.eql(u8, dired.path, "/"))
                 "/"
             else
