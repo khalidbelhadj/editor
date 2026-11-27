@@ -17,10 +17,11 @@
 //! (hover it for how many callers there are). Drag a ball out of it, and the callers sit
 //! on a ring around it, grouped by file. Cross out past the ring to start catching them,
 //! sweep along to catch a range, cross back in to end it (dip out again for another), and
-//! let go to bring in what you caught, as closed boxes in a column on the left:
+//! let go to bring in what you caught, as closed boxes in a column on the left. Resting
+//! the ball on a caller (inside the ring) shows its code beyond the ring, at the call:
 //!
-//!                 editor 10 ╭──●──●──●──●──╮
-//!                text_view 6 ●  ●  ◉  ◉  ◉   ← caught (the bracket outside the ring)
+//!                    editor ╭──●──●──●──●──╮
+//!                 text_view  ●  ●  ◉  ◉  ◉   ← caught (the bracket outside the ring)
 //!                             ●   \  |  /
 //!                                  (●)  ← the ball, dipped out past the ring
 //!                                   :
@@ -156,16 +157,23 @@ pub const Edge = struct {
 /// An arrow crossing a column: it runs level across it, at `y`.
 const Waypoint = struct { left_x: f32 = 0, right_x: f32 = 0, y: f32 = 0 };
 
-/// The ring of callers (see `CallerRing`), on screen whatever the zoom: its radius, the
-/// arc it spans around the left of the box (in degrees, 180 being straight left), the
-/// gap between files (in dots), the ball's radius, and how near the port letting go of
-/// the ball cancels.
+/// The ring of callers (see `CallerRing`), on screen whatever the zoom: how far apart its
+/// dots are (along the ring), its radius, and the most of a circle it goes round (in
+/// degrees; with more callers than fit, it gets bigger instead). Also the ball's radius,
+/// how near the port letting go of the ball cancels, and how fast the bracket and the
+/// dots glide as callers are caught.
+const ring_dot_spacing = 16;
 const ring_radius = 160;
-const ring_start_angle = 118;
-const ring_end_angle = 242;
-const ring_file_gap = 1.6;
+const ring_most_degrees = 240;
 const ring_ball_radius = 9;
 const ring_cancel_distance = 30;
+const ring_glide_speed = 22;
+/// How far beyond a caller's dot the ring's preview of its code sits, and how many lines
+/// it shows.
+const ring_preview_gap = 40;
+const ring_preview_lines = 12;
+/// How far out from a box its left port sits (in canvas points), clear of the chevron.
+const left_port_gap = 10;
 
 /// Dragging the ball out of a box's left port, to bring in the functions calling it (see
 /// the top of the file). The callers sit on a ring around the port, in project order,
@@ -173,6 +181,8 @@ const ring_cancel_distance = 30;
 const CallerRing = struct {
     /// The box whose callers they are.
     node: usize,
+    /// On screen: bigger than `ring_radius` when there are too many callers to fit.
+    radius: f32,
     /// The callers (functions in the index), each one's angle on the ring, and whether
     /// it's been caught.
     callers: []usize,
@@ -183,6 +193,19 @@ const CallerRing = struct {
     /// While the ball is out past the ring: the caller it crossed out at, and the one
     /// it's at now. Everything between is being caught.
     sweep: ?struct { from: usize, to: usize } = null,
+    /// Drawn, gliding after the sweep: the angle the bracket's moving end is at, and how
+    /// caught each dot looks (0 to 1), so the bracket grows and the dots fill smoothly.
+    shown_sweep_end: f32 = 0,
+    shown_caught: []f32,
+    /// The caller the ball has been resting on (inside the ring), for how long, and
+    /// where the ball was last frame: resting a moment opens a preview of its code.
+    resting_on: ?usize = null,
+    seconds_resting: f32 = 0,
+    last_ball_x: f32 = 0,
+    last_ball_y: f32 = 0,
+    /// A caller's code, shown beyond the ring: its box (made for it, not in the graph),
+    /// the line making the call, and how far down it's scrolled to show that line.
+    preview: ?struct { caller: usize, node: usize, call_line: ?usize, scroll: f32 } = null,
     /// Where the ball is, on screen.
     ball_x: f32,
     ball_y: f32,
@@ -212,6 +235,9 @@ const CallerRing = struct {
         const caught = try allocator.alloc(bool, callers.len);
         errdefer allocator.free(caught);
         @memset(caught, false);
+        const shown_caught = try allocator.alloc(f32, callers.len);
+        errdefer allocator.free(shown_caught);
+        @memset(shown_caught, 0);
         var files: std.ArrayList(File) = .empty;
         errdefer files.deinit(allocator);
         for (callers, 0..) |caller, position| {
@@ -223,25 +249,21 @@ const CallerRing = struct {
                 try files.append(allocator, .{ .first = position, .last = position, .name = if (std.mem.endsWith(u8, name, ".zig")) name[0 .. name.len - 4] else name });
             } else files.items[files.items.len - 1].last = position;
         }
-        // Spread along the arc, with a little gap between files.
-        const slots = @as(f32, @floatFromInt(callers.len - 1)) + @as(f32, @floatFromInt(files.items.len - 1)) * ring_file_gap;
-        const step: f32 = if (slots > 0) (ring_end_angle - ring_start_angle) / slots else 0;
-        var slot: f32 = 0;
-        for (files.items) |file| {
-            for (file.first..file.last + 1) |position| {
-                // A lone caller goes straight left.
-                angles[position] = if (slots > 0) ring_start_angle + slot * step else 180;
-                slot += 1;
-            }
-            slot += ring_file_gap;
-        }
-        return .{ .node = node, .callers = callers, .angles = angles, .caught = caught, .files = try files.toOwnedSlice(allocator), .ball_x = 0, .ball_y = 0 };
+        // A fixed distance apart, centred straight left: a few callers take a short arc,
+        // more go further round, up to `ring_most_degrees`; past that the ring grows.
+        const length = @as(f32, @floatFromInt(callers.len - 1)) * ring_dot_spacing;
+        const radius = @max(ring_radius, length / std.math.degreesToRadians(ring_most_degrees));
+        const step = std.math.radiansToDegrees(ring_dot_spacing / radius);
+        const first_angle = 180 - step * @as(f32, @floatFromInt(callers.len - 1)) / 2;
+        for (angles, 0..) |*angle, position| angle.* = first_angle + step * @as(f32, @floatFromInt(position));
+        return .{ .node = node, .radius = radius, .callers = callers, .angles = angles, .caught = caught, .shown_caught = shown_caught, .files = try files.toOwnedSlice(allocator), .ball_x = 0, .ball_y = 0 };
     }
 
     fn deinit(self: *CallerRing, allocator: std.mem.Allocator) void {
         allocator.free(self.callers);
         allocator.free(self.angles);
         allocator.free(self.caught);
+        allocator.free(self.shown_caught);
         allocator.free(self.files);
     }
 
@@ -257,7 +279,7 @@ const CallerRing = struct {
         }
         const margin = 6;
         const on_arc = angle >= self.angles[0] - margin and angle <= self.angles[self.angles.len - 1] + margin;
-        return .{ .distance = distance, .on_arc = on_arc, .outside = on_arc and distance > ring_radius, .nearest = nearest };
+        return .{ .distance = distance, .on_arc = on_arc, .outside = on_arc and distance > self.radius, .nearest = nearest };
     }
 
     /// In the sweep going on now.
@@ -275,6 +297,15 @@ const CallerRing = struct {
         const sweep = self.sweep orelse return;
         for (@min(sweep.from, sweep.to)..@max(sweep.from, sweep.to) + 1) |position| self.caught[position] = true;
         self.sweep = null;
+    }
+
+    /// Each frame: the bracket's moving end glides to the caller the ball is at, and each
+    /// dot fills (or empties) towards whether it's caught.
+    fn glide(self: *CallerRing, seconds: f32) void {
+        if (self.sweep) |sweep| self.shown_sweep_end = kit.glideTowards(self.shown_sweep_end, self.angles[sweep.to], ring_glide_speed, seconds);
+        for (self.shown_caught, 0..) |*shown, position| {
+            shown.* = kit.glideTowards(shown.*, if (self.isCaught(position)) 1 else 0, ring_glide_speed, seconds);
+        }
     }
 
     fn anyCaught(self: *const CallerRing) bool {
@@ -1225,7 +1256,9 @@ pub const GraphView = struct {
             renderer.drawRect(band, .{ .fill_color = theme.graph_region_fill, .border_width = 1, .border_color = theme.graph_selected_border });
         }
         if (self.caller_ring) |*ring| {
-            self.drawCallerRing(renderer, view, code_font, ring);
+            ring.glide(seconds);
+            self.updateRingPreview(ring, view, code_font, seconds);
+            self.drawCallerRing(renderer, view, code_font, title_font, ring);
         } else if (self.press == null and !over_popover) {
             if (self.leftPortAt(view, code_font, mouse)) |index| self.drawCallerCount(renderer, view, code_font, index);
         }
@@ -1394,13 +1427,23 @@ pub const GraphView = struct {
     fn drawPopover(self: *GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font) void {
         const popover = self.popover orelse return;
         const rect = self.popoverRect(view, code_font, title_font, popover);
-        const target = &self.nodes.items[popover.shows];
+        const text_area = self.drawCodePanel(renderer, view, code_font, title_font, rect, popover.shows, popover.anchor.hasHeader(), popover.scroll, popover.scroll_x, null);
+        const max_x = self.popoverMaxScrollX(view, code_font, title_font);
+        if (max_x > 0) self.popover.?.scrollbar.draw(renderer, text_area, text_area.width + max_x, popover.scroll_x);
+    }
+
+    /// A box's code at full size, whatever the zoom, in `rect` on screen (a popover, or the
+    /// ring's preview of a caller): with its title on top if `has_header`, scrolled
+    /// `scroll` down and `scroll_x` across, its calls' lines marked, and `marked_line`
+    /// brighter. Returns where the code's text is (for a scrollbar).
+    fn drawCodePanel(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, rect: kit.Rect, node_index: usize, has_header: bool, scroll: f32, scroll_x: f32, marked_line: ?usize) kit.Rect {
+        const target = &self.nodes.items[node_index];
         renderer.setClip(view.area);
         renderer.drawRect(rect, .{ .fill_color = theme.graph_node_background, .corner_radii = @splat(corner_radius) });
         defer renderer.drawRect(rect, .{ .fill_color = .{ 0, 0, 0, 0 }, .corner_radii = @splat(corner_radius), .border_width = 1, .border_color = theme.graph_edge_lit });
 
-        const header_height: f32 = if (popover.anchor.hasHeader()) headerHeight(code_font) else 0;
-        if (popover.anchor.hasHeader()) {
+        const header_height: f32 = if (has_header) headerHeight(code_font) else 0;
+        if (has_header) {
             // At full size, so in screen points: a view that changes nothing.
             const screen: View = .{ .area = view.area, .origin_x = 0, .origin_y = 0, .zoom = 1 };
             drawFunctionTitle(renderer, screen, code_font, title_font, target.function, rect.x + side_padding, rect.x + rect.width - side_padding, rect.y);
@@ -1413,13 +1456,15 @@ pub const GraphView = struct {
         defer renderer.setClip(view.area);
         const gutter = gutterWidth(target, code_font);
         const digit_width = code_font.measureLineWidth("0");
-        const first_line: usize = @intFromFloat(@max(0, popover.scroll / line_height));
+        const first_line: usize = @intFromFloat(@max(0, scroll / line_height));
         const last_line = @min(target.lineCount(), first_line + popover_max_lines + 1);
         // The call marks and line numbers stay put; the code scrolls sideways under its
         // own clip, right of the numbers.
         for (first_line..last_line) |line| {
-            const y = code.y + @as(f32, @floatFromInt(line)) * line_height - popover.scroll;
-            if (self.callFrom(popover.shows, line) != null) {
+            const y = code.y + @as(f32, @floatFromInt(line)) * line_height - scroll;
+            if (line == marked_line) {
+                renderer.drawRect(.{ .x = code.x, .y = y, .width = code.width, .height = line_height }, .{ .fill_color = theme.graph_call_line_lit });
+            } else if (self.callFrom(node_index, line) != null) {
                 renderer.drawRect(.{ .x = code.x, .y = y, .width = code.width, .height = line_height }, .{ .fill_color = theme.graph_call_line });
             }
             var number_buffer: [24]u8 = undefined;
@@ -1431,9 +1476,9 @@ pub const GraphView = struct {
         const text_area: kit.Rect = .{ .x = text_left, .y = code.y, .width = code.x + code.width - text_left, .height = code.height };
         renderer.setClip(intersect(text_area, view.area));
         for (first_line..last_line) |line| {
-            const y = code.y + @as(f32, @floatFromInt(line)) * line_height - popover.scroll;
+            const y = code.y + @as(f32, @floatFromInt(line)) * line_height - scroll;
             const text = target.lines.items[line];
-            const text_x = text_left - popover.scroll_x;
+            const text_x = text_left - scroll_x;
             const is_in_function = line >= target.function.first_line and line <= target.function.last_line;
             if (is_in_function) {
                 drawCodeLine(renderer, code_font, code_line.kindsForLine(target.kinds, target.function.source, text), text, text_x, y, 1);
@@ -1441,9 +1486,7 @@ pub const GraphView = struct {
                 renderer.drawText(code_font, text, text_x, y, theme.graph_context_text);
             }
         }
-        renderer.setClip(view.area);
-        const max_x = self.popoverMaxScrollX(view, code_font, title_font);
-        if (max_x > 0) self.popover.?.scrollbar.draw(renderer, text_area, text_area.width + max_x, popover.scroll_x);
+        return text_area;
     }
 
     /// The first line a box's code shows when it's not scrolled: a line above the
@@ -1877,11 +1920,11 @@ pub const GraphView = struct {
 
     // ---- Callers (the ring) ----
 
-    /// Where a box's left port is, in canvas points: the middle of its header's left edge
-    /// (where arrows into it arrive).
+    /// Where a box's left port is, in canvas points: a little out from the middle of its
+    /// header's left edge (where arrows into it arrive).
     fn leftPort(self: *const GraphView, node_index: usize, code_font: *const kit.Font) struct { f32, f32 } {
         const node = &self.nodes.items[node_index];
-        return .{ node.x, node.y + headerHeight(code_font) / 2 };
+        return .{ node.x - left_port_gap, node.y + headerHeight(code_font) / 2 };
     }
 
     /// The box whose left port is under the mouse, if any (only boxes with callers have one).
@@ -1916,7 +1959,10 @@ pub const GraphView = struct {
         const x, const y = self.leftPort(ring.node, code_font);
         const aim = ring.aim(view.x(x), view.y(y));
         if (aim.outside) {
-            if (ring.sweep) |*sweep| sweep.to = aim.nearest else ring.sweep = .{ .from = aim.nearest, .to = aim.nearest };
+            if (ring.sweep) |*sweep| sweep.to = aim.nearest else {
+                ring.sweep = .{ .from = aim.nearest, .to = aim.nearest };
+                ring.shown_sweep_end = ring.angles[aim.nearest];
+            }
         } else ring.endSweep();
         if (mouse.left_button_is_down) return;
         ring.endSweep();
@@ -1978,25 +2024,64 @@ pub const GraphView = struct {
         }
     }
 
-    /// Hovering a left port: how many callers it has, in a pill just left of it.
+    /// Each frame while the ball's out: resting it on a caller inside the ring for a
+    /// moment opens a preview of that caller's code beyond the ring, scrolled to the line
+    /// making the call; moving to another caller (or out past the ring) closes it.
+    fn updateRingPreview(self: *GraphView, ring: *CallerRing, view: View, code_font: *const kit.Font, seconds: f32) void {
+        const port_x, const port_y = self.leftPort(ring.node, code_font);
+        const aim = ring.aim(view.x(port_x), view.y(port_y));
+        const moved = @abs(ring.ball_x - ring.last_ball_x) + @abs(ring.ball_y - ring.last_ball_y) > rest_tolerance;
+        ring.last_ball_x = ring.ball_x;
+        ring.last_ball_y = ring.ball_y;
+        const resting_on: ?usize = if (aim.on_arc and !aim.outside and aim.distance > 2 * ring_ball_radius) aim.nearest else null;
+        if (ring.preview) |preview| if (resting_on != preview.caller) {
+            ring.preview = null;
+        };
+        if (moved or resting_on != ring.resting_on) {
+            ring.resting_on = resting_on;
+            ring.seconds_resting = 0;
+            return;
+        }
+        ring.seconds_resting += seconds;
+        if (ring.preview != null or ring.seconds_resting < popover_open_delay) return;
+        const caller = resting_on orelse return;
+        const index = self.index orelse return;
+        const target_function = self.nodes.items[ring.node].function_id orelse return;
+        const caller_function = ring.callers[caller];
+        const node_index = self.nodeForFunction(caller_function) catch return;
+        const node = &self.nodes.items[node_index];
+        // The line making the call (in the box's lines, which start a few lines early).
+        var call_line: ?usize = null;
+        for (index.callsOf(caller_function)) |call| {
+            if (std.mem.indexOfScalar(usize, call.targets, target_function) == null) continue;
+            call_line = call.line + 1 - node.function.first_line_number;
+            break;
+        }
+        // From just above the function, unless the call's further down than that shows.
+        var first = node.function.first_line -| resting_context_lines;
+        if (call_line) |line| if (line + 2 >= first + ring_preview_lines) {
+            first = line -| ring_preview_lines / 2;
+        };
+        first = @min(first, node.lineCount() -| ring_preview_lines);
+        ring.preview = .{ .caller = caller, .node = node_index, .call_line = call_line, .scroll = @as(f32, @floatFromInt(first)) * code_font.line_height_in_points };
+    }
+
+    /// Hovering a left port: how many callers it has, just left of it.
     fn drawCallerCount(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, node_index: usize) void {
         var buffer: [16]u8 = undefined;
         const text = std.fmt.bufPrint(&buffer, "{d}", .{self.nodes.items[node_index].caller_count orelse 0}) catch return;
         const x, const y = self.leftPort(node_index, code_font);
         const radius = @max(2, port_radius * @min(1, view.zoom));
-        const height = code_font.line_height_in_points + 2;
-        const width = @max(height, code_font.measureLineWidth(text) + 12);
-        const right = view.x(x) - radius;
-        const pill: kit.Rect = .{ .x = right - width, .y = view.y(y) - height / 2, .width = width, .height = height };
-        renderer.drawRect(pill, .{ .fill_color = theme.graph_selected_border, .corner_radii = @splat(height / 2) });
-        renderer.drawText(code_font, text, @round(pill.x + (width - code_font.measureLineWidth(text)) / 2), @round(pill.y + 1), theme.graph_node_background);
+        const right = view.x(x) - radius - 5;
+        renderer.drawText(code_font, text, @round(right - code_font.measureLineWidth(text)), @round(view.y(y) - code_font.line_height_in_points / 2), theme.graph_edge_lit);
     }
 
-    /// The ring of callers around the port, over the graph (dimmed behind it): each file's
-    /// arc with its name and count outside, a dot per caller (filled once caught), the
-    /// ranges caught as brackets just outside the ring, the name of the caller pointed at
-    /// inside it, and the ball on its tether.
-    fn drawCallerRing(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, ring: *const CallerRing) void {
+    /// The ring of callers around the port, over the graph (dimmed behind it): a dot per
+    /// caller (filling as it's caught), a line along the inside for each file's run of
+    /// them with the file's name outside, the ranges caught as brackets just outside the
+    /// ring (the one being swept growing smoothly after the ball), the name of the caller
+    /// pointed at inside, and the ball on its tether.
+    fn drawCallerRing(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, ring: *const CallerRing) void {
         const index = self.index orelse return;
         const port_x, const port_y = self.leftPort(ring.node, code_font);
         const center_x = view.x(port_x);
@@ -2006,41 +2091,63 @@ pub const GraphView = struct {
         const accent = theme.graph_selected_border;
         renderer.drawRect(view.area, .{ .fill_color = theme.graph_ring_backdrop });
 
-        // Each file: its arc, and its name and caller count outside it.
-        const half_step = if (ring.angles.len > 1) (ring.angles[1] - ring.angles[0]) / 2 else 3;
+        // A caller the ball rested on: its code, beyond the ring (under it, if there's no room).
+        if (ring.preview) |preview| {
+            const node = &self.nodes.items[preview.node];
+            const dot_x, const dot_y = pointOnRing(center_x, center_y, ring.radius, ring.angles[preview.caller]);
+            const area = view.area;
+            // As wide as its code, up to the room left of the ring (though never narrower
+            // than a popover; then it goes under the ring).
+            const room = dot_x - ring_preview_gap - (area.x + 8);
+            const width = @min(std.math.clamp(gutterWidth(node, code_font) + codeWidthOf(node, code_font) + 2 * side_padding, popover_min_width, popover_max_width), @max(popover_min_width, room));
+            const line_count: f32 = @floatFromInt(@min(node.lineCount(), ring_preview_lines));
+            const height = headerHeight(code_font) + 2 * header_padding + line_count * code_font.line_height_in_points;
+            const rect: kit.Rect = .{
+                .x = @round(@max(area.x + 8, dot_x - ring_preview_gap - width)),
+                .y = @round(std.math.clamp(dot_y - height / 2, area.y + 8, @max(area.y + 8, area.y + area.height - height - 8))),
+                .width = width,
+                .height = height,
+            };
+            _ = self.drawCodePanel(renderer, view, code_font, title_font, rect, preview.node, true, preview.scroll, 0, preview.call_line);
+        }
+        // Each file: a line along the inside of its callers, and its name outside.
+        const step = if (ring.angles.len > 1) ring.angles[1] - ring.angles[0] else 6;
+        const reach = @max(1, step * 0.3); // how far a line goes past its end dots
         for (ring.files) |file| {
             const is_aimed = is_aiming and aim.nearest >= file.first and aim.nearest <= file.last;
-            drawArc(renderer, center_x, center_y, ring_radius, ring.angles[file.first] - half_step, ring.angles[file.last] + half_step, if (is_aimed) 1.5 else 1, if (is_aimed) theme.graph_edge_lit else theme.graph_port);
-            var buffer: [128]u8 = undefined;
-            const label = std.fmt.bufPrint(&buffer, "{s} {d}", .{ file.name, file.last - file.first + 1 }) catch file.name;
-            const label_x, const label_y = pointOnRing(center_x, center_y, ring_radius + 26, (ring.angles[file.first] + ring.angles[file.last]) / 2);
-            renderer.drawText(code_font, label, @round(label_x - code_font.measureLineWidth(label)), @round(label_y - code_font.line_height_in_points / 2), if (is_aimed) accent else theme.graph_edge_lit);
+            drawArc(renderer, center_x, center_y, ring.radius - 9, ring.angles[file.first] - reach, ring.angles[file.last] + reach, 2, if (is_aimed) theme.graph_edge_lit else theme.graph_port);
+            const label_x, const label_y = pointOnRing(center_x, center_y, ring.radius + 24, (ring.angles[file.first] + ring.angles[file.last]) / 2);
+            renderer.drawText(code_font, file.name, @round(label_x - code_font.measureLineWidth(file.name)), @round(label_y - code_font.line_height_in_points / 2), if (is_aimed) accent else theme.graph_edge_lit);
         }
-        // What's caught: a bracket outside the ring along each run (the sweep going on, brighter).
+        // What's caught: a bracket just outside the ring along each run, fainter once done.
+        var faint = accent;
+        faint[3] *= 0.55;
         var position: usize = 0;
         while (position < ring.callers.len) {
-            if (!ring.isCaught(position)) {
+            if (!ring.caught[position]) {
                 position += 1;
                 continue;
             }
             const first = position;
-            while (position < ring.callers.len and ring.isCaught(position)) position += 1;
-            const last = position - 1;
-            const is_sweeping = ring.isSweeping(first) or ring.isSweeping(last);
-            var color = accent;
-            if (!is_sweeping) color[3] *= 0.55;
-            drawArc(renderer, center_x, center_y, ring_radius + 10, ring.angles[first] - 1.2, ring.angles[last] + 1.2, 3, color);
+            while (position < ring.callers.len and ring.caught[position]) position += 1;
+            drawArc(renderer, center_x, center_y, ring.radius + 10, ring.angles[first] - reach, ring.angles[position - 1] + reach, 3, faint);
         }
-        // The callers: a dot each, with a line to the ball from those being swept.
-        for (ring.angles, 0..) |angle, caller| {
-            const x, const y = pointOnRing(center_x, center_y, ring_radius, angle);
+        // The sweep going on: from where the ball crossed out, to just behind it.
+        if (ring.sweep) |sweep| {
+            const from = ring.angles[sweep.from];
+            const to = ring.shown_sweep_end;
+            drawArc(renderer, center_x, center_y, ring.radius + 10, @min(from, to) - reach, @max(from, to) + reach, 3, accent);
+        }
+        // The callers: a dot each, growing and filling as it's caught, with a line to the
+        // ball from those being swept.
+        for (ring.angles, ring.shown_caught, 0..) |angle, shown, caller| {
+            const x, const y = pointOnRing(center_x, center_y, ring.radius, angle);
             if (ring.isSweeping(caller)) {
                 var line_color = accent;
-                line_color[3] *= 0.5;
+                line_color[3] *= 0.5 * shown;
                 renderer.drawLine(ring.ball_x, ring.ball_y, x, y, 0.75, line_color);
             }
-            const is_caught = ring.isCaught(caller);
-            drawDot(renderer, x, y, if (is_caught) 5 else 3.5, if (is_caught) accent else theme.graph_node_background, accent);
+            drawDot(renderer, x, y, 3.5 + 1.5 * shown, mixColors(theme.graph_node_background, accent, shown), accent);
         }
         // The caller pointed at, by name, just inside the ring.
         if (is_aiming) {
@@ -2048,7 +2155,7 @@ pub const GraphView = struct {
             var buffer: [256]u8 = undefined;
             const name = index.functions.items[function_id].name;
             const label = if (index.typeNameOf(function_id)) |type_name| std.fmt.bufPrint(&buffer, "{s}.{s}", .{ type_name, name }) catch name else name;
-            const x, const y = pointOnRing(center_x, center_y, ring_radius - 14, ring.angles[aim.nearest]);
+            const x, const y = pointOnRing(center_x, center_y, ring.radius - 24, ring.angles[aim.nearest]);
             const top = @round(y - code_font.line_height_in_points / 2);
             // On a background, since it can run over the box.
             renderer.drawRect(.{ .x = @round(x) - 4, .y = top - 1, .width = code_font.measureLineWidth(label) + 8, .height = code_font.line_height_in_points + 2 }, .{ .fill_color = theme.graph_node_background, .corner_radii = @splat(corner_radius) });
@@ -2222,6 +2329,13 @@ fn drawDashedLine(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f3
         const to = @min(along + dash, length) / length;
         renderer.drawLine(start_x + (end_x - start_x) * from, start_y + (end_y - start_y) * from, start_x + (end_x - start_x) * to, start_y + (end_y - start_y) * to, 1, color);
     }
+}
+
+/// Part way from one colour to another (0: all `from`, 1: all `to`).
+fn mixColors(from: kit.Color, to: kit.Color, amount: f32) kit.Color {
+    var mixed: kit.Color = undefined;
+    for (&mixed, from, to) |*channel, start, end| channel.* = start + (end - start) * amount;
+    return mixed;
 }
 
 /// A round dot with a border, centred at (x, y) on screen.
