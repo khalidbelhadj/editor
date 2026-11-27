@@ -13,9 +13,9 @@
 //! function called, beside the line (or folds it away again). Cmd-clicking the call in
 //! the code does the same, and glides over to it. Boxes already there never move.
 //!
-//! Hovering a port, or a closed box, opens a popover on the box's side with the code of
-//! the function it leads to (or its own): you can move into it and scroll it, and click
-//! its header to follow the call (or open the box) for good.
+//! Hovering a port opens a popover on the box's side with the code of the function it
+//! leads to; hovering a closed box opens one under it with its own code. You can move into
+//! it and scroll it, and click a port popover's header to follow the call for good.
 //!
 //!   ┌ > TextView.insertAtCursor   text_view.zig ┐
 //!   │ 136  pub fn insertAtCursor(self, text) {  │
@@ -1028,8 +1028,8 @@ pub const GraphView = struct {
         return null;
     }
 
-    /// Where the popover goes on screen: just right of the box (level with the port, or
-    /// with the box's top), or left of it when there's no room on the right. It's drawn
+    /// Where the popover goes on screen: for a port, just right of the box, level with the
+    /// port (or left of it when there's no room); for a closed box, under it. It's drawn
     /// at full size, whatever the zoom, so it can be read when zoomed out.
     fn popoverRect(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, popover: Popover) kit.Rect {
         const node = &self.nodes.items[popover.anchor.node];
@@ -1040,19 +1040,31 @@ pub const GraphView = struct {
         const line_count: f32 = @floatFromInt(@min(target.lineCount(), popover_max_lines));
         const header_height = if (popover.anchor.hasHeader()) headerHeight(code_font) else 0;
         const height = header_height + 2 * header_padding + line_count * code_font.line_height_in_points;
-        const anchor_y = switch (popover.anchor.kind) {
-            .port => port_y: {
-                const edge_index = self.firstEdgeOfPort(popover.anchor.node, popover.anchor.kind.port) orelse break :port_y view.y(node.y);
-                _, const y = self.arrowStart(self.edges.items[edge_index], code_font);
-                break :port_y view.y(y) - headerHeight(code_font) / 2;
+        const area = view.area;
+        switch (popover.anchor.kind) {
+            // A port's popover goes beside the box, level with the port: where the call leads.
+            .port => |port| {
+                const anchor_y = port_y: {
+                    const edge_index = self.firstEdgeOfPort(popover.anchor.node, port) orelse break :port_y view.y(node.y);
+                    _, const y = self.arrowStart(self.edges.items[edge_index], code_font);
+                    break :port_y view.y(y) - headerHeight(code_font) / 2;
+                };
+                const right_of_box = view.x(node.x + node.width) + popover_gap;
+                const fits_right = right_of_box + width <= area.x + area.width;
+                const x = if (fits_right) right_of_box else view.x(node.x) - popover_gap - width;
+                const y = std.math.clamp(anchor_y, area.y, @max(area.y, area.y + area.height - height));
+                return .{ .x = @round(x), .y = @round(y), .width = width, .height = height };
             },
-            .closed_box => view.y(node.y),
-        };
-        const right_of_box = view.x(node.x + node.width) + popover_gap;
-        const fits_right = right_of_box + width <= view.area.x + view.area.width;
-        const x = if (fits_right) right_of_box else view.x(node.x) - popover_gap - width;
-        const y = std.math.clamp(anchor_y, view.area.y, @max(view.area.y, view.area.y + view.area.height - height));
-        return .{ .x = @round(x), .y = @round(y), .width = width, .height = height };
+            // A closed box's popover goes under it (or over it, when there's no room below),
+            // like the box opened: it's the box's own code.
+            .closed_box => {
+                const below_box = view.y(node.y + node.height) + popover_gap;
+                const fits_below = below_box + height <= area.y + area.height;
+                const y = if (fits_below) below_box else view.y(node.y) - popover_gap - height;
+                const x = std.math.clamp(view.x(node.x), area.x, @max(area.x, area.x + area.width - width));
+                return .{ .x = @round(x), .y = @round(y), .width = width, .height = height };
+            },
+        }
     }
 
     /// How far a popover's code can scroll sideways: the widest line, less the room for it.
@@ -1075,7 +1087,12 @@ pub const GraphView = struct {
     fn isOverPopover(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, mouse: kit.Mouse) bool {
         const popover = self.popover orelse return false;
         const rect = self.popoverRect(view, code_font, title_font, popover);
-        const with_gap: kit.Rect = .{ .x = rect.x - popover_gap - port_reach, .y = rect.y, .width = rect.width + 2 * (popover_gap + port_reach), .height = rect.height };
+        // The gap is beside it for a port's popover, above and below it for a closed box's.
+        const reach = popover_gap + port_reach;
+        const with_gap: kit.Rect = switch (popover.anchor.kind) {
+            .port => .{ .x = rect.x - reach, .y = rect.y, .width = rect.width + 2 * reach, .height = rect.height },
+            .closed_box => .{ .x = rect.x, .y = rect.y - reach, .width = rect.width, .height = rect.height + 2 * reach },
+        };
         return mouse.isOver(with_gap);
     }
 
