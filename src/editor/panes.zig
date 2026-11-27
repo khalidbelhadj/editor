@@ -197,6 +197,34 @@ pub fn remove(allocator: std.mem.Allocator, root: *Layout, target: *Pane) bool {
     return true;
 }
 
+/// The pane next to `target` on one side, level with its middle (the nearest, if a few
+/// are), or null if it's at that edge of the window.
+pub fn paneBeside(allocator: std.mem.Allocator, root: *Layout, target: *Pane, side: enum { left, right }) ?*Pane {
+    var placed: std.ArrayList(Placed) = .empty;
+    defer placed.deinit(allocator);
+    var dividers: std.ArrayList(Divider) = .empty;
+    defer dividers.deinit(allocator);
+    // Any size will do: only where the panes are next to each other matters.
+    place(root, .{ .x = 0, .y = 0, .width = 10_000, .height = 10_000 }, &placed, &dividers, allocator) catch return null;
+    const target_rect = for (placed.items) |item| {
+        if (item.pane == target) break item.rect;
+    } else return null;
+    const middle_y = target_rect.y + target_rect.height / 2;
+    var best: ?Placed = null;
+    for (placed.items) |item| {
+        if (item.pane == target or middle_y < item.rect.y or middle_y >= item.rect.y + item.rect.height) continue;
+        switch (side) {
+            .right => if (item.rect.x >= target_rect.x + target_rect.width and (best == null or item.rect.x < best.?.rect.x)) {
+                best = item;
+            },
+            .left => if (item.rect.x + item.rect.width <= target_rect.x and (best == null or item.rect.x > best.?.rect.x)) {
+                best = item;
+            },
+        }
+    }
+    return if (best) |item| item.pane else null;
+}
+
 fn find(node: *Layout, target: *Pane) ?*Layout {
     switch (node.*) {
         .pane => |pane| return if (pane == target) node else null,

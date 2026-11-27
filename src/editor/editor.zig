@@ -53,6 +53,8 @@ const FileBuffer = @import("file_buffer.zig").FileBuffer;
 const panes = @import("panes.zig");
 const scrollbar_module = @import("scrollbar.zig");
 const session = @import("session.zig");
+const definitions = @import("definitions.zig");
+const DefinitionList = @import("definition_list.zig").DefinitionList;
 const Pane = panes.Pane;
 
 /// Commands that work wherever you are.
@@ -67,7 +69,8 @@ pub const commands = struct {
     pub const project_search = Command{ .name = "project-search", .description = "Search every file in the project for a regex", .run = projectSearch };
     pub const next_result = Command{ .name = "next-error", .description = "Open the next search result", .run = nextResult };
     pub const previous_result = Command{ .name = "previous-error", .description = "Open the previous search result", .run = previousResult };
-    pub const go_back = Command{ .name = "go-back", .description = "Go back to the view you came from (like search results)", .run = goBack_ };
+    pub const go_back = Command{ .name = "go-back", .description = "Go back to where M-. jumped from, or the view you came from (like search results)", .run = goBack_ };
+    pub const go_to_definition = Command{ .name = "go-to-definition", .description = "Jump to where the name at the cursor is defined", .run = goToDefinition_ };
     pub const visual_line_mode = Command{ .name = "visual-line-mode", .description = "Wrap long lines to fit, or don't", .run = toggleLineWrapping };
     pub const display_line_numbers_mode = Command{ .name = "display-line-numbers-mode", .description = "Show or hide line numbers", .run = toggleLineNumbers };
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
@@ -193,9 +196,15 @@ pub const commands = struct {
         try context.editor.stepSearchResult(.previous);
     }
 
-    /// M-,: back to the view this one was opened from.
+    /// M-,: back to where M-. jumped from; otherwise to the view this one was opened from.
     fn goBack_(context: *Context) !void {
+        if (context.editor.goBackFromDefinition()) return;
         context.editor.goBack();
+    }
+
+    /// M-. (or Cmd+click): where the name at the cursor is defined.
+    fn goToDefinition_(context: *Context) !void {
+        try context.editor.goToDefinition();
     }
 
     /// M-x graph-view: the project's code as a graph (see graph_view.zig), in a buffer
@@ -298,6 +307,7 @@ pub const global_keymap = [_]command.Binding{
     bind("C-x 1", &commands.close_other_panes),
     bind("C-x p s", &commands.project_search),
     bind("M-,", &commands.go_back),
+    bind("M-.", &commands.go_to_definition),
     bind("M-g n", &commands.next_result),
     bind("M-g p", &commands.previous_result),
     bind("M-x", &commands.execute_extended_command),
@@ -415,6 +425,19 @@ const minibuffer_slide_speed = 25;
 /// Longer than any binding; a longer run of unbound keys just starts over.
 const max_sequence_length = 8;
 
+/// One M-.: where it was, and where it went. M-, goes back while the pane it went to still
+/// shows what it went to.
+const DefinitionJump = struct {
+    from_pane: *Pane,
+    from_buffer: *OpenBuffer,
+    from_position: usize,
+    to_pane: *Pane,
+    to_buffer: *OpenBuffer,
+};
+
+/// How many M-. jumps M-, can go back through.
+const max_definition_jumps = 50;
+
 pub const Editor = struct {
     allocator: std.mem.Allocator,
     /// For running programs (git).
@@ -462,6 +485,11 @@ pub const Editor = struct {
     kill_ring: KillRing,
     /// A double click in dired, waiting until the end of the frame to open the entry.
     pending_open_from_dired: bool = false,
+    /// A Cmd+click in a file, asking for the definition of the name clicked on, once the
+    /// frame's drawn (the click has moved the cursor there).
+    pending_go_to_definition: bool = false,
+    /// Where M-. jumped from, most recent last, for M-, to go back to.
+    definition_jumps: std.ArrayList(DefinitionJump) = .empty,
     /// Commands run from M-x, most recent first, no repeats: M-x lists these first.
     command_history: std.ArrayList(*const Command) = .empty,
     /// The last line search (C-s): an empty C-s searches for it again.
@@ -550,6 +578,7 @@ pub const Editor = struct {
         self.allocator.destroy(self.grammar_registry);
         self.kill_ring.deinit();
         self.command_history.deinit(self.allocator);
+        self.definition_jumps.deinit(self.allocator);
         if (self.reload_build) |build| build.finish();
         if (self.reload_session_path) |path| self.allocator.free(path);
     }
@@ -944,6 +973,120 @@ pub const Editor = struct {
         _ = self.buffers.orderedRemove(index);
         self.buffers.append(self.allocator, shown) catch unreachable; // it had room
         self.showBuffer(0);
+    }
+
+    // ---- Go to definition (see definitions.zig) ----
+
+    /// M-.: where the name at the cursor is defined. In this file, the cursor goes there; in
+    /// another, it opens in the pane to the right. If it could be a few places, they're
+    /// listed to pick from.
+    pub fn goToDefinition(self: *Editor) !void {
+        if (self.minibuffer != null) return;
+        const text_view = self.focusedTextView() orelse return;
+        const file = text_view.file;
+        const grammar = self.grammar_registry.forLanguage(file.language) orelse {
+            const name = grammars.grammarNameFor(file.language) orelse return self.showMessage("Can't find definitions in this file", .{});
+            return self.showMessage("No {s} grammar installed: M-x install-grammar", .{name});
+        };
+        if (grammar.definitions == null) return self.showMessage("Can't find definitions in {s} files", .{file.language.displayName() orelse "these"});
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const memory = arena.allocator();
+        // Files with unsaved changes are read as they are here, this one included.
+        var open_files: std.ArrayList(definitions.OpenFile) = .empty;
+        for (self.buffers.items) |open_buffer| {
+            if (open_buffer.view != .text) continue;
+            const open_file = &open_buffer.view.text;
+            if (open_file != file and !open_file.buffer.is_modified) continue;
+            try open_files.append(memory, .{ .path = open_file.path(), .text = open_file.buffer.contiguousText() });
+        }
+        const project_root = files_under.suggestSearchDirectory(directory.parentPath(file.path()));
+        const answer = try definitions.find(memory, .{
+            .grammar = grammar,
+            .language = file.language,
+            .path = file.path(),
+            .text = file.buffer.contiguousText(),
+            .position = text_view.cursor(),
+            .project_root = project_root,
+            .open_files = open_files.items,
+        });
+        switch (answer) {
+            .no_name => self.showMessage("No name at the cursor", .{}),
+            .is_definition => |name| self.showMessage("This is where {s} is defined", .{name}),
+            .not_found => |name| self.showMessage("Couldn't find where {s} is defined", .{name}),
+            .found => |location| try self.jumpToDefinition(location.path, location.position),
+            .several => |locations| try self.openMinibuffer(.{ .definition_list = try DefinitionList.init(self.allocator, nameAtCursor(text_view), locations, project_root) }),
+        }
+    }
+
+    /// The word at the cursor, for the list's prompt.
+    fn nameAtCursor(text_view: *TextView) []const u8 {
+        const text = text_view.file.buffer.contiguousText();
+        var start = @min(text_view.cursor(), text.len);
+        var end = start;
+        while (start > 0 and (std.ascii.isAlphanumeric(text[start - 1]) or text[start - 1] == '_')) start -= 1;
+        while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_')) end += 1;
+        return text[start..end];
+    }
+
+    /// Goes to `position` in the file at `path`, from the selected pane: there, if it's
+    /// this file; otherwise in the pane to the right. Without one, the pane splits, unless
+    /// it's already on the right of another (so jumping on from there stays there, rather
+    /// than splitting again). M-, comes back.
+    pub fn jumpToDefinition(self: *Editor, path: []const u8, position: usize) !void {
+        const from_view = self.focusedTextView() orelse return;
+        const from_pane = self.selected;
+        const from_buffer = self.selected.shows;
+        const from_position = from_view.cursor();
+        const visible_height = from_view.visible_height_in_points;
+        if (!std.mem.eql(u8, path, from_view.path())) {
+            const target = panes.paneBeside(self.allocator, self.layout, self.selected, .right) orelse if (panes.paneBeside(self.allocator, self.layout, self.selected, .left) != null)
+                self.selected
+            else split: {
+                try self.splitSelectedPane(.side_by_side);
+                break :split panes.paneBeside(self.allocator, self.layout, self.selected, .right) orelse self.selected;
+            };
+            self.selectPane(target);
+            try self.openPath(path, null);
+        }
+        const view = self.mainTextView() orelse return;
+        // A pane that's just been given this file hasn't been drawn yet: it's as tall as
+        // the one it came from (they're side by side).
+        if (view.visible_height_in_points == 0) view.visible_height_in_points = visible_height;
+        const clamped = @min(position, view.file.buffer.length());
+        view.goToPosition(clamped);
+        view.flashLine(view.file.buffer.lineOf(clamped));
+        if (self.definition_jumps.items.len == max_definition_jumps) _ = self.definition_jumps.orderedRemove(0);
+        try self.definition_jumps.append(self.allocator, .{
+            .from_pane = from_pane,
+            .from_buffer = from_buffer,
+            .from_position = from_position,
+            .to_pane = self.selected,
+            .to_buffer = self.selected.shows,
+        });
+    }
+
+    /// M-, after M-.: back to where it jumped from, if this pane still shows what it jumped
+    /// to. Returns whether it went back.
+    fn goBackFromDefinition(self: *Editor) bool {
+        if (self.minibuffer != null) return false;
+        const jump = self.definition_jumps.getLastOrNull() orelse return false;
+        if (jump.to_pane != self.selected or self.selected.shows != jump.to_buffer) return false;
+        _ = self.definition_jumps.pop();
+        // The pane it came from may have closed since, or its buffer.
+        var list = self.allPanes();
+        defer list.deinit(self.allocator);
+        if (std.mem.indexOfScalar(*Pane, list.items, jump.from_pane) == null) return false;
+        if (std.mem.indexOfScalar(*OpenBuffer, self.buffers.items, jump.from_buffer) == null) return false;
+        self.selectPane(jump.from_pane);
+        if (jump.from_pane.shows != jump.from_buffer) {
+            // Where it is now (selecting the pane reorders the list).
+            if (std.mem.indexOfScalar(*OpenBuffer, self.buffers.items, jump.from_buffer)) |index| self.showBuffer(index);
+        }
+        const view = self.mainTextView() orelse return true;
+        view.showSearchPosition(@min(jump.from_position, view.file.buffer.length()));
+        return true;
     }
 
     /// Gives a file a syntax tree, if its language's grammar is installed. If it isn't,
@@ -1663,6 +1806,10 @@ pub const Editor = struct {
             self.pending_open_from_dired = false;
             self.runCommand(&dired_module.commands.find_file, null);
         }
+        if (self.pending_go_to_definition) {
+            self.pending_go_to_definition = false;
+            self.runCommand(&commands.go_to_definition, null);
+        }
     }
 
     /// Draws what `pane` shows in `area`. `mouse` and `scroll_delta` are nothing unless the
@@ -1701,6 +1848,7 @@ pub const Editor = struct {
             const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, mouse, look);
             renderer.setClip(null);
             if (clicked) self.afterClick();
+            if (clicked and mouse.command_held and mouse.click_count <= 1) self.pending_go_to_definition = true;
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
                 minimap.draw(renderer, minimap_area, &column, pane.minimap.isDragging());
@@ -1893,6 +2041,9 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "pending_open_from_commit",
         "pending_open_from_results",
         "pending_open_from_dired",
+        "pending_go_to_definition",
+        // Points at panes and buffers by address, which a new session doesn't have.
+        "definition_jumps",
         "minibuffer",
         "pending_keys",
         "pending_key_count",

@@ -90,6 +90,11 @@ pub const TextView = struct {
     /// The last thing searched for: C-s C-s searches for it again.
     last_query_buffer: [Search.max_query_length]u8 = undefined,
     last_query_length: usize = 0,
+    /// A line lit up for a moment, fading: where M-. landed.
+    flash: ?Flash = null,
+
+    const Flash = struct { line: usize, seconds_left: f32 };
+    const flash_seconds = 0.7;
 
     /// A pane's view of `file`, starting where the last pane showing it left off.
     pub fn init(allocator: std.mem.Allocator, file: *FileBuffer, font: *const kit.Font) !TextView {
@@ -112,6 +117,11 @@ pub const TextView = struct {
         const line = @min(line_number -| 1, self.file.buffer.lineCount() - 1);
         self.setCursor(self.file.buffer.lineStart(line));
         self.scrollLineTo(line, .middle);
+    }
+
+    /// Lights `line` up for a moment, so the eye finds it.
+    pub fn flashLine(self: *TextView, line: usize) void {
+        self.flash = .{ .line = line, .seconds_left = flash_seconds };
     }
 
     /// Scrolls so `line` is in the middle, at the top or at the bottom of the view.
@@ -495,6 +505,10 @@ pub const TextView = struct {
         cursor_look: CursorLook,
     ) bool {
         self.visible_height_in_points = area.height;
+        if (self.flash) |*flash| {
+            flash.seconds_left -= seconds_since_last_frame;
+            if (flash.seconds_left <= 0) self.flash = null;
+        }
         // Line numbers take a column on the left; rows wrap at the scrollbar (or minimap).
         self.gutter_width = if (self.shows_line_numbers) self.lineNumberColumnWidth() else 0;
         const right_edge_width = if (self.overlay_width > 0) self.overlay_width else theme.scrollbar_width;
@@ -555,6 +569,11 @@ pub const TextView = struct {
             const row_y = area.y + self.rowTop(row) - offset;
             const row_height = self.rowHeight(row);
             widest_row = @max(widest_row, layout.x_offsets[layout.text.len]);
+            if (self.flash) |flash| if (self.file.buffer.lineOf(self.rowRange(row).start) == flash.line) {
+                var color = theme.definition_flash;
+                color[3] *= flash.seconds_left / flash_seconds;
+                renderer.drawRect(.{ .x = area.x, .y = row_y, .width = area.width, .height = row_height }, .{ .fill_color = color });
+            };
             // With the tree panel open: the node the cursor is in, faintly.
             if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
                 drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.hover_background);
@@ -713,7 +732,13 @@ pub const TextView = struct {
         if (mouse.left_button_was_pressed and self.isInTextArea(mouse, area, content_height)) {
             clicked = true;
             const position = self.positionUnderMouse(mouse, area);
-            if (mouse.shift_held) {
+            if (mouse.command_held) {
+                // Cmd+click: just the cursor, for the editor to go to the definition there.
+                // No drag starts, so moving the mouse afterwards (with the button still
+                // down) doesn't select anything.
+                self.setCursor(position);
+                self.deactivateMark();
+            } else if (mouse.shift_held) {
                 if (!self.mark_active) self.setMark(self.cursor());
                 const mark = self.file.buffer.markerPosition(self.mark_marker);
                 self.drag = .{ .unit = .character, .anchor = .{ .start = mark, .end = mark } };
@@ -1851,6 +1876,7 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "layout_text",
         "layout_x_offsets",
         "rows",
+        "flash",
         "gutter_width",
         "wrap_width",
         "widest_row",

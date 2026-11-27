@@ -49,6 +49,8 @@ pub const pane_divider_active = hex(0x4a4a4a);
 pub const selection_background = hex(0x444444);
 /// Behind the row under the mouse in lists (dired, git status): fainter than the selection.
 pub const hover_background = kit.Color{ 1, 1, 1, 0.06 };
+/// The line M-. lands on, lit up for a moment (fading from this).
+pub const definition_flash = kit.Color{ 0.36, 0.6, 0.76, 0.35 };
 pub const scrollbar = kit.Color{ 1, 1, 1, 0.18 };
 /// The scrollbar while you're dragging it.
 pub const scrollbar_dragging = kit.Color{ 1, 1, 1, 0.32 };

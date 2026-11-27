@@ -21,4 +21,6 @@ test {
     _ = @import("editor.zig");
     _ = @import("panes.zig");
     _ = @import("file_buffer.zig");
+    _ = @import("definitions.zig");
+    _ = @import("definition_list.zig");
 }
