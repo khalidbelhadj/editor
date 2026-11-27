@@ -6,5 +6,9 @@ test {
     _ = @import("keys.zig");
     _ = @import("fuzzy.zig");
     _ = @import("zig_highlight.zig");
+    _ = @import("metal_highlight.zig");
     _ = @import("text_view.zig");
+    _ = @import("diff.zig");
+    _ = @import("git.zig");
+    _ = @import("status_view.zig");
 }

@@ -52,6 +52,12 @@ pub const InputEvent = union(enum) {
 /// Turns an SDL key down event into a `Key`, or null if it's plain typing
 /// (which arrives separately as text input).
 pub fn keyFromSdlKeyEvent(event: c.SDL_KeyboardEvent) ?Key {
+    // Pressing Ctrl, Cmd, Option or Shift on its own isn't a key press yet; it only
+    // changes the next one.
+    switch (event.key) {
+        c.SDLK_LCTRL, c.SDLK_RCTRL, c.SDLK_LGUI, c.SDLK_RGUI, c.SDLK_LALT, c.SDLK_RALT, c.SDLK_LSHIFT, c.SDLK_RSHIFT, c.SDLK_CAPSLOCK => return null,
+        else => {},
+    }
     const key: Key = .{
         .code = event.key,
         .ctrl = event.mod & c.SDL_KMOD_CTRL != 0,

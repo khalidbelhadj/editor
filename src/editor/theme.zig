@@ -61,6 +61,36 @@ pub const syntax_constant = hex(0xf28b86); // true, false, null, undefined
 pub const syntax_function_name = hex(0xea9847); // the name after `fn`
 pub const syntax_variable_name = hex(0xbf93c3); // the name after `const` or `var`
 
+// Diffs: backgrounds for changed lines (and the ribbons joining them), and the thin lines
+// marking where lines are missing on one side.
+pub const diff_deleted = hex(0x4a2b2f);
+pub const diff_inserted = hex(0x2b4532);
+pub const diff_changed = hex(0x2b3c55);
+pub const diff_deleted_marker = hex(0xb4545c);
+pub const diff_header = hex(0x272727); // the bar above each side, naming its file
+pub const diff_gutter = hex(0x1c1c1c); // the strip between the sides, where the ribbons run
+pub const diff_divider = hex(0x333333); // the lines at the gutter's edges
+pub const diff_inserted_marker = hex(0x5cb46c);
+
+// Minimap: laid over the right edge of the view, in place of the scrollbar.
+pub const minimap_width: f32 = 110; // the text view's
+pub const minimap_background = kit.Color{ 0.09, 0.09, 0.09, 0.92 }; // the editor's background, nearly solid
+pub const minimap_visible_box = kit.Color{ 0.47, 0.47, 0.47, 0.18 }; // over the part that's on screen (like VS Code's slider)
+pub const minimap_visible_box_dragging = kit.Color{ 0.6, 0.6, 0.6, 0.28 };
+pub const minimap_text_alpha = 0.75; // how faint the map's text is
+
+// The diff view's scrollbar: a lane per file, with its changes marked (like VS Code's).
+pub const lane_width: f32 = 10;
+pub const lane_track = kit.Color{ 1, 1, 1, 0.03 };
+pub const lane_removed = kit.Color{ 0.61, 0.25, 0.29, 0.9 };
+pub const lane_added = kit.Color{ 0.31, 0.56, 0.36, 0.9 };
+pub const lane_scrollbar_box = kit.Color{ 0.47, 0.47, 0.47, 0.3 }; // over the part on screen
+pub const lane_scrollbar_box_dragging = kit.Color{ 0.6, 0.6, 0.6, 0.45 };
+
+// Git status
+pub const git_added = hex(0x6cbf7a); // the "+12" after a file's name
+pub const git_removed = hex(0xd9666f); // the "-3"
+
 // Cursor blinking, like Emacs's blink-cursor-mode.
 /// Half a blink: the cursor is shown for this long, then hidden for this long.
 pub const cursor_blink_interval_seconds = 0.5;

@@ -6,10 +6,11 @@ struct GpuRect {
     float4 bounds;          // left, top, right, bottom, in points
     float4 fill_color;      // straight (non-premultiplied) red, green, blue, alpha
     float4 border_color;
-    float4 corner_radii;    // top-left, top-right, bottom-right, bottom-left
-    float border_width;
+    float4 corner_radii;    // top-left, top-right, bottom-right, bottom-left (a line: its two ends, x1 y1 x2 y2)
+    float border_width;     // (a line: its thickness)
     float edge_softness;    // how far the edge fades out; 0 = crisp
-    float2 unused_padding;
+    float shape;            // 0 = rounded rect, 1 = line with round ends, 2 = ribbon
+    float unused_padding;
     float4 texture_region;  // which part of the texture to show (UV): left, top, right, bottom
 };
 
@@ -33,6 +34,7 @@ struct VertexOutput {
     float4 border_color             [[flat]];
     float border_width_in_pixels    [[flat]];
     float edge_softness_in_pixels   [[flat]];
+    float shape                     [[flat]];
 };
 
 // Runs 6 times per rect (two triangles). Places this vertex at one corner of the rect.
@@ -77,6 +79,7 @@ vertex VertexOutput rect_vertex(uint vertex_index [[vertex_id]],
     output.border_color = rect.border_color;
     output.border_width_in_pixels = rect.border_width * pixels_per_point;
     output.edge_softness_in_pixels = edge_softness_in_pixels;
+    output.shape = rect.shape;
     return output;
 }
 
@@ -96,6 +99,49 @@ float signed_distance_to_rounded_rect(float2 point, float2 half_size, float4 cor
     return distance_inside + distance_outside - radius;
 }
 
+// Distance from a point to a line from `start` to `end` with round ends, `thickness` wide.
+// Negative inside, like the rounded rect's.
+float signed_distance_to_line(float2 point, float2 start, float2 end, float thickness) {
+    float2 along = end - start;
+    // How far along the line the nearest point is: 0 at `start`, 1 at `end`.
+    float fraction = saturate(dot(point - start, along) / max(dot(along, along), 1e-6));
+    return length(point - (start + along * fraction)) - thickness * 0.5;
+}
+
+// A ribbon: a band across the rect from left to right whose top and bottom edges curve
+// smoothly (smoothstep) from their heights on the left to their heights on the right.
+// `edges` is left top, left bottom, right top, right bottom. Returns the distance from the
+// pixel to the band's nearest edge, at right angles to that edge (negative inside), so
+// the edge can be blended over exactly one pixel however steep it is.
+float signed_distance_to_ribbon(float2 point, float left_x, float width, float4 edges, float min_thickness) {
+    float across = saturate((point.x - left_x) / width);
+    float eased = across * across * (3.0 - 2.0 * across);
+    float top = mix(edges.x, edges.z, eased);
+    float bottom = mix(edges.y, edges.w, eased);
+
+    // The edges' slopes (how far they move down per pixel across): the derivative of
+    // smoothstep is 6a(1 - a), scaled by how far each edge travels.
+    float eased_slope = 6.0 * across * (1.0 - across) / width;
+    float top_slope = (edges.z - edges.x) * eased_slope;
+    float bottom_slope = (edges.w - edges.y) * eased_slope;
+
+    // Too thin to see (a deletion's tip): widen it around its middle.
+    if (bottom - top < min_thickness) {
+        float middle = (top + bottom) * 0.5;
+        float middle_slope = (top_slope + bottom_slope) * 0.5;
+        top = middle - min_thickness * 0.5;
+        bottom = middle + min_thickness * 0.5;
+        top_slope = middle_slope;
+        bottom_slope = middle_slope;
+    }
+
+    // Straight up or down to each edge, then shortened to the distance at right angles:
+    // on a steep edge the nearest point is mostly sideways, not up or down.
+    float above_top = (top - point.y) / sqrt(1.0 + top_slope * top_slope);
+    float below_bottom = (point.y - bottom) / sqrt(1.0 + bottom_slope * bottom_slope);
+    return max(above_top, below_bottom);
+}
+
 // How much of a pixel the shape covers (0..1), from the pixel's distance to the edge.
 float edge_coverage(float distance_to_edge, float edge_softness) {
     if (edge_softness > 0.0) {
@@ -109,6 +155,24 @@ fragment float4 rect_fragment(VertexOutput input [[stage_in]],
                               texture2d<float> texture [[texture(0)]],
                               sampler texture_sampler [[sampler(0)]]) {
     // input.position.xy is this pixel's center in window pixels.
+    if (input.shape > 1.5) {
+        // A ribbon: its four edge heights were passed in the corner radii, its minimum
+        // thickness in the border width. The rect's left and right are where it starts and ends.
+        float left_x = input.center_in_pixels.x - input.half_size_in_pixels.x;
+        float width = 2.0 * input.half_size_in_pixels.x;
+        if (input.position.x < left_x || input.position.x > left_x + width) return float4(0.0);
+        float distance_to_ribbon = signed_distance_to_ribbon(input.position.xy, left_x, width,
+                                                             input.corner_radii_in_pixels, input.border_width_in_pixels);
+        float ribbon_alpha = input.fill_color.a * saturate(0.5 - distance_to_ribbon);
+        return float4(input.fill_color.rgb * ribbon_alpha, ribbon_alpha);
+    }
+    if (input.shape > 0.5) {
+        // A line: its ends were passed in the corner radii, its thickness in the border width.
+        float distance_to_line = signed_distance_to_line(input.position.xy, input.corner_radii_in_pixels.xy,
+                                                         input.corner_radii_in_pixels.zw, input.border_width_in_pixels);
+        float line_alpha = input.fill_color.a * edge_coverage(distance_to_line, input.edge_softness_in_pixels);
+        return float4(input.fill_color.rgb * line_alpha, line_alpha);
+    }
     float2 offset_from_center = input.position.xy - input.center_in_pixels;
     float distance_to_edge = signed_distance_to_rounded_rect(offset_from_center, input.half_size_in_pixels, input.corner_radii_in_pixels);
 

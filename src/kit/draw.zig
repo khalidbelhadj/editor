@@ -55,7 +55,9 @@ pub const GpuRect = extern struct {
     corner_radii: [4]f32,
     border_width: f32,
     edge_softness: f32,
-    unused_padding: [2]f32 = .{ 0, 0 },
+    /// 0 = rounded rect, 1 = line with round ends (see `drawLine`), 2 = ribbon (see `drawRibbon`).
+    shape: f32 = 0,
+    unused_padding: f32 = 0,
     /// Which part of the texture to show: left, top, right, bottom, each 0..1 (a "UV" range).
     texture_region: [4]f32,
 };
@@ -73,11 +75,13 @@ comptime {
     std.debug.assert(@sizeOf(DrawUniforms) == 16);
 }
 
-/// A run of consecutive rects that all use the same texture. Drawn with one draw call.
+/// A run of consecutive rects that all use the same texture and clip. Drawn with one draw call.
 const DrawBatch = struct {
     texture: *c.SDL_GPUTexture,
     first_rect_index: u32,
     rect_count: u32,
+    /// Only this part of the window is drawn to (null: all of it).
+    clip: ?Rect,
 };
 
 pub const Renderer = struct {
@@ -96,6 +100,8 @@ pub const Renderer = struct {
     visible_area: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     /// This frame's screen pixels per point (2 on Retina), for snapping rects to pixels.
     pixels_per_point: f32 = 1,
+    /// While set, drawing only shows inside this rect (see `setClip`).
+    clip: ?Rect = null,
     /// This frame's rects, written straight into `rect_upload_buffer` while it's mapped.
     frame_rects: []GpuRect = &.{},
     rect_count: u32 = 0,
@@ -103,7 +109,7 @@ pub const Renderer = struct {
     batch_count: u32 = 0,
 
     /// Rects past this are ignored. Every letter of text is a rect, so this adds up fast.
-    pub const max_rects_per_frame: u32 = 16384;
+    pub const max_rects_per_frame: u32 = 65536;
     /// Each texture change starts a new batch.
     const max_batches_per_frame = 256;
 
@@ -219,6 +225,7 @@ pub const Renderer = struct {
     /// Rects that fall completely outside `visible_area` will be skipped.
     pub fn beginFrame(self: *Renderer, visible_area: Rect, pixels_per_point: f32) !void {
         self.visible_area = visible_area;
+        self.clip = null;
         self.pixels_per_point = pixels_per_point;
         // cycle = true: if the GPU is still reading last frame's rects, SDL hands us
         // a fresh buffer instead of making us wait or overwriting data in use.
@@ -245,6 +252,46 @@ pub const Renderer = struct {
             .corner_radii = style.corner_radii,
             .border_width = style.border_width,
             .edge_softness = style.edge_softness,
+            .texture_region = .{ 0, 0, 1, 1 },
+        });
+    }
+
+    /// A straight line from (x1, y1) to (x2, y2) with round ends, `thickness` points wide.
+    /// Icons are made of these.
+    pub fn drawLine(self: *Renderer, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: Color) void {
+        const reach = thickness * 0.5 + 1; // the round ends and the antialiased edge
+        self.appendRect(self.white_texture, .{
+            // The quad the shader runs over: the line's bounding box, grown to fit the ends.
+            .bounds = .{ @min(x1, x2) - reach, @min(y1, y2) - reach, @max(x1, x2) + reach, @max(y1, y2) + reach },
+            .fill_color = color,
+            .border_color = .{ 0, 0, 0, 0 },
+            .corner_radii = .{ x1, y1, x2, y2 },
+            .border_width = thickness,
+            .edge_softness = 0,
+            .shape = 1,
+            .texture_region = .{ 0, 0, 1, 1 },
+        });
+    }
+
+    /// The edges of a ribbon: where its top and bottom are at its left and right ends.
+    pub const RibbonEdges = struct { left_top: f32, left_bottom: f32, right_top: f32, right_bottom: f32 };
+
+    /// A band from `x` to `x + width` whose top and bottom curve smoothly (an S-curve)
+    /// from their heights on the left to their heights on the right, like the ribbons
+    /// joining the two sides of a diff. Never thinner than `min_thickness`. The shader
+    /// works out the curve for each pixel, so the edges are smooth at any steepness.
+    pub fn drawRibbon(self: *Renderer, x: f32, width: f32, edges: RibbonEdges, min_thickness: f32, color: Color) void {
+        const top = @min(edges.left_top, edges.right_top) - min_thickness;
+        const bottom = @max(edges.left_bottom, edges.right_bottom) + min_thickness;
+        self.appendRect(self.white_texture, .{
+            // The quad the shader runs over: the whole ribbon.
+            .bounds = .{ x, top, x + width, bottom },
+            .fill_color = color,
+            .border_color = .{ 0, 0, 0, 0 },
+            .corner_radii = .{ edges.left_top, edges.left_bottom, edges.right_top, edges.right_bottom },
+            .border_width = min_thickness,
+            .edge_softness = 0,
+            .shape = 2,
             .texture_region = .{ 0, 0, 1, 1 },
         });
     }
@@ -281,14 +328,34 @@ pub const Renderer = struct {
     }
 
     /// Draws text with its top-left corner at (x, y). '\n' starts a new line.
+    /// Limits what's drawn from now on to `rect` (null: the whole window again). Anything
+    /// that pokes outside it, like the end of a long line, is cut off at its edge. The GPU
+    /// does the cutting (a "scissor" rect), so it's exact and costs nothing per pixel;
+    /// anything entirely outside is skipped before it reaches the GPU at all.
+    pub fn setClip(self: *Renderer, rect: ?Rect) void {
+        self.clip = rect;
+    }
+
+    /// The part of the window drawing can show in right now: the window, cut down to the clip.
+    fn drawableArea(self: *const Renderer) Rect {
+        const view = self.visible_area;
+        const clip = self.clip orelse return view;
+        const left = @max(view.x, clip.x);
+        const top = @max(view.y, clip.y);
+        const right = @min(view.x + view.width, clip.x + clip.width);
+        const bottom = @min(view.y + view.height, clip.y + clip.height);
+        return .{ .x = left, .y = top, .width = @max(0, right - left), .height = @max(0, bottom - top) };
+    }
+
     /// Lines above or below the visible area are skipped without looking at their letters.
     pub fn drawText(self: *Renderer, font: *const Font, text: []const u8, x: f32, y: f32, color: Color) void {
         // Work in pixels, so each line and letter can be snapped to the pixel grid (keeps it sharp).
         const pixels_per_point = font.pixels_per_point;
         const ascent_in_pixels = @round(font.ascent_in_points * pixels_per_point);
         const line_height_in_pixels = @round(font.line_height_in_points * pixels_per_point);
-        const visible_top_in_pixels = self.visible_area.y * pixels_per_point;
-        const visible_bottom_in_pixels = (self.visible_area.y + self.visible_area.height) * pixels_per_point;
+        const drawable = self.drawableArea();
+        const visible_top_in_pixels = drawable.y * pixels_per_point;
+        const visible_bottom_in_pixels = (drawable.y + drawable.height) * pixels_per_point;
 
         var line_top_in_pixels = @round(y * pixels_per_point);
         var lines = std.mem.splitScalar(u8, text, '\n');
@@ -304,7 +371,8 @@ pub const Renderer = struct {
     /// Each letter is a small rect showing that letter's spot in the font's atlas.
     fn drawTextLine(self: *Renderer, font: *const Font, line: []const u8, start_x_in_pixels: f32, baseline_y_in_pixels: f32, color: Color) void {
         const pixels_per_point = font.pixels_per_point;
-        const visible_right_in_pixels = (self.visible_area.x + self.visible_area.width) * pixels_per_point;
+        const drawable = self.drawableArea();
+        const visible_right_in_pixels = (drawable.x + drawable.width) * pixels_per_point;
         var pen_x_in_pixels = start_x_in_pixels;
         var previous_character: ?u8 = null;
 
@@ -351,7 +419,7 @@ pub const Renderer = struct {
 
         // A blurred edge reaches past the rect's bounds, so count that as part of the rect.
         const blur_reach = rect.edge_softness;
-        const view = self.visible_area;
+        const view = self.drawableArea();
         const is_outside_view = rect.bounds[2] + blur_reach < view.x or // left of the view
             rect.bounds[0] - blur_reach > view.x + view.width or // right of it
             rect.bounds[3] + blur_reach < view.y or // above it
@@ -359,10 +427,11 @@ pub const Renderer = struct {
         if (is_outside_view) return;
 
         const continues_current_batch = self.batch_count > 0 and
-            self.batches[self.batch_count - 1].texture == texture;
+            self.batches[self.batch_count - 1].texture == texture and
+            sameClip(self.batches[self.batch_count - 1].clip, self.clip);
         if (!continues_current_batch) {
             if (self.batch_count == max_batches_per_frame) return;
-            self.batches[self.batch_count] = .{ .texture = texture, .first_rect_index = self.rect_count, .rect_count = 0 };
+            self.batches[self.batch_count] = .{ .texture = texture, .first_rect_index = self.rect_count, .rect_count = 0, .clip = self.clip };
             self.batch_count += 1;
         }
 
@@ -411,12 +480,34 @@ pub const Renderer = struct {
             };
             c.SDL_PushGPUVertexUniformData(frame.command_buffer, 0, &uniforms, @sizeOf(DrawUniforms));
             c.SDL_BindGPUFragmentSamplers(render_pass, 0, &.{ .texture = batch.texture, .sampler = self.texture_sampler }, 1);
+            c.SDL_SetGPUScissor(render_pass, &scissorFor(batch.clip, frame));
             // One instance per rect: the vertex shader runs 6 times for each.
             c.SDL_DrawGPUPrimitives(render_pass, vertices_per_rect, batch.rect_count, 0, 0);
         }
         c.SDL_EndGPURenderPass(render_pass);
     }
 };
+
+fn sameClip(a: ?Rect, b: ?Rect) bool {
+    if (a == null and b == null) return true;
+    const first = a orelse return false;
+    const second = b orelse return false;
+    return first.x == second.x and first.y == second.y and first.width == second.width and first.height == second.height;
+}
+
+/// A clip rect in screen pixels, rounded outwards and kept inside the window (no clip:
+/// the whole window).
+fn scissorFor(clip: ?Rect, frame: *const platform.Frame) c.SDL_Rect {
+    const width: i32 = @intCast(frame.width_in_pixels);
+    const height: i32 = @intCast(frame.height_in_pixels);
+    const rect = clip orelse return .{ .x = 0, .y = 0, .w = width, .h = height };
+    const scale = frame.pixels_per_point;
+    const left = std.math.clamp(@as(i32, @intFromFloat(@floor(rect.x * scale))), 0, width);
+    const top = std.math.clamp(@as(i32, @intFromFloat(@floor(rect.y * scale))), 0, height);
+    const right = std.math.clamp(@as(i32, @intFromFloat(@ceil((rect.x + rect.width) * scale))), left, width);
+    const bottom = std.math.clamp(@as(i32, @intFromFloat(@ceil((rect.y + rect.height) * scale))), top, height);
+    return .{ .x = left, .y = top, .w = right - left, .h = bottom - top };
+}
 
 /// Creates a texture and copies red-green-blue-alpha pixels into it.
 /// `bytes_per_row` is the distance from one row of `pixels` to the next.

@@ -33,6 +33,13 @@ const text_view_module = @import("text_view.zig");
 const KillRing = @import("kill_ring.zig").KillRing;
 const CommandList = @import("command_list.zig").CommandList;
 const TextView = text_view_module.TextView;
+const diff_view_module = @import("diff_view.zig");
+const DiffView = diff_view_module.DiffView;
+const status_view_module = @import("status_view.zig");
+const StatusView = status_view_module.StatusView;
+const git = @import("git.zig");
+const minimap = @import("minimap.zig");
+const Buffer = @import("buffer.zig").Buffer;
 
 /// Commands that work wherever you are.
 pub const commands = struct {
@@ -40,6 +47,8 @@ pub const commands = struct {
     pub const find_file_in_directory = Command{ .name = "find-file-in-directory", .description = "Pick a directory, then fuzzy-find any file under it", .run = findFileInDirectory };
     pub const keyboard_quit = Command{ .name = "keyboard-quit", .description = "Cancel what's in progress", .run = keyboardQuit };
     pub const quit = Command{ .name = "save-buffers-kill-terminal", .description = "Quit the editor", .run = quit_ };
+    pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
+    pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const execute_extended_command = Command{ .name = "execute-extended-command", .description = "Run any command by name", .run = executeExtendedCommand };
 
     /// M-x: lists the commands that make sense where you are, recently used first.
@@ -49,6 +58,15 @@ pub const commands = struct {
         const available, const keymaps = editor.commandsForMainView();
         const list = try CommandList.init(editor.allocator, available, keymaps, editor.command_history.items);
         try editor.openMinibuffer(.{ .command_list = list });
+    }
+
+    fn toggleMinimap(context: *Context) !void {
+        context.editor.show_minimap = !context.editor.show_minimap;
+    }
+
+    /// C-x g: the status of the repository the current file or directory is in.
+    fn gitStatus(context: *Context) !void {
+        try context.editor.openStatus();
     }
 
     fn findFile(context: *Context) !void {
@@ -94,6 +112,7 @@ pub const commands = struct {
 pub const global_keymap = [_]command.Binding{
     bind("C-x C-f", &commands.find_file),
     bind("C-x p f", &commands.find_file_in_directory),
+    bind("C-x g", &commands.git_status),
     bind("M-x", &commands.execute_extended_command),
     bind("C-x C-c", &commands.quit),
     bind("C-g", &commands.keyboard_quit),
@@ -106,6 +125,10 @@ const text_view_commands = command.collect(&.{ text_view_module.commands, comman
 const dired_commands = command.collect(&.{ dired_module.commands, commands });
 const text_view_keymaps = [_][]const command.Binding{ &text_view_module.keymap, &global_keymap };
 const dired_keymaps = [_][]const command.Binding{ &dired_module.keymap, &global_keymap };
+const diff_commands = command.collect(&.{ diff_view_module.commands, commands });
+const diff_keymaps = [_][]const command.Binding{ &diff_view_module.keymap, &global_keymap };
+const status_commands = command.collect(&.{ status_view_module.commands, commands });
+const status_keymaps = [_][]const command.Binding{ &status_view_module.keymap, &global_keymap };
 
 /// How many M-x commands to remember.
 const max_command_history = 100;
@@ -131,11 +154,17 @@ pub const CursorLook = enum {
 const MainView = union(enum) {
     text: TextView,
     directory: Dired,
+    /// Two files side by side (started with --diff, or opened from the git status).
+    diff: DiffView,
+    /// The git status (C-x g).
+    status: StatusView,
 
     fn deinit(self: *MainView) void {
         switch (self.*) {
             .text => |*text_view| text_view.deinit(),
             .directory => |*dired| dired.deinit(),
+            .diff => |*diff_view| diff_view.deinit(),
+            .status => |*status_view| status_view.deinit(),
         }
     }
 };
@@ -148,6 +177,8 @@ pub const Fonts = struct {
     code_bold: *const kit.Font,
     /// DM Sans: the title bar.
     title: *const kit.Font,
+    /// JetBrains Mono, tiny: the minimap's text.
+    minimap: *const kit.Font,
 };
 
 /// How fast the minibuffer slides open and closed. See `kit.glideTowards`.
@@ -157,13 +188,20 @@ const max_sequence_length = 8;
 
 pub const Editor = struct {
     allocator: std.mem.Allocator,
+    /// For running programs (git).
+    io: std.Io,
     code_font: *const kit.Font,
     code_bold_font: *const kit.Font,
     title_font: *const kit.Font,
+    minimap_font: *const kit.Font,
     /// Shown as "~" in paths. Empty if $HOME isn't set.
     home_path: []const u8,
 
     main_view: MainView,
+    /// The git status, kept while one of its diffs is open, so q can go back to it.
+    parked_status: ?StatusView = null,
+    /// A click in the git status asking for a diff, opened at the end of the frame.
+    pending_open_from_status: ?status_view_module.OpenRequest = null,
     /// Open while C-x C-f is asking for a file.
     minibuffer: ?Minibuffer = null,
     /// Animated, so the minibuffer slides rather than jumps.
@@ -184,23 +222,41 @@ pub const Editor = struct {
     message_buffer: [256]u8 = undefined,
     message_length: usize = 0,
 
+    /// The minimap on the right of files and diffs (M-x minimap-mode).
+    show_minimap: bool = true,
+    /// The text view's minimap's mouse state.
+    text_minimap: minimap.Minimap = .{},
+
     should_quit: bool = false,
     /// Time since the last key press, for blinking the cursor.
     seconds_since_last_key_press: f32 = 0,
 
     /// Opens `start_path` (a file or directory), or the current directory if null.
-    pub fn init(allocator: std.mem.Allocator, fonts: Fonts, start_path: ?[]const u8) !Editor {
-        const home_path: []const u8 = if (c.getenv("HOME")) |home| std.mem.span(home) else "";
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, fonts: Fonts, start_path: ?[]const u8) !Editor {
         const absolute_start_path = try directory.absolutePath(allocator, start_path orelse ".");
         defer allocator.free(absolute_start_path);
+        return initShowing(allocator, io, fonts, try openMainView(allocator, absolute_start_path, null, fonts.code));
+    }
 
+    /// Opens a side-by-side diff of two files.
+    pub fn initDiff(allocator: std.mem.Allocator, io: std.Io, fonts: Fonts, left_path: []const u8, right_path: []const u8) !Editor {
+        const absolute_left = try directory.absolutePath(allocator, left_path);
+        defer allocator.free(absolute_left);
+        const absolute_right = try directory.absolutePath(allocator, right_path);
+        defer allocator.free(absolute_right);
+        return initShowing(allocator, io, fonts, .{ .diff = try DiffView.open(allocator, absolute_left, absolute_right, fonts.code) });
+    }
+
+    fn initShowing(allocator: std.mem.Allocator, io: std.Io, fonts: Fonts, main_view: MainView) Editor {
         return .{
             .allocator = allocator,
+            .io = io,
             .code_font = fonts.code,
             .code_bold_font = fonts.code_bold,
             .title_font = fonts.title,
-            .home_path = home_path,
-            .main_view = try openMainView(allocator, absolute_start_path, null, fonts.code),
+            .minimap_font = fonts.minimap,
+            .home_path = if (c.getenv("HOME")) |home| std.mem.span(home) else "",
+            .main_view = main_view,
             .minibuffer_height_in_points = fonts.code.line_height_in_points,
             .kill_ring = .{ .allocator = allocator },
         };
@@ -209,6 +265,7 @@ pub const Editor = struct {
     pub fn deinit(self: *Editor) void {
         if (self.minibuffer) |*minibuffer| minibuffer.deinit();
         self.main_view.deinit();
+        if (self.parked_status) |*parked| parked.deinit();
         self.kill_ring.deinit();
         self.command_history.deinit(self.allocator);
     }
@@ -346,6 +403,8 @@ pub const Editor = struct {
         return switch (self.main_view) {
             .text => .{ .keymap = &text_view_module.keymap, .self_insert = &text_view_module.commands.self_insert },
             .directory => .{ .keymap = &dired_module.keymap, .self_insert = null },
+            .diff => .{ .keymap = &diff_view_module.keymap, .self_insert = null },
+            .status => .{ .keymap = &status_view_module.keymap, .self_insert = null },
         };
     }
 
@@ -354,6 +413,8 @@ pub const Editor = struct {
         return switch (self.main_view) {
             .text => .{ text_view_commands, &text_view_keymaps },
             .directory => .{ dired_commands, &dired_keymaps },
+            .diff => .{ diff_commands, &diff_keymaps },
+            .status => .{ status_commands, &status_keymaps },
         };
     }
 
@@ -371,6 +432,14 @@ pub const Editor = struct {
 
     pub fn focusedTextView(self: *Editor) ?*TextView {
         return if (self.main_view == .text) &self.main_view.text else null;
+    }
+
+    pub fn focusedDiff(self: *Editor) ?*DiffView {
+        return if (self.main_view == .diff) &self.main_view.diff else null;
+    }
+
+    pub fn focusedStatus(self: *Editor) ?*StatusView {
+        return if (self.main_view == .status) &self.main_view.status else null;
     }
 
     pub fn focusedDired(self: *Editor) ?*Dired {
@@ -402,6 +471,106 @@ pub const Editor = struct {
         const new_view = try openMainView(self.allocator, path, name_to_select, self.code_font);
         self.main_view.deinit();
         self.main_view = new_view;
+        self.forgetParkedStatus();
+    }
+
+    fn forgetParkedStatus(self: *Editor) void {
+        if (self.parked_status) |*parked| parked.deinit();
+        self.parked_status = null;
+    }
+
+    // ---- Git ----
+
+    /// C-x g: shows the git status of the repository around the current directory
+    /// (the one kept from before a diff, refreshed, if there is one).
+    pub fn openStatus(self: *Editor) !void {
+        if (self.focusedTextView()) |text_view| {
+            if (text_view.buffer.is_modified) {
+                return self.showMessage("{s} has unsaved changes: save it first (C-x C-s)", .{directory.lastPathComponent(text_view.path())});
+            }
+        }
+        if (self.main_view == .status) return self.main_view.status.refresh();
+        var view = if (self.parked_status) |parked| parked_view: {
+            self.parked_status = null;
+            break :parked_view parked;
+        } else StatusView.open(self.allocator, self.io, self.currentDirectory(), self.code_font, self.code_bold_font) catch |err| switch (err) {
+            error.GitFailed => return self.showMessage("Not inside a git repository", .{}),
+            else => return err,
+        };
+        view.refresh() catch {};
+        self.main_view.deinit();
+        self.main_view = .{ .status = view };
+    }
+
+    /// RET on a file in the git status: its full diff, side by side, scrolled to `line`.
+    /// The status is kept, for q to come back to.
+    ///   untracked: nothing (left)   vs  the file
+    ///   unstaged:  the staged version vs  the file
+    ///   staged:    the last commit    vs  the staged version
+    pub fn openDiffFromStatus(self: *Editor, request: status_view_module.OpenRequest) !void {
+        const status_view = self.focusedStatus() orelse return;
+        const allocator = self.allocator;
+        const root = status_view.root();
+        const relative_path = status_view.file(request.file).path;
+        const absolute_path = try directory.joinPath(allocator, root, relative_path);
+        defer allocator.free(absolute_path);
+
+        const head_spec = try std.fmt.allocPrint(allocator, "HEAD:{s}", .{relative_path});
+        defer allocator.free(head_spec);
+        const staged_spec = try std.fmt.allocPrint(allocator, ":{s}", .{relative_path});
+        defer allocator.free(staged_spec);
+        const left_text, const right_text = switch (request.file.section) {
+            .untracked => .{ try allocator.dupe(u8, ""), try readWholeFile(allocator, absolute_path) },
+            .unstaged => .{ try self.gitShow(root, staged_spec), try readWholeFile(allocator, absolute_path) },
+            .staged => .{ try self.gitShow(root, head_spec), try self.gitShow(root, staged_spec) },
+        };
+        defer allocator.free(left_text);
+        defer allocator.free(right_text);
+
+        const left_label = try std.fmt.allocPrint(allocator, "{s}{s}", .{ relative_path, switch (request.file.section) {
+            .untracked => " (new)",
+            .unstaged => " (staged)",
+            .staged => " (HEAD)",
+        } });
+        defer allocator.free(left_label);
+        const right_label = try std.fmt.allocPrint(allocator, "{s}{s}", .{ relative_path, if (request.file.section == .staged) " (staged)" else "" });
+        defer allocator.free(right_label);
+
+        var diff_view = try DiffView.openTexts(
+            allocator,
+            .{ .text = left_text, .path = absolute_path, .label = left_label },
+            .{ .text = right_text, .path = absolute_path, .label = right_label },
+            self.code_font,
+        );
+        diff_view.showRightLine(request.line);
+        self.forgetParkedStatus();
+        self.parked_status = status_view.*; // moved, not copied: the main view stops owning it
+        self.main_view = .{ .diff = diff_view };
+    }
+
+    /// q in a diff opened from the git status: back to the status, refreshed.
+    pub fn returnToStatus(self: *Editor) void {
+        var parked = self.parked_status orelse return;
+        self.parked_status = null;
+        parked.refresh() catch {};
+        self.main_view.deinit();
+        self.main_view = .{ .status = parked };
+    }
+
+    /// `git show <spec>`: a file as it is in a commit or staged. Empty if it isn't there
+    /// (a file new since that commit).
+    fn gitShow(self: *Editor, root: []const u8, spec: []const u8) ![]u8 {
+        return git.runGit(self.allocator, self.io, root, &.{ "show", spec }) catch |err| switch (err) {
+            error.GitFailed => self.allocator.dupe(u8, ""),
+            else => err,
+        };
+    }
+
+    /// A file's contents (empty if it can't be read, like a deleted file).
+    fn readWholeFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+        var buffer = Buffer.initFromFile(allocator, path) catch return allocator.dupe(u8, "");
+        defer buffer.deinit();
+        return allocator.dupe(u8, buffer.contiguousText());
     }
 
     fn openMainView(allocator: std.mem.Allocator, path: []const u8, name_to_select: ?[]const u8, font: *const kit.Font) !MainView {
@@ -419,6 +588,8 @@ pub const Editor = struct {
         return switch (self.main_view) {
             .directory => |dired| dired.path,
             .text => |text_view| directory.parentPath(text_view.path()),
+            .diff => |diff_view| directory.parentPath(diff_view.rightPath()),
+            .status => |status_view| status_view.root(),
         };
     }
 
@@ -454,9 +625,33 @@ pub const Editor = struct {
         switch (self.main_view) {
             // While the minibuffer has focus, the text cursor is an outline, like Emacs.
             .text => |*text_view| {
+                // The minimap lies over the right edge, in place of the scrollbar, when
+                // there's room for it. It gets the mouse before the text.
+                const shows_minimap = self.show_minimap and main_area.width > 4 * theme.minimap_width;
+                const minimap_area: kit.Rect = .{ .x = main_area.x + main_area.width - theme.minimap_width, .y = main_area.y, .width = theme.minimap_width, .height = main_area.height };
+                text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
+                if (shows_minimap) {
+                    const column = text_view.minimapColumn(self.minimap_font);
+                    if (self.text_minimap.handleMouse(minimap_area, &column, app.mouse)) |line| text_view.centerOnLine(line);
+                }
                 const clicked = text_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, if (self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused));
                 if (clicked) self.afterClick();
+                if (shows_minimap) {
+                    const column = text_view.minimapColumn(self.minimap_font);
+                    minimap.draw(renderer, minimap_area, &column, self.text_minimap.isDragging());
+                }
                 app.setPointer(if (text_view.wantsTextPointer(app.mouse, main_area)) .text else .arrow);
+            },
+            .diff => |*diff_view| {
+                diff_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, self.home_path);
+                app.setPointer(.arrow);
+            },
+            .status => |*status_view| {
+                // Opened after this view is drawn, since opening replaces it.
+                if (status_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse)) |request| {
+                    self.pending_open_from_status = request;
+                }
+                app.setPointer(.arrow);
             },
             .directory => |*dired| {
                 const outcome = dired.draw(renderer, font, self.code_bold_font, main_area, self.home_path, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, now_in_seconds);
@@ -477,6 +672,11 @@ pub const Editor = struct {
             self.drawEchoArea(renderer, minibuffer);
         }
 
+        if (self.pending_open_from_status) |request| {
+            self.pending_open_from_status = null;
+            self.afterClick();
+            self.openDiffFromStatus(request) catch |err| self.showError(err);
+        }
         if (self.pending_open_from_dired) {
             self.pending_open_from_dired = false;
             self.runCommand(&dired_module.commands.find_file, null);
@@ -511,6 +711,12 @@ pub const Editor = struct {
         const full_title = switch (self.main_view) {
             .text => |text_view| directory.formatPathForDisplay(&path_buffer, text_view.path(), self.home_path, false),
             .directory => |dired| directory.formatPathForDisplay(&path_buffer, dired.path, self.home_path, true),
+            // "old.zig  vs  new.zig", or just the path for two versions of one file.
+            .diff => |diff_view| if (std.mem.eql(u8, diff_view.leftPath(), diff_view.rightPath()))
+                directory.formatPathForDisplay(&path_buffer, diff_view.rightPath(), self.home_path, false)
+            else
+                std.fmt.bufPrint(&path_buffer, "{s}  vs  {s}", .{ directory.lastPathComponent(diff_view.leftPath()), directory.lastPathComponent(diff_view.rightPath()) }) catch "",
+            .status => |status_view| directory.formatPathForDisplay(&path_buffer, status_view.root(), self.home_path, true),
         };
         var fitted_buffer: [1024]u8 = undefined;
         const side_margin = buttons_right_edge + 16;
@@ -528,6 +734,8 @@ pub const Editor = struct {
         var name_buffer: [512]u8 = undefined;
         const status, const name = switch (self.main_view) {
             .text => |text_view| .{ if (text_view.buffer.is_modified) "**" else "--", directory.lastPathComponent(text_view.path()) },
+            .diff => |diff_view| .{ "%%", directory.lastPathComponent(diff_view.rightPath()) },
+            .status => |status_view| .{ "%%", directory.lastPathComponent(status_view.root()) },
             .directory => |dired| .{ "%%", if (std.mem.eql(u8, dired.path, "/"))
                 "/"
             else

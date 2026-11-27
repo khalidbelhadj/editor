@@ -1,0 +1,55 @@
+//! The app's icons, all in one place and all drawn the same way.
+//!
+//! Each icon is a few straight lines on a 24 x 24 grid, 2 units thick with round ends:
+//! the same grid and stroke the Lucide icon set uses (lucide.dev), so an icon made of
+//! straight lines can be copied from there by its coordinates. Lines are drawn by the
+//! GPU as shapes, not pictures, so icons are sharp at any size and take any color.
+
+const draw = @import("draw.zig");
+
+pub const Icon = enum {
+    chevron_right,
+    chevron_down,
+};
+
+/// The standard sizes, in points. Pick one of these rather than a one-off number,
+/// so icons line up across the app.
+pub const Size = enum(u8) {
+    small = 12,
+    medium = 16,
+    large = 20,
+
+    pub fn points(self: Size) f32 {
+        return @floatFromInt(@intFromEnum(self));
+    }
+};
+
+/// One line from (x1, y1) to (x2, y2) on the 24 x 24 grid.
+const Line = [4]f32;
+
+fn linesOf(icon: Icon) []const Line {
+    return switch (icon) {
+        // Lucide "chevron-right": 9,6 -> 15,12 -> 9,18
+        .chevron_right => &.{ .{ 9, 6, 15, 12 }, .{ 15, 12, 9, 18 } },
+        // Lucide "chevron-down": 6,9 -> 12,15 -> 18,9
+        .chevron_down => &.{ .{ 6, 9, 12, 15 }, .{ 12, 15, 18, 9 } },
+    };
+}
+
+const grid_size = 24;
+const stroke_width = 2;
+
+/// Draws `icon` in a square of `size` points with its top-left corner at (x, y).
+pub fn drawIcon(renderer: *draw.Renderer, icon: Icon, x: f32, y: f32, size: Size, color: draw.Color) void {
+    const scale = size.points() / grid_size;
+    for (linesOf(icon)) |line| {
+        renderer.drawLine(
+            x + line[0] * scale,
+            y + line[1] * scale,
+            x + line[2] * scale,
+            y + line[3] * scale,
+            stroke_width * scale,
+            color,
+        );
+    }
+}

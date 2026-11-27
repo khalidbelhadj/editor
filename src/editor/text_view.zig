@@ -4,8 +4,9 @@
 
 const std = @import("std");
 const kit = @import("kit");
+const minimap = @import("minimap.zig");
 const theme = @import("theme.zig");
-const zig_highlight = @import("zig_highlight.zig");
+const syntax = @import("syntax.zig");
 const directory = @import("directory.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const buffer_module = @import("buffer.zig");
@@ -43,12 +44,15 @@ pub const TextView = struct {
     drag: ?Drag = null,
     scroll: kit.Scroll = .{},
     scrollbar: Scrollbar = .{},
+    /// How wide an overlay over the right edge is (the minimap), which takes the
+    /// scrollbar's place and its clicks. 0: none, so the scrollbar shows.
+    overlay_width: f32 = 0,
     /// Set when the cursor moves, so the next draw scrolls it into view.
     cursor_moved: bool = false,
     /// From the last draw, for paging with C-v and M-v.
     visible_height_in_points: f32 = 0,
-    /// .zig and .zon files get syntax highlighting.
-    is_zig: bool,
+    /// Which language to highlight the file as (from its extension).
+    language: syntax.Language,
     /// What starts a line comment in this file's language, for M-;.
     comment_prefix: []const u8,
     /// Where C-l put the cursor's line last time: it cycles middle, top, bottom.
@@ -70,7 +74,7 @@ pub const TextView = struct {
             .cursor_marker = cursor_marker,
             .mark_marker = mark_marker,
             .font = font,
-            .is_zig = std.mem.endsWith(u8, file_path, ".zig") or std.mem.endsWith(u8, file_path, ".zon"),
+            .language = syntax.Language.forPath(file_path),
             .comment_prefix = commentPrefixFor(file_path),
         };
     }
@@ -176,6 +180,23 @@ pub const TextView = struct {
 
     fn contentHeight(self: *const TextView) f32 {
         return self.rowTop(self.rowCount()) + theme.top_padding;
+    }
+
+    /// What the minimap shows for this file, and which part of it is on screen.
+    pub fn minimapColumn(self: *TextView, minimap_font: *const kit.Font) minimap.Column {
+        const line_height = self.lineHeight();
+        return .{
+            .lines = .{ .text_and_line_starts = .{ .text = self.buffer.contiguousText(), .line_starts = self.buffer.line_starts.items } },
+            .language = self.language,
+            .font = minimap_font,
+            .view_first_line = (self.scroll.offset_in_points - theme.top_padding) / line_height,
+            .view_line_count = self.visible_height_in_points / line_height,
+        };
+    }
+
+    /// Scrolls (gliding) so `line` is in the middle of the view. For the minimap.
+    pub fn centerOnLine(self: *TextView, line: f32) void {
+        self.scroll.target_offset_in_points = theme.top_padding + line * self.lineHeight() - self.visible_height_in_points / 2;
     }
 
     /// Lays out one row with the font: its text, and where each byte of it is drawn. Valid
@@ -303,7 +324,7 @@ pub const TextView = struct {
         const content_height = self.contentHeight();
 
         // The scrollbar gets the mouse first; then the text.
-        self.scrollbar.handleMouse(&self.scroll, area, content_height, mouse);
+        if (self.overlay_width == 0) self.scrollbar.handleMouse(&self.scroll, area, content_height, mouse);
         const clicked = if (self.scrollbar.isDragging()) false else self.handleMouse(mouse, area, content_height) catch false;
 
         if (self.cursor_moved) {
@@ -326,15 +347,11 @@ pub const TextView = struct {
             const row_height = self.rowHeight(row);
             if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, row_y, row_height, area);
             if (self.search != null) self.drawSearchMatches(renderer, layout, row_y, row_height);
-            if (self.is_zig) {
-                drawHighlightedRow(renderer, self.font, layout, row_y);
-            } else {
-                renderer.drawText(self.font, layout.text, theme.side_padding, row_y, theme.text);
-            }
+            drawHighlightedRow(renderer, self.font, self.language, layout, theme.side_padding, row_y);
         }
 
         self.drawCursor(renderer, area, cursor_look);
-        self.scrollbar.draw(renderer, area, content_height, offset);
+        if (self.overlay_width == 0) self.scrollbar.draw(renderer, area, content_height, offset);
         return clicked;
     }
 
@@ -386,8 +403,7 @@ pub const TextView = struct {
     // ordinary region: C-w, M-w, DEL and M-; all work on it.
 
     fn isInTextArea(self: *const TextView, mouse: kit.Mouse, area: kit.Rect, content_height: f32) bool {
-        _ = self;
-        const scrollbar_width: f32 = if (content_height > area.height) theme.scrollbar_width else 0;
+        const scrollbar_width: f32 = if (self.overlay_width > 0) self.overlay_width else if (content_height > area.height) theme.scrollbar_width else 0;
         return mouse.x_in_points >= area.x and mouse.x_in_points < area.x + area.width - scrollbar_width and
             mouse.y_in_points >= area.y and mouse.y_in_points < area.y + area.height;
     }
@@ -479,7 +495,7 @@ pub const TextView = struct {
 
 /// One row, laid out by the font: its text, and the x of each byte's left edge (from the
 /// row's left edge), plus one more for the row's end.
-const RowLayout = struct {
+pub const RowLayout = struct {
     /// The buffer position the row starts at.
     start: usize,
     text: []const u8,
@@ -1290,15 +1306,15 @@ fn findBackward(text: []const u8, query: []const u8, before: usize) ?usize {
 
 /// Draws a row token by token, each in its colour, at the x the layout gives its first
 /// character (so tokens sit exactly where drawing the whole row would put them).
-fn drawHighlightedRow(renderer: *kit.Renderer, font: *const kit.Font, layout: RowLayout, y: f32) void {
+pub fn drawHighlightedRow(renderer: *kit.Renderer, font: *const kit.Font, language: syntax.Language, layout: RowLayout, x: f32, y: f32) void {
     var offset: usize = 0;
-    var tokenizer: zig_highlight.LineTokenizer = .{ .line = layout.text };
+    var tokenizer: syntax.LineTokenizer = .init(language, layout.text);
     while (tokenizer.next()) |token| : (offset += token.text.len) {
-        renderer.drawText(font, token.text, theme.side_padding + layout.x_offsets[offset], y, colorFor(token.kind));
+        renderer.drawText(font, token.text, x + layout.x_offsets[offset], y, colorFor(token.kind));
     }
 }
 
-fn colorFor(kind: zig_highlight.TokenKind) kit.Color {
+pub fn colorFor(kind: syntax.TokenKind) kit.Color {
     return switch (kind) {
         .plain, .number => theme.text,
         .keyword => theme.syntax_keyword,
