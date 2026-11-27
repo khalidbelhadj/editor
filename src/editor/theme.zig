@@ -26,6 +26,11 @@ pub const graph_node_background = hex(0x1f1f1f);
 pub const graph_node_border = hex(0x333333);
 pub const graph_edge = hex(0x404040);
 pub const graph_edge_lit = hex(0x8a8a8a);
+/// The code around a box's function, greyed out; the lines making calls, marked (more
+/// when their arrow is lit).
+pub const graph_context_text = hex(0x4e4e4e);
+pub const graph_call_line = hex(0x252525);
+pub const graph_call_line_lit = hex(0x333333);
 /// The line between two panes.
 pub const pane_divider = hex(0x272727);
 /// The line between two panes while it's under the mouse or being dragged.

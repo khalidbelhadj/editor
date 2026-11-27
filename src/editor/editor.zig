@@ -714,6 +714,10 @@ pub const Editor = struct {
         return if (self.shownView().* == .results) &self.shownView().*.results else null;
     }
 
+    pub fn focusedGraph(self: *Editor) ?*GraphView {
+        return if (self.shownView().* == .graph) &self.shownView().*.graph else null;
+    }
+
     pub fn focusedDired(self: *Editor) ?*Dired {
         return if (self.shownView().* == .directory) &self.shownView().*.directory else null;
     }
@@ -1463,7 +1467,7 @@ pub const Editor = struct {
             .results => |*results_view| {
                 if (results_view.draw(renderer, area, scroll_delta, seconds, mouse)) |id| self.pending_open_from_results = id;
             },
-            .graph => |*graph_view| graph_view.draw(renderer, self.title_font, area, if (mouse.is_in_window) app.scroll_delta_x_in_points else 0, scroll_delta, mouse),
+            .graph => |*graph_view| graph_view.draw(renderer, self.code_font, self.title_font, area, if (mouse.is_in_window) app.scroll_delta_x_in_points else 0, scroll_delta, mouse),
             .directory => |*dired| {
                 const outcome = dired.draw(renderer, self.code_font, self.code_bold_font, area, self.home_path, scroll_delta, seconds, mouse, now_in_seconds);
                 if (outcome.clicked) self.afterClick();
