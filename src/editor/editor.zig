@@ -75,6 +75,7 @@ pub const commands = struct {
     pub const display_line_numbers_mode = Command{ .name = "display-line-numbers-mode", .description = "Show or hide line numbers", .run = toggleLineNumbers };
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
     pub const auto_hide_scroll_bars_mode = Command{ .name = "auto-hide-scroll-bars-mode", .description = "Show scrollbars only while scrolling, or always", .run = toggleAutoHideScrollBars };
+    pub const highlight_folded_lines_mode = Command{ .name = "highlight-folded-lines-mode", .description = "Tint folded lines, so you can see at a glance what's folded", .run = toggleHighlightFoldedLines };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
@@ -230,6 +231,11 @@ pub const commands = struct {
     /// whenever there's something to scroll.
     fn toggleAutoHideScrollBars(_: *Context) !void {
         scrollbar_module.auto_hide = !scrollbar_module.auto_hide;
+    }
+
+    /// M-x highlight-folded-lines-mode: folded lines get a faint tint across their row.
+    fn toggleHighlightFoldedLines(context: *Context) !void {
+        context.editor.highlight_folded_lines = !context.editor.highlight_folded_lines;
     }
 
     fn toggleMinimap(context: *Context) !void {
@@ -505,6 +511,8 @@ pub const Editor = struct {
     /// (M-x display-line-numbers-mode), in every pane.
     wrap_lines: bool = true,
     show_line_numbers: bool = true,
+    /// Folded lines tinted (M-x highlight-folded-lines-mode).
+    highlight_folded_lines: bool = false,
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
     main_area_height: f32 = 0,
@@ -1199,6 +1207,7 @@ pub const Editor = struct {
             .wrap_lines = self.wrap_lines,
             .show_line_numbers = self.show_line_numbers,
             .show_minimap = self.show_minimap,
+            .highlight_folded_lines = self.highlight_folded_lines,
             .auto_hide_scroll_bars = scrollbar_module.auto_hide,
             .command_history = history.items,
         };
@@ -1267,6 +1276,7 @@ pub const Editor = struct {
         self.wrap_lines = saved.wrap_lines;
         self.show_line_numbers = saved.show_line_numbers;
         self.show_minimap = saved.show_minimap;
+        self.highlight_folded_lines = saved.highlight_folded_lines;
         scrollbar_module.auto_hide = saved.auto_hide_scroll_bars;
         self.command_history.clearRetainingCapacity();
         for (saved.command_history) |name| {
@@ -1834,9 +1844,10 @@ pub const Editor = struct {
             text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
             text_view.wraps_lines = self.wrap_lines;
             text_view.shows_line_numbers = self.show_line_numbers;
+            text_view.highlights_folded_lines = self.highlight_folded_lines;
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
-                if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |line| text_view.centerOnLine(line);
+                if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |map_row| text_view.centerOnLine(column.fileLine(map_row));
             }
             // The wheel scrolls whichever side the mouse is over. Only the selected pane
             // shows a live cursor; the others show where theirs is with an outline.
@@ -2016,7 +2027,7 @@ pub const Editor = struct {
 };
 
 test "every Editor field is saved in a session, or deliberately left out" {
-    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers" }, &.{
+    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers", "highlight_folded_lines" }, &.{
         // Set up again when it starts.
         "allocator",
         "io",

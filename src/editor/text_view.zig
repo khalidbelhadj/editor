@@ -69,6 +69,9 @@ pub const TextView = struct {
     wraps_lines: bool = false,
     /// Line numbers down the left edge (Emacs's display-line-numbers-mode).
     shows_line_numbers: bool = false,
+    /// Folded lines tinted across their row (M-x highlight-folded-lines-mode). Set by the
+    /// editor before each draw, like `shows_line_numbers`.
+    highlights_folded_lines: bool = false,
     /// The screen rows the lines are drawn as (see "Rows" below).
     rows: Rows = .{},
     /// From the last draw: how wide the line numbers' column is, and how wide a row of
@@ -98,8 +101,15 @@ pub const TextView = struct {
     folds: std.ArrayList(Fold) = .empty,
     /// Changed whenever a fold is added or removed, so the rows are worked out again.
     folds_version: u64 = 0,
+    /// What the minimap shows while lines are folded: the lines still showing, and a
+    /// band on each folded one (see `minimapColumn`).
+    minimap_lines: std.ArrayList(usize) = .empty,
+    minimap_bands: std.ArrayList(minimap.Band) = .empty,
     /// From the last draw: where each folded line's "..." is, so a click can unfold it.
     fold_markers: std.ArrayList(FoldMarker) = .empty,
+    /// From the last draw: the chevron beside the line under the mouse, if it can fold
+    /// (or is folded), for a click to fold or unfold it.
+    fold_chevron: ?FoldMarker = null,
     /// C-='s steps: the selection before each, so C-- can go back down them. Only while
     /// the selection is still the one C= made (`last_expansion`).
     expansions: std.ArrayList(structure.Range) = .empty,
@@ -314,12 +324,11 @@ pub const TextView = struct {
     }
 
     /// After a folded line's text: "..." in a pill a click opens, then how the fold ends
-    /// (`}` or `};`).
+    /// (`}` or `};`). With highlight-folded-lines-mode, the row is tinted too (drawn
+    /// before the text, by `drawFoldedLineTint`).
     fn drawFoldMarker(self: *TextView, renderer: *kit.Renderer, row: usize, layout: RowLayout, text_left: f32, y: f32) void {
+        if (!self.isFoldedRow(row)) return;
         const line = self.file.buffer.lineOf(layout.start);
-        const is_last_row = row + 1 == self.rows.line_first_rows.items[line + 1];
-        if (!is_last_row or line + 2 >= self.rows.line_first_rows.items.len) return;
-        if (self.rows.line_first_rows.items[line + 1] != self.rows.line_first_rows.items[line + 2]) return; // the next line isn't folded
         // The last folded line, trimmed: how the fold ends.
         var last_line = line + 1;
         while (last_line + 2 < self.rows.line_first_rows.items.len and self.rows.line_first_rows.items[last_line + 1] == self.rows.line_first_rows.items[last_line + 2]) last_line += 1;
@@ -416,7 +425,68 @@ pub const TextView = struct {
             if (self.foldStartingOn(marker.line)) |index| self.removeFold(index);
             return true;
         }
+        if (self.fold_chevron) |chevron| if (mouse.isOver(chevron.rect)) {
+            self.toggleFoldOnLine(chevron.line);
+            return true;
+        };
         return false;
+    }
+
+    /// Whether `row` is the last row of a line whose next lines are folded away.
+    fn isFoldedRow(self: *TextView, row: usize) bool {
+        const first_rows = self.rows.line_first_rows.items;
+        const line = self.file.buffer.lineOf(self.rowRange(row).start);
+        if (line + 2 >= first_rows.len or row + 1 != first_rows[line + 1]) return false;
+        return first_rows[line + 1] == first_rows[line + 2];
+    }
+
+    /// A faint blue across a folded line's row, from the left edge to the right.
+    fn drawFoldedLineTint(self: *TextView, renderer: *kit.Renderer, row: usize, area: kit.Rect, y: f32) void {
+        if (!self.isFoldedRow(row)) return;
+        renderer.drawRect(.{ .x = area.x, .y = y, .width = area.width, .height = self.rowHeight(row) }, .{ .fill_color = theme.folded_line });
+    }
+
+    /// A chevron's click: unfolds the line's fold, or folds what starts on it.
+    fn toggleFoldOnLine(self: *TextView, line: usize) void {
+        if (self.foldStartingOn(line)) |index| return self.removeFold(index);
+        const root = self.syntaxRoot() orelse return;
+        const range = structure.foldStartingOnLine(root, self.file.buffer.contiguousText(), self.file.buffer.lineStart(line)) orelse return;
+        self.addFold(range) catch return;
+        // The cursor moves up out of what's now hidden.
+        const cursor_line = self.file.buffer.lineOf(self.cursor());
+        if (cursor_line > line and self.cursor() <= range.end) self.setCursor(range.start);
+    }
+
+    /// Beside the line under the mouse, just before its first character: a chevron, if the
+    /// line can fold (pointing down) or is folded (pointing right).
+    fn drawFoldChevron(self: *TextView, renderer: *kit.Renderer, area: kit.Rect, mouse: kit.Mouse) void {
+        self.fold_chevron = null;
+        if (!mouse.isOver(area) or self.drag != null) return;
+        const sticky_bottom = area.y + @as(f32, @floatFromInt(self.sticky_line_count)) * self.lineHeight();
+        if (mouse.y_in_points < sticky_bottom) return;
+        const tree = if (self.file.syntax_tree) |*tree| tree else return;
+        const row = self.rowAt(mouse.y_in_points - area.y + self.scroll.offset_in_points);
+        if (!self.isFirstRowOfLine(row)) return;
+        const line = self.file.buffer.lineOf(self.rowRange(row).start);
+        const is_folded = self.foldStartingOn(line) != null;
+        if (!is_folded) {
+            const root = tree.root() orelse return;
+            _ = structure.foldStartingOnLine(root, self.file.buffer.contiguousText(), self.file.buffer.lineStart(line)) orelse return;
+        }
+        // Just before the line's first character (in its indentation, or the gap after
+        // the line number), where it's easy to reach from the text.
+        const layout = self.layoutRow(row) catch return;
+        var first: usize = 0;
+        while (first < layout.text.len and (layout.text[first] == ' ' or layout.text[first] == '\t')) first += 1;
+        const size = kit.IconSize.small.points();
+        const x = @round(@max(area.x, self.contentLeft(area) + layout.x_offsets[first] - size - 2));
+        const row_y = area.y + self.rowTop(row) - self.scroll.offset_in_points;
+        const y = @round(row_y + (self.rowHeight(row) - size) / 2);
+        // A little more than the icon takes the click, so it's easy to hit.
+        const target: kit.Rect = .{ .x = x - 4, .y = row_y, .width = size + 6, .height = self.rowHeight(row) };
+        const color = if (mouse.isOver(target)) theme.text else theme.line_number_current;
+        kit.drawIcon(renderer, if (is_folded) .chevron_right else .chevron_down, x, y, .small, color);
+        self.fold_chevron = .{ .rect = target, .line = line };
     }
 
     /// Lights `line` up for a moment, so the eye finds it.
@@ -450,6 +520,8 @@ pub const TextView = struct {
         }
         self.folds.deinit(self.allocator);
         self.fold_markers.deinit(self.allocator);
+        self.minimap_lines.deinit(self.allocator);
+        self.minimap_bands.deinit(self.allocator);
         self.expansions.deinit(self.allocator);
         if (self.tree_panel) |*panel| panel.deinit();
         self.rows.deinit(self.allocator);
@@ -648,6 +720,9 @@ pub const TextView = struct {
         const offset = self.scroll.offset_in_points;
         const first_line = self.lineAtHeight(offset);
         const last_line = self.lineAtHeight(offset + self.visible_height_in_points);
+        if (self.folds.items.len > 0) folded: {
+            return self.foldedMinimapColumn(minimap_font, first_line, last_line) catch break :folded;
+        }
         return .{
             .lines = .{ .text_and_line_starts = .{ .text = self.file.buffer.contiguousText(), .line_starts = self.file.buffer.line_starts.items } },
             .syntax = if (self.file.syntax_tree) |*tree| .{ .tree = tree, .buffer = &self.file.buffer } else null,
@@ -655,6 +730,44 @@ pub const TextView = struct {
             .view_first_line = first_line,
             .view_line_count = last_line - first_line,
         };
+    }
+
+    /// The minimap with lines folded: only the lines still showing, a blue band on each
+    /// folded one, and the box over the view counted in those lines.
+    fn foldedMinimapColumn(self: *TextView, minimap_font: *const kit.Font, first_line: f32, last_line: f32) !minimap.Column {
+        self.updateRows();
+        if (!self.rows.wraps) return error.NotFolded;
+        self.minimap_lines.clearRetainingCapacity();
+        self.minimap_bands.clearRetainingCapacity();
+        const first_rows = self.rows.line_first_rows.items;
+        for (0..first_rows.len - 1) |line| {
+            if (first_rows[line] == first_rows[line + 1]) continue; // folded away
+            const map_row = self.minimap_lines.items.len;
+            try self.minimap_lines.append(self.allocator, line);
+            const next_is_folded = line + 2 < first_rows.len and first_rows[line + 1] == first_rows[line + 2];
+            if (next_is_folded) try self.minimap_bands.append(self.allocator, .{ .start_line = map_row, .end_line = map_row + 1, .color = theme.minimap_folded_line });
+        }
+        return .{
+            .lines = .{ .text_and_line_starts = .{ .text = self.file.buffer.contiguousText(), .line_starts = self.file.buffer.line_starts.items } },
+            .syntax = if (self.file.syntax_tree) |*tree| .{ .tree = tree, .buffer = &self.file.buffer } else null,
+            .font = minimap_font,
+            .bands = self.minimap_bands.items,
+            .shown_lines = self.minimap_lines.items,
+            .view_first_line = mapRowOfLine(self.minimap_lines.items, first_line),
+            .view_line_count = mapRowOfLine(self.minimap_lines.items, last_line) - mapRowOfLine(self.minimap_lines.items, first_line),
+        };
+    }
+
+    /// Where a line of the file (fractional) is among the minimap's shown lines.
+    fn mapRowOfLine(shown: []const usize, line: f32) f32 {
+        const whole: usize = @intFromFloat(@max(0, line));
+        const row = std.sort.lowerBound(usize, shown, whole, struct {
+            fn order(wanted: usize, item: usize) std.math.Order {
+                return std.math.order(wanted, item);
+            }
+        }.order);
+        const is_shown = row < shown.len and shown[row] == whole;
+        return @as(f32, @floatFromInt(row)) + if (is_shown) line - @as(f32, @floatFromInt(whole)) else 0;
     }
 
     /// Which line is at a height, as a fraction (2.5: halfway down line 2's rows).
@@ -903,6 +1016,7 @@ pub const TextView = struct {
                 color[3] *= flash.seconds_left / flash_seconds;
                 renderer.drawRect(.{ .x = area.x, .y = row_y, .width = area.width, .height = row_height }, .{ .fill_color = color });
             };
+            if (self.highlights_folded_lines and self.rows.wraps) self.drawFoldedLineTint(renderer, row, area, row_y);
             // With the tree panel open: the node the cursor is in, faintly.
             if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
                 drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.hover_background);
@@ -917,6 +1031,8 @@ pub const TextView = struct {
             }
             if (self.rows.wraps) self.drawFoldMarker(renderer, row, layout, text_left, row_y);
         }
+        renderer.setClip(area);
+        self.drawFoldChevron(renderer, area, mouse);
 
         self.widest_row = widest_row;
         self.drawCursor(renderer, area, cursor_look);
@@ -2349,6 +2465,7 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "overlay_width",
         "wraps_lines",
         "shows_line_numbers",
+        "highlights_folded_lines",
         // Worked out again as it's drawn.
         "layout_text",
         "layout_x_offsets",
@@ -2356,6 +2473,9 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "flash",
         // Where things were drawn, and C-='s steps: only for the moment.
         "fold_markers",
+        "fold_chevron",
+        "minimap_lines",
+        "minimap_bands",
         "expansions",
         "last_expansion",
         "sticky_lines",

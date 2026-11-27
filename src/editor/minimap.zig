@@ -6,6 +6,9 @@
 //!
 //! The column only draws and reports clicks. Whoever owns it says what's on screen
 //! (`Column.view_first_line`, `view_line_count`) and does the scrolling.
+//!
+//! With lines folded away, the map shows only the lines still showing (`shown_lines`),
+//! and its rows, the box over the view, the bands and clicks all count those.
 
 const std = @import("std");
 const kit = @import("kit");
@@ -33,6 +36,9 @@ pub const Column = struct {
     /// The tiny font the map's text is drawn in. Its line height is the map's.
     font: *const kit.Font,
     bands: []const Band = &.{},
+    /// The lines the map shows, in order, when some are folded away (null: all of them).
+    /// Then everything else here counts map rows, not lines: row 3 is shown_lines[3].
+    shown_lines: ?[]const usize = null,
     /// What's on screen in the view, in lines (fractional while scrolling).
     view_first_line: f32,
     view_line_count: f32,
@@ -63,7 +69,24 @@ pub const Column = struct {
     };
 
     fn lineCount(self: *const Column) f32 {
-        return @floatFromInt(self.lines.count());
+        return @floatFromInt(self.rowCount());
+    }
+
+    fn rowCount(self: *const Column) usize {
+        return if (self.shown_lines) |shown| shown.len else self.lines.count();
+    }
+
+    /// The file's line a map row shows.
+    fn lineOfRow(self: *const Column, row: usize) usize {
+        return if (self.shown_lines) |shown| shown[row] else row;
+    }
+
+    /// A map row (fractional, from a click) as a line of the file, for the view to centre on.
+    pub fn fileLine(self: *const Column, map_row: f32) f32 {
+        const shown = self.shown_lines orelse return map_row;
+        if (shown.len == 0) return 0;
+        const row: usize = @min(@as(usize, @intFromFloat(@max(0, map_row))), shown.len - 1);
+        return @as(f32, @floatFromInt(shown[row])) + (map_row - @as(f32, @floatFromInt(row)));
     }
 
     /// How far the map is scrolled: none while the whole file fits; otherwise in step with
@@ -128,19 +151,20 @@ pub fn draw(renderer: *kit.Renderer, area: kit.Rect, column: *const Column, is_d
         renderer.drawRect(.{ .x = area.x, .y = top, .width = area.width, .height = @max(height, 1) }, .{ .fill_color = band.color });
     }
 
-    // Only the lines in the column.
-    const line_count = column.lines.count();
-    const first_line: usize = @intFromFloat(@max(0, map_offset / line_height));
-    const last_line = @min(line_count, first_line + @as(usize, @intFromFloat(area.height / line_height)) + 2);
+    // Only the rows in the column.
+    const row_count = column.rowCount();
+    const first_row: usize = @intFromFloat(@max(0, map_offset / line_height));
+    const last_row = @min(row_count, first_row + @as(usize, @intFromFloat(area.height / line_height)) + 2);
     // The colours of every line shown, from the tree, in one go.
     var kinds: []const syntax.TokenKind = &.{};
     var kinds_start: usize = 0;
-    if (column.syntax) |source| if (first_line < last_line) {
-        kinds_start = source.buffer.lineStart(first_line);
-        kinds = source.tree.highlight(source.buffer, kinds_start, source.buffer.lineEnd(last_line - 1));
+    if (column.syntax) |source| if (first_row < last_row) {
+        kinds_start = source.buffer.lineStart(column.lineOfRow(first_row));
+        kinds = source.tree.highlight(source.buffer, kinds_start, source.buffer.lineEnd(column.lineOfRow(last_row - 1)));
     };
-    for (first_line..last_line) |line_index| {
-        const y = area.y + @as(f32, @floatFromInt(line_index)) * line_height - map_offset;
+    for (first_row..last_row) |row| {
+        const line_index = column.lineOfRow(row);
+        const y = area.y + @as(f32, @floatFromInt(row)) * line_height - map_offset;
         const line = column.lines.line(line_index);
         var line_kinds: ?[]const syntax.TokenKind = null;
         if (column.syntax) |source| {

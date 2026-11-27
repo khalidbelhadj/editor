@@ -215,17 +215,7 @@ pub fn functionAround(all: []const Range, position: usize) ?Range {
 pub fn foldAt(root: c.TSNode, text: []const u8, position: usize) ?Range {
     const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..@min(position, text.len)], '\n')) |newline| newline + 1 else 0;
     const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
-    var first = line_start;
-    while (first < line_end and (text[first] == ' ' or text[first] == '\t')) first += 1;
-    if (first < line_end) {
-        var node = namedNodeAt(root, first, first);
-        var best: ?Range = null;
-        while (!c.ts_node_is_null(node) and !isRoot(node) and c.ts_node_start_byte(node) >= line_start) : (node = c.ts_node_parent(node)) {
-            const range = rangeOf(node);
-            if (range.end > line_end) best = range;
-        }
-        if (best) |range| return range;
-    }
+    if (foldStartingOnLine(root, text, line_start)) |range| return range;
     var node = namedNodeAt(root, position, position);
     while (!c.ts_node_is_null(node) and !isRoot(node)) : (node = c.ts_node_parent(node)) {
         const range = rangeOf(node);
@@ -234,6 +224,22 @@ pub fn foldAt(root: c.TSNode, text: []const u8, position: usize) ?Range {
         }
     }
     return null;
+}
+
+/// The biggest thing that starts on the line at `line_start` and carries on below it,
+/// if there is one: what folding that line folds (and whether it gets a fold chevron).
+pub fn foldStartingOnLine(root: c.TSNode, text: []const u8, line_start: usize) ?Range {
+    const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
+    var first = line_start;
+    while (first < line_end and (text[first] == ' ' or text[first] == '\t')) first += 1;
+    if (first >= line_end) return null;
+    var node = namedNodeAt(root, first, first);
+    var best: ?Range = null;
+    while (!c.ts_node_is_null(node) and !isRoot(node) and c.ts_node_start_byte(node) >= line_start) : (node = c.ts_node_parent(node)) {
+        const range = rangeOf(node);
+        if (range.end > line_end) best = range;
+    }
+    return best;
 }
 
 // ---- Tests ----
