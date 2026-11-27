@@ -40,8 +40,10 @@ const bind = command.bind;
 /// it's open, so it doesn't jump around as the list gets shorter while you type.
 pub const visible_candidate_rows = 10;
 const max_input_length = 255;
-/// Longer names are cut off so the details still fit.
-const max_name_column_count = 60;
+/// The longest name that's drawn at all (longer ones are shortened to this).
+const max_name_length = 500;
+/// The narrowest the name column gets in a narrow window, details or not.
+const min_name_column_count = 20;
 
 /// Where the list's contents come from, and the rules that go with them.
 pub const Source = union(enum) {
@@ -451,7 +453,8 @@ pub const Minibuffer = struct {
 
         // Candidate rows: the name, then details. Files show permissions, size and age;
         // commands show their key binding and description.
-        const name_column_count = self.nameColumnCount();
+        const line_columns: usize = @intFromFloat(@max(0, (area.width - 2 * theme.side_padding) / character_width));
+        const name_column_count = self.nameColumnCount(line_columns);
         const details_x = left + columns(name_column_count) * character_width;
         var row: usize = 0;
         while (row < visible_candidate_rows) : (row += 1) {
@@ -471,7 +474,9 @@ pub const Minibuffer = struct {
             const full_name = self.source.name(index);
             // Long names are shortened to fit the column: file-list entries are paths, so
             // their folders are abbreviated first; other names lose their middle.
-            const name_room = columns(name_column_count - 4) * character_width;
+            // The column is the longest name plus a gap of 4; allow a little of the gap, since
+            // measured text can come out a fraction wider than its character count.
+            const name_room = columns(name_column_count - 2) * character_width;
             var name_buffer: [512]u8 = undefined;
             const name = switch (self.source) {
                 .file_list => kit.fitPath(&name_buffer, full_name, font, name_room),
@@ -479,7 +484,7 @@ pub const Minibuffer = struct {
             };
             // The characters that matched what you typed are drawn in blue, showing why
             // this candidate is in the list.
-            var matched = [_]bool{false} ** (max_name_column_count + 1);
+            var matched = [_]bool{false} ** (max_name_length + 1);
             switch (self.source) {
                 .file_browser => FileBrowser.markMatches(name, self.input(), &matched),
                 .file_list => FileList.markMatches(name, self.input(), &matched),
@@ -532,9 +537,11 @@ pub const Minibuffer = struct {
 
     /// Width of the name column, in characters: the longest name on screen plus a
     /// gap of 4, like Emacs's Marginalia. (Directories count their trailing "/".)
-    /// (A command's key binding counts as part of its name here.)
-    fn nameColumnCount(self: *const Minibuffer) usize {
+    /// (A command's key binding counts as part of its name here.) Names only get
+    /// shortened when they don't fit beside the details in `available_columns`.
+    fn nameColumnCount(self: *const Minibuffer, available_columns: usize) usize {
         var longest_name_length: usize = 0;
+        var longest_detail_length: usize = 0;
         const last_visible_match = @min(self.first_visible_match + visible_candidate_rows, self.matching_entry_indices.items.len);
         for (self.matching_entry_indices.items[self.first_visible_match..last_visible_match]) |index| {
             var length = self.source.name(index).len;
@@ -547,11 +554,20 @@ pub const Minibuffer = struct {
                     if (list.bindingText(index, &binding_buffer)) |binding| length += 1 + binding.len;
                 },
                 .prompt => unreachable,
-                .line_search, .buffer_list => {},
+                .line_search => {},
+                .buffer_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len),
             }
             longest_name_length = @max(longest_name_length, length);
         }
-        return @min(longest_name_length, max_name_column_count - 4) + 4;
+        // How much room the details after the name need.
+        const details_columns: usize = switch (self.source) {
+            .file_browser, .file_list => 40, // permissions, size, and how long ago
+            .command_list => 30, // the start of the description, at least
+            .buffer_list => @min(longest_detail_length, 40), // where it is (shortened beyond that)
+            .prompt, .line_search => 0,
+        };
+        const most_name_columns = @max(min_name_column_count, available_columns -| details_columns);
+        return @min(longest_name_length + 4, most_name_columns);
     }
 };
 
