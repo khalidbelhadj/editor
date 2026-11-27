@@ -235,6 +235,7 @@ pub const App = struct {
     /// Returns false once the window has been closed (or Cmd+Q pressed).
     fn collectEvents(self: *App) bool {
         var event: c.SDL_Event = undefined;
+        defer self.mouse.command_held = c.SDL_GetModState() & c.SDL_KMOD_GUI != 0;
         while (c.SDL_PollEvent(&event)) {
             if (event.type == c.SDL_EVENT_QUIT) return false;
             // Text produced by a key pressed with Ctrl or Cmd held (say, a space from

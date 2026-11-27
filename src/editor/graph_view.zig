@@ -7,6 +7,11 @@
 //! greyed out; it scrolls, but only a few lines past the function. An arrow leaves from the
 //! line making the call and goes to the function called.
 //!
+//! It starts from one function, and grows as you follow calls: each line making a call
+//! has a port on the box's edge (hollow until followed), and clicking it brings in the
+//! function called, beside the line (or folds it away again). Cmd-clicking the call in
+//! the code does the same, and glides over to it. Boxes already there never move.
+//!
 //!   ┌ > TextView.insertAtCursor   text_view.zig ┐
 //!   │ 136  pub fn insertAtCursor(self, text) {  │
 //!   │ 137      try self.file.buffer.replace(... ├──> Buffer.replace
@@ -50,6 +55,10 @@ pub const Node = struct {
     kinds: ?[]syntax.TokenKind = null,
     /// Showing the code (or just the header).
     is_open: bool = true,
+    /// In the graph: the starting box, or reached from it through followed calls.
+    is_visible: bool = false,
+    /// Where the graph starts from.
+    is_root: bool = false,
     /// Selected (click it, shift-click, or shift-drag a region over it): dragging any
     /// selected box moves them all.
     is_selected: bool = false,
@@ -92,6 +101,8 @@ pub const Edge = struct {
     call: []const u8,
     /// Which of `from`'s source lines makes the call (found from `call`).
     call_line: ?usize = null,
+    /// Followed: the function called is in the graph (if its caller is).
+    is_followed: bool = false,
     /// Where it passes through the columns it skips: `waypoints[first_waypoint..][0..waypoint_count]`
     /// (set by `layOut`).
     first_waypoint: usize = 0,
@@ -117,6 +128,12 @@ const Press = struct {
     /// It's moved far enough to be a drag, not a click.
     is_drag: bool = false,
 };
+
+/// A port's radius on screen, and how near a click has to be to hit it.
+const port_radius = 4.5;
+const port_reach = 8;
+/// How fast the view glides to a box Cmd-click went to.
+const glide_speed = 12;
 
 /// How far (in points) a press has to move to be a drag rather than a click.
 const drag_threshold = 3;
@@ -199,9 +216,11 @@ pub const GraphView = struct {
     zoom: f32 = 1,
     /// A mouse press, while the button's down: dragging a box or the canvas.
     press: ?Press = null,
-    /// Boxes have been moved by hand: opening or closing one then resizes it where it is,
-    /// rather than laying everything out again.
-    has_moved_nodes: bool = false,
+    /// Set by `a`: lay the boxes out in columns again on the next draw. Otherwise boxes
+    /// stay where they are (opening or closing one resizes it in place).
+    needs_arranging: bool = false,
+    /// Where the view is gliding to (after Cmd-click went to a box), if anywhere.
+    pan_goal: ?[2]f32 = null,
 
     pub fn initSample(allocator: std.mem.Allocator, directory_path: []const u8) !GraphView {
         var self: GraphView = .{ .allocator = allocator, .directory_path = try allocator.dupe(u8, directory_path) };
@@ -223,6 +242,8 @@ pub const GraphView = struct {
             edge.call_line = self.lineCalling(edge);
             try self.edges.append(allocator, edge);
         }
+        self.nodes.items[0].is_root = true;
+        self.nodes.items[0].is_visible = true;
         return self;
     }
 
@@ -246,7 +267,6 @@ pub const GraphView = struct {
         return null;
     }
 
-    /// TAB: opens every box, or closes them all if they're all open.
     /// TAB: opens the selected boxes (every box, with none selected), or closes them if
     /// they're all open.
     pub fn toggleAll(self: *GraphView) void {
@@ -254,16 +274,157 @@ pub const GraphView = struct {
         for (self.nodes.items) |node| any_selected = any_selected or node.is_selected;
         var all_open = true;
         for (self.nodes.items) |node| {
-            if (node.is_selected or !any_selected) all_open = all_open and node.is_open;
+            if (node.is_visible and (node.is_selected or !any_selected)) all_open = all_open and node.is_open;
         }
         for (self.nodes.items) |*node| {
-            if (node.is_selected or !any_selected) node.is_open = !all_open;
+            if (node.is_visible and (node.is_selected or !any_selected)) node.is_open = !all_open;
         }
         self.is_laid_out = false;
     }
 
     fn clearSelection(self: *GraphView) void {
         for (self.nodes.items) |*node| node.is_selected = false;
+    }
+
+    /// `a`: lays the boxes out in columns again.
+    pub fn arrange(self: *GraphView) void {
+        self.needs_arranging = true;
+        self.is_laid_out = false;
+    }
+
+    /// Whether an arrow is drawn: the call's followed, and both ends are in the graph.
+    fn edgeIsShown(self: *const GraphView, edge: Edge) bool {
+        return edge.is_followed and self.nodes.items[edge.from].is_visible and self.nodes.items[edge.to].is_visible;
+    }
+
+    // ---- Following calls ----
+
+    /// Which port a call's arrow leaves from: its line, or (for a closed box, or a call
+    /// whose line wasn't found) the header.
+    fn portOf(self: *const GraphView, edge: Edge) ?usize {
+        return if (self.nodes.items[edge.from].is_open) edge.call_line else null;
+    }
+
+    /// A port: follows every call leaving from it, or, if they're all followed already,
+    /// folds them away.
+    fn togglePort(self: *GraphView, node_index: usize, port: ?usize, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        var all_followed = true;
+        for (self.edges.items) |edge| {
+            if (edge.from == node_index and self.portOf(edge) == port) all_followed = all_followed and edge.is_followed;
+        }
+        for (self.edges.items) |*edge| {
+            if (edge.from == node_index and self.portOf(edge.*) == port) edge.is_followed = !all_followed;
+        }
+        self.updateVisibility(code_font, title_font);
+    }
+
+    /// Cmd-click on a call: follows it, and glides over to the function called.
+    fn followAndGoTo(self: *GraphView, edge_index: usize, area: kit.Rect, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const edge = &self.edges.items[edge_index];
+        edge.is_followed = true;
+        self.updateVisibility(code_font, title_font);
+        self.clearSelection();
+        const target = &self.nodes.items[edge.to];
+        target.is_selected = true;
+        // Centre it (or, if it's taller than the view, its top).
+        const shown_height = @min(target.height, area.height / self.zoom - 2 * view_margin);
+        self.pan_goal = .{
+            target.x + target.width / 2 - area.width / (2 * self.zoom),
+            target.y + shown_height / 2 - area.height / (2 * self.zoom),
+        };
+    }
+
+    /// Works out which boxes are in the graph: the starting one, and every box reached
+    /// from it through followed calls. A box that's just come in is placed beside the
+    /// call leading to it; one that's no longer reached leaves (its followed calls are
+    /// remembered, so following it again brings back what was beyond it).
+    fn updateVisibility(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const node_count = self.nodes.items.len;
+        // Boxes already in place: they're what a new box has to fit around.
+        const settled = self.allocator.alloc(bool, node_count) catch return;
+        defer self.allocator.free(settled);
+        for (self.nodes.items, settled) |*node, *is_settled| {
+            is_settled.* = node.is_visible;
+            node.is_visible = node.is_root;
+        }
+        // Breadth first, so each box is placed after the box calling it.
+        var queue: std.ArrayList(usize) = .empty;
+        defer queue.deinit(self.allocator);
+        for (self.nodes.items, 0..) |node, index| {
+            if (node.is_root) queue.append(self.allocator, index) catch return;
+        }
+        var next: usize = 0;
+        while (next < queue.items.len) : (next += 1) {
+            const caller = queue.items[next];
+            for (self.edges.items) |edge| {
+                if (edge.from != caller or !edge.is_followed or self.nodes.items[edge.to].is_visible) continue;
+                const node = &self.nodes.items[edge.to];
+                node.is_visible = true;
+                queue.append(self.allocator, edge.to) catch return;
+                if (settled[edge.to]) continue;
+                self.placeBeside(edge, settled, code_font, title_font);
+                settled[edge.to] = true;
+            }
+        }
+        for (self.nodes.items) |*node| {
+            if (!node.is_visible) node.is_selected = false;
+        }
+    }
+
+    /// Puts a box that's just come in beside the line calling it, level with it; if a
+    /// box is in the way, it slides down below it (the boxes there never move).
+    fn placeBeside(self: *GraphView, edge: Edge, settled: []const bool, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const node = &self.nodes.items[edge.to];
+        const caller = &self.nodes.items[edge.from];
+        sizeNode(node, code_font, title_font);
+        const line_height = code_font.line_height_in_points;
+        const resting_first = node.function.first_line -| resting_context_lines;
+        node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(resting_first)) * line_height, line_height);
+        _, const start_y = self.arrowStart(edge, code_font);
+        node.x = caller.x + caller.width + column_gap;
+        node.y = @round(start_y - headerHeight(code_font) / 2);
+        var tries: usize = 0;
+        while (tries < self.nodes.items.len) : (tries += 1) {
+            var in_the_way: ?*const Node = null;
+            for (self.nodes.items, settled) |*other, is_settled| {
+                if (!is_settled or other == node) continue;
+                const other_with_gap: kit.Rect = .{ .x = other.x - column_gap / 2, .y = other.y - row_gap, .width = other.width + column_gap, .height = other.height + 2 * row_gap };
+                if (overlaps(other_with_gap, .{ .x = node.x, .y = node.y, .width = node.width, .height = node.height })) in_the_way = other;
+            }
+            const other = in_the_way orelse break;
+            node.y = other.y + other.height + row_gap;
+        }
+    }
+
+    /// The call whose name is under the mouse in an open box's code, if any.
+    fn callUnderMouse(self: *const GraphView, view: View, code_font: *const kit.Font, node_index: usize, mouse: kit.Mouse) ?usize {
+        const node = &self.nodes.items[node_index];
+        if (!node.is_open) return null;
+        const code = codeArea(node, code_font);
+        if (!mouse.isOver(view.rect(code.x, code.y, code.width, code.height))) return null;
+        const line_height = code_font.line_height_in_points;
+        const canvas_y = (mouse.y_in_points - view.origin_y) / view.zoom;
+        const line: usize = @intFromFloat(@max(0, (canvas_y - code.y + node.code_scroll) / line_height));
+        for (self.edges.items, 0..) |edge, index| {
+            if (edge.from != node_index or edge.call_line != line) continue;
+            const start, const end = self.callNameSpan(edge) orelse continue;
+            const text = node.lines.items[line];
+            const text_x = view.x(node.x + side_padding + gutterWidth(node, code_font));
+            const left = text_x + code_font.measureLineWidth(text[0..start]) * view.zoom;
+            const right = text_x + code_font.measureLineWidth(text[0..end]) * view.zoom;
+            if (mouse.x_in_points >= left and mouse.x_in_points < right) return index;
+        }
+        return null;
+    }
+
+    /// Where the called function's name is in the calling line (as byte offsets).
+    fn callNameSpan(self: *const GraphView, edge: Edge) ?[2]usize {
+        const line = edge.call_line orelse return null;
+        const text = self.nodes.items[edge.from].lines.items[line];
+        const call_start = std.mem.indexOf(u8, text, edge.call) orelse return null;
+        const name = self.nodes.items[edge.to].function.name;
+        const name_start = call_start + (std.mem.indexOf(u8, text[call_start..], name) orelse return null);
+        return .{ name_start, name_start + name.len };
     }
 
     /// The region being dragged out with Shift, on screen, if one is.
@@ -311,21 +472,25 @@ pub const GraphView = struct {
     /// which takes a place there like a thin, invisible box: so the arrow gets a lane of
     /// its own, rather than running under a box.
     fn layOut(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) !void {
-        // Once boxes have been moved by hand, they stay where they were put.
-        if (self.has_moved_nodes) {
-            for (self.nodes.items) |*node| sizeNode(node, code_font, title_font);
-            return;
-        }
+        for (self.nodes.items) |*node| sizeNode(node, code_font, title_font);
+        if (!self.needs_arranging) return;
+        self.needs_arranging = false;
         const allocator = self.allocator;
         const columns = try self.assignColumns();
         defer allocator.free(columns);
         var column_count: usize = 0;
-        for (columns) |column| column_count = @max(column_count, column + 1);
+        for (self.nodes.items, columns) |node, column| {
+            if (node.is_visible) column_count = @max(column_count, column + 1);
+        }
 
+        // A slot per box in the graph (`node_slots` says which).
         var slots: std.ArrayList(Slot) = .empty;
         defer slots.deinit(allocator);
-        for (self.nodes.items, columns) |*node, column| {
-            sizeNode(node, code_font, title_font);
+        const node_slots = try allocator.alloc(usize, self.nodes.items.len);
+        defer allocator.free(node_slots);
+        for (self.nodes.items, columns, node_slots) |node, column, *node_slot| {
+            if (!node.is_visible) continue;
+            node_slot.* = slots.items.len;
             try slots.append(allocator, .{ .column = column, .width = node.width, .height = node.height });
         }
         // Waypoints, and the links between neighbouring columns' slots (each arrow, cut
@@ -338,7 +503,8 @@ pub const GraphView = struct {
         for (self.edges.items) |*edge| {
             edge.first_waypoint = self.waypoints.items.len;
             edge.waypoint_count = 0;
-            var previous = edge.from;
+            if (!self.edgeIsShown(edge.*)) continue;
+            var previous = node_slots[edge.from];
             var column = columns[edge.from] + 1;
             while (column < columns[edge.to]) : (column += 1) {
                 const slot = slots.items.len;
@@ -349,7 +515,7 @@ pub const GraphView = struct {
                 edge.waypoint_count += 1;
                 previous = slot;
             }
-            try links.append(allocator, .{ previous, edge.to });
+            try links.append(allocator, .{ previous, node_slots[edge.to] });
         }
 
         // Each column's slots, in order: the first column as given; later ones by the
@@ -395,9 +561,10 @@ pub const GraphView = struct {
         }
         // Centre each column vertically, then put everything where its slot went.
         for (slots.items) |*slot| slot.y += @round((tallest - column_heights[slot.column]) / 2);
-        for (self.nodes.items, slots.items[0..self.nodes.items.len]) |*node, slot| {
-            node.x = slot.x;
-            node.y = slot.y;
+        for (self.nodes.items, node_slots) |*node, node_slot| {
+            if (!node.is_visible) continue;
+            node.x = slots.items[node_slot].x;
+            node.y = slots.items[node_slot].y;
         }
         for (self.waypoints.items, waypoint_slots.items) |*waypoint, slot_index| {
             const slot = slots.items[slot_index];
@@ -417,6 +584,7 @@ pub const GraphView = struct {
         for (0..node_count) |_| {
             var moved = false;
             for (self.edges.items) |edge| {
+                if (!self.edgeIsShown(edge)) continue;
                 if (columns[edge.to] < columns[edge.from] + 1) {
                     columns[edge.to] = columns[edge.from] + 1;
                     moved = true;
@@ -429,7 +597,7 @@ pub const GraphView = struct {
             for (columns, 0..) |*column, index| {
                 var nearest_target: ?usize = null;
                 for (self.edges.items) |edge| {
-                    if (edge.from != index or columns[edge.to] <= column.*) continue;
+                    if (!self.edgeIsShown(edge) or edge.from != index or columns[edge.to] <= column.*) continue;
                     nearest_target = @min(nearest_target orelse columns[edge.to], columns[edge.to]);
                 }
                 if (nearest_target) |target_column| if (target_column - 1 > column.*) {
@@ -447,6 +615,7 @@ pub const GraphView = struct {
         var width: f32 = 0;
         var height: f32 = 0;
         for (self.nodes.items) |node| {
+            if (!node.is_visible) continue;
             width = @max(width, node.x + node.width);
             height = @max(height, node.y + node.height);
         }
@@ -457,7 +626,7 @@ pub const GraphView = struct {
     // Everything is laid out in canvas points; `View` turns those into screen points, with
     // the pan and the zoom.
 
-    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_y: f32, mouse: kit.Mouse) void {
+    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) void {
         const line_height = code_font.line_height_in_points;
         if (!self.is_laid_out) {
             self.layOut(code_font, title_font) catch return;
@@ -466,18 +635,22 @@ pub const GraphView = struct {
         }
         if (!self.has_placed_view) {
             self.has_placed_view = true;
-            // Start with the graph in the middle of the view, or, when it's wider than the
-            // view, with its left end in view.
-            const width, const height = self.canvasSize();
-            self.pan_x = if (width + 2 * view_margin > area.width) -view_margin else @round((width - area.width) / 2);
+            // Start with the first box near the left, halfway down: the graph grows right.
+            _, const height = self.canvasSize();
+            self.pan_x = -view_margin;
             self.pan_y = @round((height - area.height) / 2);
             for (self.nodes.items) |*node| {
                 const resting_first = node.function.first_line -| resting_context_lines;
                 node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(resting_first)) * line_height, line_height);
             }
         }
-        self.handleMouse(View.of(self, area), code_font, scroll_delta_y, mouse);
+        self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_y, mouse);
         if (!self.is_laid_out) return; // a box opened or closed: drawn next frame
+        if (self.pan_goal) |goal| {
+            self.pan_x = kit.glideTowards(self.pan_x, goal[0], glide_speed, seconds);
+            self.pan_y = kit.glideTowards(self.pan_y, goal[1], glide_speed, seconds);
+            if (self.pan_x == goal[0] and self.pan_y == goal[1]) self.pan_goal = null;
+        }
         const view = View.of(self, area);
         const dragging = if (self.press) |press| press.is_drag else false;
         const hovered = if (dragging) null else self.nodeAt(view, mouse);
@@ -487,6 +660,7 @@ pub const GraphView = struct {
         // Arrows first, under the boxes; the hovered box's last, on top of the others.
         for (0..2) |pass| {
             for (self.edges.items) |edge| {
+                if (!self.edgeIsShown(edge)) continue;
                 const is_lit = hovered != null and (edge.from == hovered.? or edge.to == hovered.?);
                 if (is_lit != (pass == 1)) continue;
                 const waypoints = self.waypoints.items[edge.first_waypoint..][0..edge.waypoint_count];
@@ -496,9 +670,11 @@ pub const GraphView = struct {
         }
         const region = self.selectionRegion(mouse);
         for (self.nodes.items, 0..) |*node, index| {
+            if (!node.is_visible) continue;
             // Boxes inside a region being dragged out show as selected already.
             const in_region = if (region) |band| overlaps(band, view.rect(node.x, node.y, node.width, node.height)) else false;
-            self.drawNode(renderer, view, code_font, title_font, node, index, hovered, node.is_selected or in_region);
+            self.drawNode(renderer, view, code_font, title_font, node, index, hovered, node.is_selected or in_region, mouse);
+            self.drawPorts(renderer, view, code_font, index, hovered);
         }
         if (region) |band| {
             renderer.drawRect(band, .{ .fill_color = theme.graph_region_fill, .border_width = 1, .border_color = theme.graph_selected_border });
@@ -510,7 +686,7 @@ pub const GraphView = struct {
         if (!mouse.isOver(view.area)) return null;
         var found: ?usize = null;
         for (self.nodes.items, 0..) |node, index| {
-            if (mouse.isOver(view.rect(node.x, node.y, node.width, node.height))) found = index;
+            if (node.is_visible and mouse.isOver(view.rect(node.x, node.y, node.width, node.height))) found = index;
         }
         return found;
     }
@@ -528,10 +704,11 @@ pub const GraphView = struct {
     /// The wheel zooms (around the mouse), or, over an open box's code, scrolls the code.
     /// A press on a box grabs it, to move it (or, a click on its header, to open or close
     /// it); a press anywhere else grabs the canvas, to pan it.
-    fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, scroll_delta_y: f32, mouse: kit.Mouse) void {
+    fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_y: f32, mouse: kit.Mouse) void {
         const line_height = code_font.line_height_in_points;
         const hovered = self.nodeAt(view, mouse);
         if (scroll_delta_y != 0 and mouse.isOver(view.area) and self.press == null) {
+            self.pan_goal = null;
             const scrolls_code = if (hovered) |index| over_code: {
                 const node = &self.nodes.items[index];
                 const code = codeArea(node, code_font);
@@ -545,7 +722,17 @@ pub const GraphView = struct {
             }
         }
 
-        if (mouse.left_button_was_pressed and mouse.isOver(view.area)) self.startPress(view, code_font, hovered, mouse);
+        if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
+            self.pan_goal = null;
+            // A port, or Cmd on a call, acts straight away (it's not the start of a drag).
+            if (self.portAt(view, code_font, mouse)) |port| {
+                return self.togglePort(port.node, port.line, code_font, title_font);
+            }
+            if (mouse.command_held) if (hovered) |index| if (self.callUnderMouse(view, code_font, index, mouse)) |edge_index| {
+                return self.followAndGoTo(edge_index, view.area, code_font, title_font);
+            };
+            self.startPress(view, code_font, hovered, mouse);
+        }
         const press = &(self.press orelse return);
         const moved_x = mouse.x_in_points - press.mouse_x;
         const moved_y = mouse.y_in_points - press.mouse_y;
@@ -568,7 +755,6 @@ pub const GraphView = struct {
                         if (edge.from == index or edge.to == index) edge.waypoint_count = 0;
                     }
                 }
-                self.has_moved_nodes = true;
             },
             .region => {},
         }
@@ -610,7 +796,7 @@ pub const GraphView = struct {
             },
             .region => if (self.selectionRegion(mouse)) |region| {
                 for (self.nodes.items) |*node| {
-                    if (overlaps(region, view.rect(node.x, node.y, node.width, node.height))) node.is_selected = true;
+                    if (node.is_visible and overlaps(region, view.rect(node.x, node.y, node.width, node.height))) node.is_selected = true;
                 }
             },
             .canvas => if (!press.is_drag) self.clearSelection(),
@@ -648,14 +834,17 @@ pub const GraphView = struct {
         return .{ x, std.math.clamp(line_middle, code.y + line_height / 2, code.y + code.height - line_height / 2) };
     }
 
-    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *const Node, index: usize, hovered: ?usize, looks_selected: bool) void {
+    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *const Node, index: usize, hovered: ?usize, looks_selected: bool, mouse: kit.Mouse) void {
         const area = view.area;
         const box = view.rect(node.x, node.y, node.width, node.height);
         if (box.x > area.x + area.width or box.y > area.y + area.height or box.x + box.width < area.x or box.y + box.height < area.y) return;
         const zoom = view.zoom;
-        renderer.drawRect(box, .{
-            .fill_color = theme.graph_node_background,
-            .corner_radii = @splat(view.size(corner_radius)),
+        const corner_radii: [4]f32 = @splat(view.size(corner_radius));
+        renderer.drawRect(box, .{ .fill_color = theme.graph_node_background, .corner_radii = corner_radii });
+        // The border goes on last, over everything inside (like the header's separator).
+        defer renderer.drawRect(box, .{
+            .fill_color = .{ 0, 0, 0, 0 },
+            .corner_radii = corner_radii,
             .border_width = 1,
             .border_color = if (looks_selected) theme.graph_selected_border else if (hovered == index) theme.graph_edge_lit else theme.graph_node_border,
         });
@@ -687,6 +876,8 @@ pub const GraphView = struct {
         defer renderer.setClip(area);
         const gutter = gutterWidth(node, code_font);
         const digit_width = code_font.measureLineWidth("0");
+        // With Cmd held, the call under the mouse is underlined: Cmd-click follows it.
+        const call_under_mouse = if (mouse.command_held and hovered == index) self.callUnderMouse(view, code_font, index, mouse) else null;
         const first_line: usize = @intFromFloat(@max(0, node.code_scroll / line_height));
         const last_line = @min(node.lineCount(), first_line + node.visibleLineCount() + 1);
         for (first_line..last_line) |line| {
@@ -702,12 +893,64 @@ pub const GraphView = struct {
             renderer.drawTextScaled(code_font, number, view.x(number_right - code_font.measureLineWidth(number)), view.y(line_y), zoom, theme.line_number);
             const text = node.lines.items[line];
             const text_x = view.x(node.x + side_padding + gutter);
+            if (call_under_mouse) |edge_index| if (self.edges.items[edge_index].call_line == line) {
+                if (self.callNameSpan(self.edges.items[edge_index])) |span| {
+                    const left = text_x + code_font.measureLineWidth(text[0..span[0]]) * zoom;
+                    const right = text_x + code_font.measureLineWidth(text[0..span[1]]) * zoom;
+                    renderer.drawRect(.{ .x = left, .y = view.y(line_y + line_height) - 2, .width = right - left, .height = 1 }, .{ .fill_color = theme.syntax_function_name });
+                }
+            };
             if (is_in_function) {
                 drawCodeLine(renderer, code_font, code_line.kindsForLine(node.kinds, node.function.source, text), text, text_x, view.y(line_y), zoom);
             } else {
                 renderer.drawTextScaled(code_font, text, text_x, view.y(line_y), zoom, theme.graph_context_text);
             }
         }
+    }
+
+    /// The ports on a box's right edge: one per line making calls (or one on the header,
+    /// when it's closed). Filled once its calls are followed, hollow until then.
+    fn drawPorts(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, node_index: usize, hovered: ?usize) void {
+        for (self.edges.items, 0..) |edge, index| {
+            if (edge.from != node_index or !self.isFirstOfPort(index)) continue;
+            const port = self.portOf(edge);
+            var all_followed = true;
+            for (self.edges.items) |other| {
+                if (other.from == node_index and self.portOf(other) == port) all_followed = all_followed and other.is_followed;
+            }
+            const x, const y = self.arrowStart(edge, code_font);
+            const center_x = view.x(x);
+            const center_y = view.y(y);
+            const color = if (hovered == node_index) theme.graph_edge_lit else theme.graph_port;
+            renderer.drawRect(.{ .x = center_x - port_radius, .y = center_y - port_radius, .width = 2 * port_radius, .height = 2 * port_radius }, .{
+                .fill_color = if (all_followed) color else theme.graph_node_background,
+                .corner_radii = @splat(port_radius),
+                .border_width = 1.5,
+                .border_color = color,
+            });
+        }
+    }
+
+    /// Whether this is the first of its caller's calls leaving from its port (so each port
+    /// is drawn, and hit, once).
+    fn isFirstOfPort(self: *const GraphView, edge_index: usize) bool {
+        const edge = self.edges.items[edge_index];
+        for (self.edges.items[0..edge_index]) |earlier| {
+            if (earlier.from == edge.from and self.portOf(earlier) == self.portOf(edge)) return false;
+        }
+        return true;
+    }
+
+    /// The port under the mouse, if any: which box, and which line (null: the header).
+    fn portAt(self: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?struct { node: usize, line: ?usize } {
+        for (self.edges.items, 0..) |edge, index| {
+            if (!self.nodes.items[edge.from].is_visible or !self.isFirstOfPort(index)) continue;
+            const x, const y = self.arrowStart(edge, code_font);
+            const distance_x = mouse.x_in_points - view.x(x);
+            const distance_y = mouse.y_in_points - view.y(y);
+            if (distance_x * distance_x + distance_y * distance_y <= port_reach * port_reach) return .{ .node = edge.from, .line = self.portOf(edge) };
+        }
+        return null;
     }
 
     /// The call made on one of a box's lines, if there is one.
@@ -815,11 +1058,17 @@ fn cubicBezier(p0: [2]f32, p1: [2]f32, p2: [2]f32, p3: [2]f32, t: f32) [2]f32 {
 
 pub const commands = struct {
     pub const toggle_all = Command{ .name = "graph-toggle-all", .description = "Show or hide the code in every box", .run = toggleAll };
+    pub const arrange = Command{ .name = "graph-arrange", .description = "Lay the boxes out in columns again", .run = arrange_ };
     pub const back = Command{ .name = "graph-back", .description = "Go back to the buffer you came from", .run = goBack };
 
     fn toggleAll(context: *Context) !void {
         const graph = context.editor.focusedGraph() orelse return;
         graph.toggleAll();
+    }
+
+    fn arrange_(context: *Context) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        graph.arrange();
     }
 
     fn goBack(context: *Context) !void {
@@ -829,6 +1078,7 @@ pub const commands = struct {
 
 pub const keymap = [_]command.Binding{
     bind("TAB", &commands.toggle_all),
+    bind("a", &commands.arrange),
     bind("q", &commands.back),
 };
 

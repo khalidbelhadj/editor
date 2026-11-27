@@ -37,6 +37,8 @@ pub const Mouse = struct {
     click_count: u8 = 0,
     /// Shift was held for the last press (Shift+click usually extends a selection).
     shift_held: bool = false,
+    /// Cmd is held down right now (Cmd+click, and showing what it would do on hover).
+    command_held: bool = false,
     /// The pointer is over the window (so things under it can show they're hovered).
     is_in_window: bool = false,
 
