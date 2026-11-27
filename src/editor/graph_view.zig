@@ -3,7 +3,7 @@
 //! (a key press making its way down to the gap buffer), not a parsed project.
 //!
 //! Each box is a function: its type (for a method), its name, and its file. Opened (click
-//! its header, or TAB for all), it shows the function's code, with the code around it
+//! its chevron, or TAB for all), it shows the function's code, with the code around it
 //! greyed out; it scrolls, but only a few lines past the function. An arrow leaves from the
 //! line making the call and goes to the function called.
 //!
@@ -182,8 +182,9 @@ const Press = struct {
         /// The canvas, to pan it: where the pan was.
         canvas: struct { pan_x: f32, pan_y: f32 },
         /// A box, to move it (and every other selected box with it). A click on its
-        /// header (without dragging, or Shift) opens or closes it.
-        node: struct { index: usize, opens_on_click: bool },
+        /// chevron (without dragging, or Shift) opens or closes it; anywhere else, it
+        /// selects just that box.
+        node: struct { index: usize, on_chevron: bool },
         /// A box's bottom-right corner, to resize it: its size when the drag started.
         corner: struct { index: usize, width: f32, height: f32 },
         /// Empty canvas with Shift held: a region, selecting the boxes it touches.
@@ -247,6 +248,12 @@ const Slot = struct { column: usize, width: f32, height: f32, anchor: f32, x: f3
 const Link = struct { from: usize, to: usize, offset: f32 };
 
 const header_padding = 4;
+/// The chevron button: its size, how far in from the box's edge, its corners, and where
+/// the header's text starts after it.
+const chevron_button_size = 18;
+const chevron_button_inset = 4;
+const chevron_button_radius = 3;
+const header_text_left = chevron_button_inset + chevron_button_size + 4;
 const side_padding = 8;
 const node_min_width = 120;
 /// The widest an open box gets (longer lines are cut off).
@@ -674,8 +681,7 @@ pub const GraphView = struct {
 
     /// A box's size: the header (and the code, when it's open).
     fn sizeNode(node: *Node, code_font: *const kit.Font, title_font: *const kit.Font) void {
-        const chevron = kit.IconSize.small.points() + 4;
-        var header_width = chevron + code_font.measureLineWidth(node.function.name) + 2 * side_padding;
+        var header_width = header_text_left + code_font.measureLineWidth(node.function.name) + side_padding;
         if (node.function.type_name) |type_name| header_width += code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".");
         header_width += 3 * code_font.measureLineWidth(" ") + title_font.measureLineWidth(node.function.file);
         node.width = @max(node_min_width, @ceil(header_width));
@@ -1192,8 +1198,8 @@ pub const GraphView = struct {
     }
 
     /// The wheel zooms (around the mouse), or, over an open box's code, scrolls the code.
-    /// A press on a box grabs it, to move it (or, a click on its header, to open or close
-    /// it); a press anywhere else grabs the canvas, to pan it.
+    /// A press on a box grabs it, to move it (a click selects it, or on its chevron, opens
+    /// or closes it); a press anywhere else grabs the canvas, to pan it.
     fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) void {
         const line_height = code_font.line_height_in_points;
         // The popover gets the mouse first: the wheel scrolls it, and a click on its
@@ -1312,20 +1318,23 @@ pub const GraphView = struct {
             self.clearSelection();
             node.is_selected = true;
         }
-        const on_header = mouse.y_in_points < view.y(node.y + headerHeight(code_font));
-        self.press.?.grabbed = .{ .node = .{ .index = index, .opens_on_click = on_header and !mouse.shift_held } };
+        self.press.?.grabbed = .{ .node = .{ .index = index, .on_chevron = isOnChevron(view, code_font, node, mouse) and !mouse.shift_held } };
         for (self.nodes.items) |*each| {
             each.drag_start_x = each.x;
             each.drag_start_y = each.y;
         }
     }
 
-    /// The button's up: a click on a header opens or closes that box; a region selects
-    /// the boxes it touches; a click on empty canvas clears the selection.
+    /// The button's up: a click on a chevron opens or closes that box, and a click
+    /// elsewhere on a box selects just it; a region selects the boxes it touches; a
+    /// click on empty canvas clears the selection.
     fn endPress(self: *GraphView, view: View, mouse: kit.Mouse) void {
         const press = self.press orelse return;
         switch (press.grabbed) {
-            .node => |grabbed| if (!press.is_drag and grabbed.opens_on_click) {
+            .node => |grabbed| if (!press.is_drag and !mouse.shift_held and !grabbed.on_chevron) {
+                self.clearSelection();
+                self.nodes.items[grabbed.index].is_selected = true;
+            } else if (!press.is_drag and grabbed.on_chevron) {
                 const node = &self.nodes.items[grabbed.index];
                 node.is_open = !node.is_open;
                 self.is_laid_out = false;
@@ -1407,11 +1416,20 @@ pub const GraphView = struct {
             .border_color = if (looks_selected) theme.graph_selected_border else if (hovered == index) theme.graph_edge_lit else theme.graph_node_border,
         });
 
-        // The header: a chevron, "Type.name", and the file on the right.
+        // The header: the chevron button, "Type.name", and the file on the right. The
+        // button shows it's under the mouse, and darker while pressed.
         const header_height = headerHeight(code_font);
+        const button = chevronButton(node, code_font);
+        const on_button = hovered == index and isOnChevron(view, code_font, node, mouse);
+        const is_pressed = on_button and mouse.left_button_is_down and if (self.press) |press| press.grabbed == .node and press.grabbed.node.on_chevron else false;
+        if (on_button) renderer.drawRect(view.rect(button.x, button.y, button.width, button.height), .{
+            .fill_color = if (is_pressed) theme.selection_background else theme.hover_background,
+            .corner_radii = @splat(view.size(chevron_button_radius)),
+        });
         const icon_size = kit.IconSize.small.points();
-        kit.drawIconInPoints(renderer, if (node.is_open) .chevron_down else .chevron_right, view.x(node.x + side_padding - 2), view.y(node.y + (header_height - icon_size) / 2), view.size(icon_size), theme.title_text);
-        var x = node.x + side_padding + icon_size + 2;
+        const icon_inset = (chevron_button_size - icon_size) / 2;
+        kit.drawIconInPoints(renderer, if (node.is_open) .chevron_down else .chevron_right, view.x(button.x + icon_inset), view.y(button.y + icon_inset), view.size(icon_size), if (on_button) theme.text else theme.title_text);
+        var x = node.x + header_text_left;
         const text_y = view.y(node.y + header_padding);
         if (node.function.type_name) |type_name| {
             renderer.drawTextScaled(code_font, type_name, view.x(x), text_y, zoom, theme.syntax_type);
@@ -1534,6 +1552,22 @@ pub const GraphView = struct {
 };
 
 /// The resize grip in a box's bottom-right corner (on hover): two short diagonal strokes.
+/// The chevron button at the start of a box's header (in canvas points): a square
+/// round the icon, which opens and closes the box.
+fn chevronButton(node: *const Node, code_font: *const kit.Font) kit.Rect {
+    return .{
+        .x = node.x + chevron_button_inset,
+        .y = node.y + (GraphView.headerHeight(code_font) - chevron_button_size) / 2,
+        .width = chevron_button_size,
+        .height = chevron_button_size,
+    };
+}
+
+fn isOnChevron(view: View, code_font: *const kit.Font, node: *const Node, mouse: kit.Mouse) bool {
+    const button = chevronButton(node, code_font);
+    return mouse.isOver(view.rect(button.x, button.y, button.width, button.height));
+}
+
 /// The widest line of a box's code, in points (at zoom 1).
 fn codeWidthOf(node: *const Node, code_font: *const kit.Font) f32 {
     var width: f32 = 0;
