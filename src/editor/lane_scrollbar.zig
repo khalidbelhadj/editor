@@ -25,9 +25,10 @@ pub const Lane = struct {
     view_first_line: f32,
     view_line_count: f32,
 
-    /// The whole file fits the height, so a line is this tall.
+    /// The whole file fits the height, so a line is this tall. A file shorter than the
+    /// view keeps the view's scale, so its marks sit level with its lines.
     fn lineHeight(self: *const Lane, area: kit.Rect) f32 {
-        return area.height / @max(1, @as(f32, @floatFromInt(self.line_count)));
+        return area.height / @max(1, @as(f32, @floatFromInt(self.line_count)), self.view_line_count);
     }
 };
 

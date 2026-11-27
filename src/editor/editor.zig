@@ -37,6 +37,8 @@ const diff_view_module = @import("diff_view.zig");
 const DiffView = diff_view_module.DiffView;
 const status_view_module = @import("status_view.zig");
 const StatusView = status_view_module.StatusView;
+const commit_view_module = @import("commit_view.zig");
+const CommitView = commit_view_module.CommitView;
 const git = @import("git.zig");
 const minimap = @import("minimap.zig");
 const Buffer = @import("buffer.zig").Buffer;
@@ -129,6 +131,8 @@ const diff_commands = command.collect(&.{ diff_view_module.commands, commands })
 const diff_keymaps = [_][]const command.Binding{ &diff_view_module.keymap, &global_keymap };
 const status_commands = command.collect(&.{ status_view_module.commands, commands });
 const status_keymaps = [_][]const command.Binding{ &status_view_module.keymap, &global_keymap };
+const commit_commands = command.collect(&.{ commit_view_module.commands, commands });
+const commit_keymaps = [_][]const command.Binding{ &commit_view_module.keymap, &global_keymap };
 
 /// How many M-x commands to remember.
 const max_command_history = 100;
@@ -158,6 +162,8 @@ const MainView = union(enum) {
     diff: DiffView,
     /// The git status (C-x g).
     status: StatusView,
+    /// One commit, opened from the git status.
+    commit: CommitView,
 
     fn deinit(self: *MainView) void {
         switch (self.*) {
@@ -165,6 +171,7 @@ const MainView = union(enum) {
             .directory => |*dired| dired.deinit(),
             .diff => |*diff_view| diff_view.deinit(),
             .status => |*status_view| status_view.deinit(),
+            .commit => |*commit_view| commit_view.deinit(),
         }
     }
 };
@@ -198,10 +205,13 @@ pub const Editor = struct {
     home_path: []const u8,
 
     main_view: MainView,
-    /// The git status, kept while one of its diffs is open, so q can go back to it.
-    parked_status: ?StatusView = null,
-    /// A click in the git status asking for a diff, opened at the end of the frame.
+    /// Views to go back to with q, most recent last: say the git status, then a commit
+    /// opened from it, while one of the commit's diffs is showing.
+    previous_views: std.ArrayList(MainView) = .empty,
+    /// A double click in the git status or a commit asking to open something, opened at
+    /// the end of the frame (opening replaces the view being drawn).
     pending_open_from_status: ?status_view_module.OpenRequest = null,
+    pending_open_from_commit: ?usize = null,
     /// Open while C-x C-f is asking for a file.
     minibuffer: ?Minibuffer = null,
     /// Animated, so the minibuffer slides rather than jumps.
@@ -265,7 +275,8 @@ pub const Editor = struct {
     pub fn deinit(self: *Editor) void {
         if (self.minibuffer) |*minibuffer| minibuffer.deinit();
         self.main_view.deinit();
-        if (self.parked_status) |*parked| parked.deinit();
+        self.forgetPreviousViews();
+        self.previous_views.deinit(self.allocator);
         self.kill_ring.deinit();
         self.command_history.deinit(self.allocator);
     }
@@ -408,6 +419,7 @@ pub const Editor = struct {
             .directory => .{ .keymap = &dired_module.keymap, .self_insert = null },
             .diff => .{ .keymap = &diff_view_module.keymap, .self_insert = null },
             .status => .{ .keymap = &status_view_module.keymap, .self_insert = null },
+            .commit => .{ .keymap = &commit_view_module.keymap, .self_insert = null },
         };
     }
 
@@ -418,6 +430,7 @@ pub const Editor = struct {
             .directory => .{ dired_commands, &dired_keymaps },
             .diff => .{ diff_commands, &diff_keymaps },
             .status => .{ status_commands, &status_keymaps },
+            .commit => .{ commit_commands, &commit_keymaps },
         };
     }
 
@@ -453,6 +466,10 @@ pub const Editor = struct {
         return if (self.main_view == .status) &self.main_view.status else null;
     }
 
+    pub fn focusedCommit(self: *Editor) ?*CommitView {
+        return if (self.main_view == .commit) &self.main_view.commit else null;
+    }
+
     pub fn focusedDired(self: *Editor) ?*Dired {
         return if (self.main_view == .directory) &self.main_view.directory else null;
     }
@@ -482,18 +499,32 @@ pub const Editor = struct {
         const new_view = try openMainView(self.allocator, path, name_to_select, self.code_font);
         self.main_view.deinit();
         self.main_view = new_view;
-        self.forgetParkedStatus();
+        self.forgetPreviousViews();
     }
 
-    fn forgetParkedStatus(self: *Editor) void {
-        if (self.parked_status) |*parked| parked.deinit();
-        self.parked_status = null;
+    fn forgetPreviousViews(self: *Editor) void {
+        for (self.previous_views.items) |*view| view.deinit();
+        self.previous_views.clearRetainingCapacity();
+    }
+
+    /// Shows `new_view`, keeping the current one for q to come back to.
+    fn showKeepingCurrent(self: *Editor, new_view: MainView) !void {
+        try self.previous_views.append(self.allocator, self.main_view); // moved, not copied
+        self.main_view = new_view;
+    }
+
+    /// q: back to the view before this one (a refreshed git status, or a commit).
+    pub fn goBack(self: *Editor) void {
+        var previous = self.previous_views.pop() orelse return;
+        if (previous == .status) previous.status.refresh() catch {};
+        self.main_view.deinit();
+        self.main_view = previous;
     }
 
     // ---- Git ----
 
     /// C-x g: shows the git status of the repository around the current directory
-    /// (the one kept from before a diff, refreshed, if there is one).
+    /// (the one kept from before a commit or diff, refreshed, if there is one).
     pub fn openStatus(self: *Editor) !void {
         if (self.mainTextView()) |text_view| {
             if (text_view.buffer.is_modified) {
@@ -501,9 +532,11 @@ pub const Editor = struct {
             }
         }
         if (self.main_view == .status) return self.main_view.status.refresh();
-        var view = if (self.parked_status) |parked| parked_view: {
-            self.parked_status = null;
-            break :parked_view parked;
+        const kept_status = self.previous_views.items.len > 0 and self.previous_views.items[0] == .status;
+        var view = if (kept_status) kept: {
+            const status = self.previous_views.orderedRemove(0).status;
+            self.forgetPreviousViews(); // anything opened from it
+            break :kept status;
         } else StatusView.open(self.allocator, self.io, self.currentDirectory(), self.code_font, self.code_bold_font) catch |err| switch (err) {
             error.GitFailed => return self.showMessage("Not inside a git repository", .{}),
             else => return err,
@@ -511,6 +544,56 @@ pub const Editor = struct {
         view.refresh() catch {};
         self.main_view.deinit();
         self.main_view = .{ .status = view };
+    }
+
+    /// RET in the git status: a file's diff, or a commit.
+    pub fn openFromStatus(self: *Editor, request: status_view_module.OpenRequest) !void {
+        if (request.item.section == .commits) return self.openCommit(request.item.index);
+        try self.openDiffFromStatus(request);
+    }
+
+    /// A commit from the git status's "Recent commits". The status is kept, for q.
+    fn openCommit(self: *Editor, index: usize) !void {
+        const status_view = self.focusedStatus() orelse return;
+        var commit_view = try CommitView.open(self.allocator, self.io, status_view.root(), status_view.commit(index).hash, self.code_font, self.code_bold_font);
+        errdefer commit_view.deinit();
+        try self.showKeepingCurrent(.{ .commit = commit_view });
+    }
+
+    /// RET on a file in a commit: the file before the commit and after it, side by side,
+    /// at the first change. The commit is kept, for q.
+    pub fn openDiffFromCommit(self: *Editor, file_index: usize) !void {
+        const commit_view = self.focusedCommit() orelse return;
+        const allocator = self.allocator;
+        const relative_path = commit_view.file(file_index).path;
+        const absolute_path = try directory.joinPath(allocator, commit_view.root, relative_path);
+        defer allocator.free(absolute_path);
+        const short_hash = commit_view.details.short_hash;
+
+        // "abc1234^:path" is the file in the commit's parent, "abc1234:path" in the commit.
+        const before_spec = try std.fmt.allocPrint(allocator, "{s}^:{s}", .{ commit_view.details.hash, relative_path });
+        defer allocator.free(before_spec);
+        const after_spec = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ commit_view.details.hash, relative_path });
+        defer allocator.free(after_spec);
+        const before_text = try self.gitShow(commit_view.root, before_spec);
+        defer allocator.free(before_text);
+        const after_text = try self.gitShow(commit_view.root, after_spec);
+        defer allocator.free(after_text);
+
+        const before_label = try std.fmt.allocPrint(allocator, "{s} ({s}^)", .{ relative_path, short_hash });
+        defer allocator.free(before_label);
+        const after_label = try std.fmt.allocPrint(allocator, "{s} ({s})", .{ relative_path, short_hash });
+        defer allocator.free(after_label);
+
+        var diff_view = try DiffView.openTexts(
+            allocator,
+            .{ .text = before_text, .path = absolute_path, .label = before_label },
+            .{ .text = after_text, .path = absolute_path, .label = after_label },
+            self.code_font,
+        );
+        errdefer diff_view.deinit();
+        diff_view.showFirstChange();
+        try self.showKeepingCurrent(.{ .diff = diff_view });
     }
 
     /// RET on a file in the git status: its full diff, side by side, scrolled to `line`.
@@ -522,7 +605,7 @@ pub const Editor = struct {
         const status_view = self.focusedStatus() orelse return;
         const allocator = self.allocator;
         const root = status_view.root();
-        const relative_path = status_view.file(request.file).path;
+        const relative_path = status_view.file(request.item).path;
         const absolute_path = try directory.joinPath(allocator, root, relative_path);
         defer allocator.free(absolute_path);
 
@@ -530,21 +613,22 @@ pub const Editor = struct {
         defer allocator.free(head_spec);
         const staged_spec = try std.fmt.allocPrint(allocator, ":{s}", .{relative_path});
         defer allocator.free(staged_spec);
-        const left_text, const right_text = switch (request.file.section) {
+        const left_text, const right_text = switch (request.item.section) {
             .untracked => .{ try allocator.dupe(u8, ""), try readWholeFile(allocator, absolute_path) },
             .unstaged => .{ try self.gitShow(root, staged_spec), try readWholeFile(allocator, absolute_path) },
             .staged => .{ try self.gitShow(root, head_spec), try self.gitShow(root, staged_spec) },
+            .commits => unreachable, // commits open with openCommit
         };
         defer allocator.free(left_text);
         defer allocator.free(right_text);
 
-        const left_label = try std.fmt.allocPrint(allocator, "{s}{s}", .{ relative_path, switch (request.file.section) {
+        const left_label = try std.fmt.allocPrint(allocator, "{s}{s}", .{ relative_path, switch (request.item.section) {
             .untracked => " (new)",
             .unstaged => " (staged)",
-            .staged => " (HEAD)",
+            .staged, .commits => " (HEAD)",
         } });
         defer allocator.free(left_label);
-        const right_label = try std.fmt.allocPrint(allocator, "{s}{s}", .{ relative_path, if (request.file.section == .staged) " (staged)" else "" });
+        const right_label = try std.fmt.allocPrint(allocator, "{s}{s}", .{ relative_path, if (request.item.section == .staged) " (staged)" else "" });
         defer allocator.free(right_label);
 
         var diff_view = try DiffView.openTexts(
@@ -553,19 +637,9 @@ pub const Editor = struct {
             .{ .text = right_text, .path = absolute_path, .label = right_label },
             self.code_font,
         );
+        errdefer diff_view.deinit();
         diff_view.showRightLine(request.line);
-        self.forgetParkedStatus();
-        self.parked_status = status_view.*; // moved, not copied: the main view stops owning it
-        self.main_view = .{ .diff = diff_view };
-    }
-
-    /// q in a diff opened from the git status: back to the status, refreshed.
-    pub fn returnToStatus(self: *Editor) void {
-        var parked = self.parked_status orelse return;
-        self.parked_status = null;
-        parked.refresh() catch {};
-        self.main_view.deinit();
-        self.main_view = .{ .status = parked };
+        try self.showKeepingCurrent(.{ .diff = diff_view });
     }
 
     /// `git show <spec>`: a file as it is in a commit or staged. Empty if it isn't there
@@ -601,6 +675,7 @@ pub const Editor = struct {
             .text => |text_view| directory.parentPath(text_view.path()),
             .diff => |diff_view| directory.parentPath(diff_view.rightPath()),
             .status => |status_view| status_view.root(),
+            .commit => |commit_view| commit_view.root,
         };
     }
 
@@ -664,6 +739,12 @@ pub const Editor = struct {
                 }
                 app.setPointer(.arrow);
             },
+            .commit => |*commit_view| {
+                if (commit_view.draw(renderer, main_area, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse)) |file_index| {
+                    self.pending_open_from_commit = file_index;
+                }
+                app.setPointer(.arrow);
+            },
             .directory => |*dired| {
                 const outcome = dired.draw(renderer, font, self.code_bold_font, main_area, self.home_path, app.scroll_delta_y_in_points, app.seconds_since_last_frame, app.mouse, now_in_seconds);
                 if (outcome.clicked) self.afterClick();
@@ -686,7 +767,12 @@ pub const Editor = struct {
         if (self.pending_open_from_status) |request| {
             self.pending_open_from_status = null;
             self.afterClick();
-            self.openDiffFromStatus(request) catch |err| self.showError(err);
+            self.openFromStatus(request) catch |err| self.showError(err);
+        }
+        if (self.pending_open_from_commit) |file_index| {
+            self.pending_open_from_commit = null;
+            self.afterClick();
+            self.openDiffFromCommit(file_index) catch |err| self.showError(err);
         }
         if (self.pending_open_from_dired) {
             self.pending_open_from_dired = false;
@@ -728,6 +814,7 @@ pub const Editor = struct {
             else
                 std.fmt.bufPrint(&path_buffer, "{s}  vs  {s}", .{ directory.lastPathComponent(diff_view.leftPath()), directory.lastPathComponent(diff_view.rightPath()) }) catch "",
             .status => |status_view| directory.formatPathForDisplay(&path_buffer, status_view.root(), self.home_path, true),
+            .commit => |commit_view| directory.formatPathForDisplay(&path_buffer, commit_view.root, self.home_path, true),
         };
         var fitted_buffer: [1024]u8 = undefined;
         const side_margin = buttons_right_edge + 16;
@@ -747,6 +834,7 @@ pub const Editor = struct {
             .text => |text_view| .{ if (text_view.buffer.is_modified) "**" else "--", directory.lastPathComponent(text_view.path()) },
             .diff => |diff_view| .{ "%%", directory.lastPathComponent(diff_view.rightPath()) },
             .status => |status_view| .{ "%%", directory.lastPathComponent(status_view.root()) },
+            .commit => |commit_view| .{ "%%", commit_view.details.short_hash },
             .directory => |dired| .{ "%%", if (std.mem.eql(u8, dired.path, "/"))
                 "/"
             else

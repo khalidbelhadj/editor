@@ -27,6 +27,14 @@ pub const ChangedFile = struct {
     changes: []const Change = &.{},
 };
 
+/// One commit, as the status view's "Recent commits" lists it.
+pub const Commit = struct {
+    hash: []const u8,
+    short_hash: []const u8,
+    /// The first line of the message.
+    subject: []const u8,
+};
+
 /// Everything the status view shows. All of it lives in one arena, freed together.
 pub const Status = struct {
     arena: std.heap.ArenaAllocator,
@@ -38,6 +46,8 @@ pub const Status = struct {
     /// Changed in the working tree but not staged.
     unstaged: []const ChangedFile,
     staged: []const ChangedFile,
+    /// The latest commits on this branch, newest first.
+    recent_commits: []const Commit,
 
     /// Reads the status of the repository containing `directory_path`.
     pub fn read(allocator: std.mem.Allocator, io: std.Io, directory_path: []const u8) !Status {
@@ -52,17 +62,29 @@ pub const Status = struct {
         const staged_diff = try runGit(memory, io, root, &.{ "diff", "--cached", "--no-color", "--no-ext-diff", "-U1" });
         const untracked_list = try runGit(memory, io, root, &.{ "ls-files", "--others", "--exclude-standard" });
 
+        // A new repository has no commits yet, which git log reports as an error.
+        const log = runGit(memory, io, root, &.{ "log", "-n", recent_commit_count, "--format=%H%x1f%h%x1f%s" }) catch |err| switch (err) {
+            error.GitFailed => "",
+            else => return err,
+        };
+
         var untracked: std.ArrayList(ChangedFile) = .empty;
         var names = std.mem.tokenizeScalar(u8, untracked_list, '\n');
         while (names.next()) |name| try untracked.append(memory, .{ .path = name });
 
+        const unstaged = try parseDiff(memory, unstaged_diff);
+        const staged = try parseDiff(memory, staged_diff);
+        const recent_commits = try parseLog(memory, log);
+        // The arena is copied into the result last, after everything is allocated from it:
+        // a copy taken earlier wouldn't know about memory allocated after it, and leak it.
         return .{
             .arena = arena,
             .root = root,
             .branch = branch,
             .untracked = untracked.items,
-            .unstaged = try parseDiff(memory, unstaged_diff),
-            .staged = try parseDiff(memory, staged_diff),
+            .unstaged = unstaged,
+            .staged = staged,
+            .recent_commits = recent_commits,
         };
     }
 
@@ -70,6 +92,84 @@ pub const Status = struct {
         self.arena.deinit();
     }
 };
+
+/// How many commits "Recent commits" shows, like Magit.
+const recent_commit_count = "10";
+
+/// What one commit changed: its message, who made it and when, and its files.
+pub const CommitDetails = struct {
+    arena: std.heap.ArenaAllocator,
+    hash: []const u8,
+    short_hash: []const u8,
+    author: []const u8,
+    /// Like "3 days ago".
+    relative_date: []const u8,
+    /// The whole message: the subject line, then any more lines.
+    message: []const u8,
+    /// Each with its added and removed line counts (no changes: the diff view shows those).
+    files: []const ChangedFile,
+
+    pub fn read(allocator: std.mem.Allocator, io: std.Io, root: []const u8, hash: []const u8) !CommitDetails {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const memory = arena.allocator();
+        // The fields, split by a character no message contains (the ASCII unit separator).
+        const header = try runGit(memory, io, root, &.{ "show", "-s", "--format=%H%x1f%h%x1f%an%x1f%ar%x1f%B", hash });
+        var fields = std.mem.splitScalar(u8, header, 0x1f);
+        const full_hash = fields.next() orelse return error.GitFailed;
+        const short_hash = fields.next() orelse return error.GitFailed;
+        const author = fields.next() orelse return error.GitFailed;
+        const relative_date = fields.next() orelse return error.GitFailed;
+        const message = std.mem.trim(u8, fields.rest(), "\n");
+        // "12\t3\tsrc/main.zig" per file: lines added, removed, the path ("-" counts for binary files).
+        const numbers = try runGit(memory, io, root, &.{ "show", "--numstat", "--no-renames", "--format=", hash });
+        const files = try parseNumstat(memory, numbers);
+        // The arena is copied last, after everything is allocated from it (see Status.read).
+        return .{
+            .arena = arena,
+            .hash = full_hash,
+            .short_hash = short_hash,
+            .author = author,
+            .relative_date = relative_date,
+            .message = message,
+            .files = files,
+        };
+    }
+
+    pub fn deinit(self: *CommitDetails) void {
+        self.arena.deinit();
+    }
+};
+
+/// `git log --format=%H%x1f%h%x1f%s` output: one commit per line, its fields split by 0x1f.
+fn parseLog(allocator: std.mem.Allocator, log: []const u8) ![]const Commit {
+    var commits: std.ArrayList(Commit) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, 0x1f);
+        const hash = fields.next() orelse continue;
+        const short_hash = fields.next() orelse continue;
+        try commits.append(allocator, .{ .hash = hash, .short_hash = short_hash, .subject = fields.rest() });
+    }
+    return commits.items;
+}
+
+/// `git show --numstat` output: "added<TAB>removed<TAB>path" per file.
+fn parseNumstat(allocator: std.mem.Allocator, numstat: []const u8) ![]const ChangedFile {
+    var files: std.ArrayList(ChangedFile) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, numstat, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const added = fields.next() orelse continue;
+        const removed = fields.next() orelse continue;
+        try files.append(allocator, .{
+            .path = fields.rest(),
+            .added_count = std.fmt.parseInt(usize, added, 10) catch 0,
+            .removed_count = std.fmt.parseInt(usize, removed, 10) catch 0,
+        });
+    }
+    return files.items;
+}
 
 /// Runs `git -C directory <arguments>` and returns what it printed.
 /// Fails with `error.GitFailed` if git does (say, not inside a repository).
@@ -176,6 +276,22 @@ fn parseRange(range: []const u8) ?usize {
 }
 
 // ---- Tests ----
+
+test "parses git log and numstat output" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const commits = try parseLog(arena.allocator(), "aaaa\x1faa\x1fFirst\nbbbb\x1fbb\x1fSecond: with a colon\n");
+    try std.testing.expectEqual(2, commits.len);
+    try std.testing.expectEqualStrings("aa", commits[0].short_hash);
+    try std.testing.expectEqualStrings("Second: with a colon", commits[1].subject);
+
+    const files = try parseNumstat(arena.allocator(), "12\t3\tsrc/main.zig\n-\t-\tassets/logo.png\n");
+    try std.testing.expectEqual(2, files.len);
+    try std.testing.expectEqualStrings("src/main.zig", files[0].path);
+    try std.testing.expectEqual(12, files[0].added_count);
+    try std.testing.expectEqual(3, files[0].removed_count);
+    try std.testing.expectEqual(0, files[1].added_count); // a binary file
+}
 
 test "parses files, changes and counts from git diff output" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

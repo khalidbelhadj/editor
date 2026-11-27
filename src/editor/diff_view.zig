@@ -174,6 +174,13 @@ pub const DiffView = struct {
         return self.right.path;
     }
 
+    /// Scrolls to the first change (the top if there's none).
+    pub fn showFirstChange(self: *DiffView) void {
+        for (self.blocks) |block| {
+            if (isChange(block)) return self.showRightLine(block.right_start);
+        }
+    }
+
     /// Scrolls so the right side's `line` (0-based) sits a third of the way down, and the
     /// left side's matching line level with it.
     pub fn showRightLine(self: *DiffView, line: usize) void {
@@ -478,7 +485,7 @@ pub const DiffView = struct {
 pub const commands = struct {
     pub const next_change = Command{ .name = "diff-next-change", .description = "Jump to the next change", .run = nextChange };
     pub const previous_change = Command{ .name = "diff-previous-change", .description = "Jump to the previous change", .run = previousChange };
-    pub const back_to_status = Command{ .name = "diff-back-to-status", .description = "Go back to the git status", .run = backToStatus };
+    pub const back_to_status = Command{ .name = "diff-back", .description = "Go back to the git status or commit this was opened from", .run = backToStatus };
     pub const toggle_synced_scrolling = Command{ .name = "diff-toggle-synced-scrolling", .description = "Scroll both sides together, or each on its own", .run = toggleSyncedScrolling };
 
     fn diffView(context: *Context) ?*DiffView {
@@ -496,7 +503,7 @@ pub const commands = struct {
     }
 
     fn backToStatus(context: *Context) !void {
-        context.editor.returnToStatus();
+        context.editor.goBack();
     }
 
     fn toggleSyncedScrolling(context: *Context) !void {
