@@ -5,7 +5,8 @@
 //!
 //! Each box is a function: its type (for a method), its name, and its file. Opened (click
 //! its chevron, or TAB for all), it shows the function's code, with the code around it
-//! greyed out; it scrolls, but only a few lines past the function. An arrow leaves from the
+//! greyed out. Once it's clicked, the wheel scrolls its code (only a few lines past the
+//! function); otherwise the wheel zooms, wherever the mouse is. An arrow leaves from the
 //! line making the call and goes to the function called.
 //!
 //! It starts from one function, and grows as you follow calls: each line making a call
@@ -1722,10 +1723,12 @@ pub const GraphView = struct {
         const hovered = self.nodeAt(view, mouse);
         if ((scroll_delta_y != 0 or scroll_delta_x != 0) and mouse.isOver(view.area) and self.press == null) {
             self.pan_goal = null;
+            // The wheel scrolls a box's code once the box is clicked (selected); anywhere
+            // else, even over another box, it zooms.
             const scrolls_code = if (hovered) |index| over_code: {
                 const node = &self.nodes.items[index];
                 const code = codeArea(node, code_font);
-                break :over_code node.is_open and mouse.isOver(view.rect(code.x, code.y, code.width, code.height));
+                break :over_code node.is_selected and node.is_open and mouse.isOver(view.rect(code.x, code.y, code.width, code.height));
             } else false;
             if (scrolls_code) {
                 const node = &self.nodes.items[hovered.?];
