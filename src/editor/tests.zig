@@ -24,4 +24,5 @@ test {
     _ = @import("definitions.zig");
     _ = @import("definition_list.zig");
     _ = @import("structure.zig");
+    _ = @import("symbol_list.zig");
 }

@@ -41,6 +41,10 @@
 //! point right), and within a column, boxes are ordered by where the boxes pointing at them
 //! are (so arrows cross less).
 //!
+//! + adds any function or type in the project, picked by name: a function as an open box
+//! in the middle of the view (in its struct's tray, if it's a method), a type as a tray of
+//! its own (its name and fields), which its methods join as they come in.
+//!
 //! Structs: a struct's methods sit together in a tray, with its name and its fields (each
 //! with its type and default) across the top; they move with it (drag a method, or the
 //! tray's top). Inside a tray a box is just "name" (the tray says whose). Only calls are
@@ -70,6 +74,7 @@ const code_index = @import("code_index.zig");
 const grammars = @import("grammars.zig");
 const text_view_colors = @import("text_view.zig");
 const command = @import("command.zig");
+const symbol_list = @import("symbol_list.zig");
 const Command = command.Command;
 const Context = command.Context;
 const bind = command.bind;
@@ -515,8 +520,20 @@ const FieldColours = struct {
     }
 };
 
+/// A type added on its own: its tray's top-left corner (canvas points).
+const PinnedTray = struct {
+    container: usize,
+    x: f32,
+    y: f32,
+    drag_start_x: f32 = 0,
+    drag_start_y: f32 = 0,
+    is_selected: bool = false,
+};
+
 /// Round a tray's methods, and between them.
 const tray_padding = 10;
+/// A tray with no methods in it is at least this wide.
+const min_pinned_tray_width = 180;
 const tray_gap = 8;
 /// A tray's fields block: the gap above it, and inside it.
 const fields_block_gap = 4;
@@ -619,6 +636,15 @@ pub const GraphView = struct {
     /// Each struct's fields' syntax colours (their types and defaults), worked out the
     /// first time its tray is drawn.
     field_colours: std.AutoHashMapUnmanaged(usize, FieldColours) = .empty,
+    /// Types added with + on their own: a tray each, where it was put, even with none of
+    /// their methods in the graph.
+    pinned_trays: std.ArrayList(PinnedTray) = .empty,
+    /// A box just added with +, placed once it's been sized (the next frame); and a type
+    /// added on its own, once its tray's been worked out.
+    pending_placement: ?usize = null,
+    pending_tray_placement: ?usize = null,
+    /// What was drawn into last frame: + puts things in the middle of it.
+    last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 },
 
     /// Where to start a project's graph: the function at a line of a file, if there's one.
     pub const StartAt = struct { path: []const u8, line: usize };
@@ -857,6 +883,7 @@ pub const GraphView = struct {
         var colours = self.field_colours.valueIterator();
         while (colours.next()) |entry| entry.deinit(self.allocator);
         self.field_colours.deinit(self.allocator);
+        self.pinned_trays.deinit(self.allocator);
         if (self.caller_ring) |*ring| ring.deinit(self.allocator);
         for (self.nodes.items) |*node| {
             node.lines.deinit(self.allocator);
@@ -897,6 +924,42 @@ pub const GraphView = struct {
 
     fn clearSelection(self: *GraphView) void {
         for (self.nodes.items) |*node| node.is_selected = false;
+        for (self.pinned_trays.items) |*pinned| pinned.is_selected = false;
+    }
+
+    /// +: adds a function (an open box, in the middle of the view) or a type (a tray of
+    /// its own) to the graph, and selects it. Something already there is just selected.
+    pub fn addSymbol(self: *GraphView, target: symbol_list.Target) !void {
+        const center_x = self.pan_x + self.last_area.width / 2 / self.zoom;
+        const center_y = self.pan_y + self.last_area.height / 2 / self.zoom;
+        self.clearSelection();
+        switch (target) {
+            .function => |function_id| {
+                const node_index = try self.nodeForFunction(function_id);
+                const node = &self.nodes.items[node_index];
+                if (!node.is_visible) {
+                    node.is_visible = true;
+                    node.is_root = true;
+                    node.is_open = true;
+                    node.x = @round(center_x - 200);
+                    node.y = @round(center_y - 80);
+                    try self.addCallsOf(node_index);
+                }
+                self.nodes.items[node_index].is_selected = true;
+                self.pending_placement = node_index;
+                self.is_laid_out = false;
+            },
+            .container => |container| {
+                for (self.pinned_trays.items) |*pinned| {
+                    if (pinned.container != container) continue;
+                    pinned.is_selected = true;
+                    self.pan_goal = .{ pinned.x - 40, pinned.y - 40 };
+                    return;
+                }
+                try self.pinned_trays.append(self.allocator, .{ .container = container, .x = @round(center_x - 150), .y = @round(center_y - 60), .is_selected = true });
+                self.pending_tray_placement = container;
+            },
+        }
     }
 
     /// `a`: lays the boxes out in columns again.
@@ -953,6 +1016,12 @@ pub const GraphView = struct {
     /// back). Boxes that were only reached through them stay, as starting points of
     /// their own.
     pub fn removeSelected(self: *GraphView) void {
+        // Selected types added on their own go (their methods, if selected, go below).
+        var pinned_index: usize = self.pinned_trays.items.len;
+        while (pinned_index > 0) {
+            pinned_index -= 1;
+            if (self.pinned_trays.items[pinned_index].is_selected) _ = self.pinned_trays.orderedRemove(pinned_index);
+        }
         var any_removed = false;
         for (self.nodes.items, 0..) |*node, index| {
             if (!node.is_visible or !node.is_selected) continue;
@@ -1050,7 +1119,7 @@ pub const GraphView = struct {
             const other = in_the_way orelse break;
             node.y = other.y + other.height + row_gap;
         }
-        self.joinTray(edge.to);
+        _ = self.joinTray(edge.to, code_font);
     }
 
     /// The call whose name is under the mouse in an open box's code, if any.
@@ -1358,6 +1427,26 @@ pub const GraphView = struct {
             self.pan_x = -view_margin / self.zoom;
             self.pan_y = @round(height / 2 - area.height / (2 * self.zoom));
         }
+        self.last_area = area;
+        // A box + just added, now it's sized: clear of the others (or in its struct's
+        // tray), with the view gliding over to it.
+        if (self.pending_placement) |node_index| if (self.is_laid_out) {
+            self.pending_placement = null;
+            const node = &self.nodes.items[node_index];
+            node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(node_index))) * line_height, line_height);
+            if (!self.joinTray(node_index, code_font)) {
+                // Clear of everything there: the box, and the tray it starts, if it's a
+                // method (its top sits above the box).
+                const above: f32 = if (node.container) |container| tray_padding + self.trayTopHeight(code_font, container) else 0;
+                const around: f32 = if (node.container != null) tray_padding else 0;
+                const footprint: kit.Rect = .{ .x = node.x - around, .y = node.y - above, .width = node.width + 2 * around, .height = node.height + above + around };
+                self.updateTrays(code_font);
+                node.y = @round(self.firstClearY(footprint, node.container) + above);
+            }
+            // With its tray's top in view, if it's in one.
+            const top = if (node.container) |container| node.y - tray_padding - self.trayTopHeight(code_font, container) else node.y;
+            self.pan_goal = .{ node.x + node.width / 2 - area.width / 2 / self.zoom, top - 40 / self.zoom };
+        };
         self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_x, scroll_delta_y, mouse);
         if (!self.is_laid_out) return .arrow; // a box opened or closed: drawn next frame
         if (self.pan_goal) |goal| {
@@ -1372,6 +1461,11 @@ pub const GraphView = struct {
         const over_popover = self.isOverPopover(view, code_font, title_font, mouse);
         const hovered = if (dragging or over_popover) null else self.nodeAt(view, mouse);
         self.updateTrays(code_font);
+        if (self.pending_tray_placement) |container| {
+            self.pending_tray_placement = null;
+            self.placePinnedTray(container);
+            self.updateTrays(code_font);
+        }
         // A tray's name under the mouse: everything that doesn't use its struct fades.
         const focus = if (dragging or over_popover or hovered != null) null else self.trayTopAt(view, code_font, mouse);
 
@@ -1771,6 +1865,10 @@ pub const GraphView = struct {
                     each.drag_start_x = each.x;
                     each.drag_start_y = each.y;
                 }
+                for (self.pinned_trays.items) |*pinned| {
+                    pinned.drag_start_x = pinned.x;
+                    pinned.drag_start_y = pinned.y;
+                }
                 return;
             };
             self.startPress(view, code_font, hovered, mouse);
@@ -1790,6 +1888,11 @@ pub const GraphView = struct {
                 // Every selected box moves with the one grabbed, with the rest of its tray
                 // (or a tray's top: its methods).
                 const grabbed_tray: ?usize = if (press.grabbed == .tray) press.grabbed.tray else null;
+                if (grabbed_tray) |container| for (self.pinned_trays.items) |*pinned| {
+                    if (pinned.container != container) continue;
+                    pinned.x = @round(pinned.drag_start_x + moved_x / self.zoom);
+                    pinned.y = @round(pinned.drag_start_y + moved_y / self.zoom);
+                };
                 for (self.nodes.items, 0..) |*node, index| {
                     const moves = if (grabbed_tray) |container| node.container == container else self.movesWithSelection(index);
                     if (!moves) continue;
@@ -1863,7 +1966,18 @@ pub const GraphView = struct {
                 }
             },
             .canvas => if (!press.is_drag) self.clearSelection(),
-            .corner, .tray => {},
+            .corner => {},
+            // A click on a tray's top selects it (its methods, and itself if it was added
+            // on its own), for DEL to take it out.
+            .tray => |container| if (!press.is_drag) {
+                self.clearSelection();
+                for (self.nodes.items) |*node| {
+                    if (node.is_visible and node.container == container) node.is_selected = true;
+                }
+                for (self.pinned_trays.items) |*pinned| {
+                    if (pinned.container == container) pinned.is_selected = true;
+                }
+            },
         }
         self.press = null;
     }
@@ -2177,7 +2291,7 @@ pub const GraphView = struct {
             node.y = next_y;
             self.slideBelowBoxesInTheWay(caller);
             next_y = node.y + node.height + row_gap;
-            self.joinTray(caller);
+            _ = self.joinTray(caller, code_font);
         }
         self.is_laid_out = false;
         self.updateVisibility(code_font, title_font);
@@ -2277,6 +2391,29 @@ pub const GraphView = struct {
             tray.width = @max(right - tray.x, self.fieldColumns(code_font, tray.container).width + 2 * tray_padding);
             tray.height = bottom - tray.y;
         }
+        // Types added on their own, with none of their methods in: just the top.
+        for (self.pinned_trays.items) |pinned| {
+            const has_methods = for (self.trays.items) |tray| {
+                if (tray.container == pinned.container) break true;
+            } else false;
+            if (has_methods) continue;
+            self.trays.append(self.allocator, .{
+                .container = pinned.container,
+                .x = pinned.x,
+                .y = pinned.y,
+                .width = @max(min_pinned_tray_width, self.fieldColumns(code_font, pinned.container).width + 2 * tray_padding),
+                .height = tray_padding + self.trayTopHeight(code_font, pinned.container),
+            }) catch return;
+        }
+        // Their colours, the first time (for those just added).
+        for (self.trays.items) |tray| {
+            if (self.field_colours.contains(tray.container)) continue;
+            const colours = FieldColours.of(self.allocator, index.containers.items[tray.container].fields.items) catch continue;
+            self.field_colours.put(self.allocator, tray.container, colours) catch {
+                var unused = colours;
+                unused.deinit(self.allocator);
+            };
+        }
     }
 
     /// The tray whose top (name and fields) the mouse is on, by its struct.
@@ -2319,7 +2456,7 @@ pub const GraphView = struct {
                 .fill_color = theme.graph_tray_background,
                 .corner_radii = corner_radii,
                 .border_width = 1,
-                .border_color = if (focus == tray.container) theme.graph_edge_lit else theme.graph_node_border,
+                .border_color = if (self.trayIsSelected(tray.container)) theme.graph_selected_border else if (focus == tray.container) theme.graph_edge_lit else theme.graph_node_border,
             });
             const container = index.containers.items[tray.container];
             const left = tray.x + tray_padding;
@@ -2372,6 +2509,55 @@ pub const GraphView = struct {
             const is_faded = if (focus) |focused| focused != tray.container and !self.trayUses(tray.container, focused) else false;
             if (is_faded) renderer.drawRect(view.rect(tray.x, tray.y, tray.width, tray_padding + self.trayTopHeight(code_font, tray.container)), .{ .fill_color = theme.graph_unfocused_veil, .corner_radii = corner_radii });
         }
+    }
+
+    /// A type just added on its own: its tray moves down until it's clear of every box
+    /// and tray, and the view glides to it.
+    fn placePinnedTray(self: *GraphView, container: usize) void {
+        const pinned = for (self.pinned_trays.items) |*pinned| {
+            if (pinned.container == container) break pinned;
+        } else return;
+        const own = for (self.trays.items) |tray| {
+            if (tray.container == container) break tray;
+        } else return;
+        pinned.y = @round(self.firstClearY(.{ .x = own.x, .y = own.y, .width = own.width, .height = own.height }, container));
+        self.pan_goal = .{ own.x + own.width / 2 - self.last_area.width / 2 / self.zoom, pinned.y - 40 / self.zoom };
+    }
+
+    /// How far down `rect` has to go (its new top) to be clear of every tray and every
+    /// box outside a tray, other than `own_container`'s tray.
+    fn firstClearY(self: *const GraphView, start: kit.Rect, own_container: ?usize) f32 {
+        var rect = start;
+        var tries: usize = 0;
+        while (tries < self.nodes.items.len + self.trays.items.len + 1) : (tries += 1) {
+            const with_gap: kit.Rect = .{ .x = rect.x - column_gap / 2, .y = rect.y - row_gap, .width = rect.width + column_gap, .height = rect.height + 2 * row_gap };
+            var lowest_bottom: ?f32 = null;
+            for (self.trays.items) |tray| {
+                if (own_container != null and tray.container == own_container.?) continue;
+                if (overlaps(with_gap, .{ .x = tray.x, .y = tray.y, .width = tray.width, .height = tray.height })) lowest_bottom = @max(lowest_bottom orelse tray.y + tray.height, tray.y + tray.height);
+            }
+            for (self.nodes.items) |node| {
+                if (!node.is_visible or node.container != null) continue; // methods are inside their trays
+                if (overlaps(with_gap, .{ .x = node.x, .y = node.y, .width = node.width, .height = node.height })) lowest_bottom = @max(lowest_bottom orelse node.y + node.height, node.y + node.height);
+            }
+            const bottom = lowest_bottom orelse break;
+            rect.y = bottom + row_gap;
+        }
+        return rect.y;
+    }
+
+    /// Whether a tray is selected: added on its own and selected, or all its methods are.
+    fn trayIsSelected(self: *const GraphView, container: usize) bool {
+        for (self.pinned_trays.items) |pinned| {
+            if (pinned.container == container and pinned.is_selected) return true;
+        }
+        var any = false;
+        for (self.nodes.items) |node| {
+            if (!node.is_visible or node.container != container) continue;
+            if (!node.is_selected) return false;
+            any = true;
+        }
+        return any;
     }
 
     /// The "+N more" (or "fewer") row of a tray's fields block under the mouse, by struct.
@@ -2433,9 +2619,9 @@ pub const GraphView = struct {
 
     /// A box that's just come in, whose struct already has a tray: it goes in at the
     /// bottom, and anything below the tray moves down to make room.
-    fn joinTray(self: *GraphView, node_index: usize) void {
+    fn joinTray(self: *GraphView, node_index: usize, code_font: *const kit.Font) bool {
         const node = &self.nodes.items[node_index];
-        const container = node.container orelse return;
+        const container = node.container orelse return false;
         var left: ?f32 = null;
         var bottom: f32 = 0;
         for (self.nodes.items, 0..) |other, other_index| {
@@ -2443,8 +2629,17 @@ pub const GraphView = struct {
             left = if (left) |x| @min(x, other.x) else other.x;
             bottom = @max(bottom, other.y + other.height);
         }
-        node.x = left orelse return;
-        node.y = bottom + tray_gap;
+        if (left) |x| {
+            node.x = x;
+            node.y = bottom + tray_gap;
+        } else {
+            // The first of its methods in a tray added on its own: it goes in that.
+            const pinned = for (self.pinned_trays.items) |pinned| {
+                if (pinned.container == container) break pinned;
+            } else return false;
+            node.x = pinned.x + tray_padding;
+            node.y = pinned.y + tray_padding + self.trayTopHeight(code_font, container);
+        }
         const room: kit.Rect = .{ .x = node.x - tray_padding - column_gap / 2, .y = node.y, .width = node.width + 2 * tray_padding + column_gap, .height = node.height + tray_padding + row_gap };
         for (self.nodes.items, 0..) |*other, other_index| {
             if (other_index == node_index or !other.is_visible or other.container == container) continue;
@@ -2452,6 +2647,7 @@ pub const GraphView = struct {
             other.y = room.y + room.height + tray_padding;
             self.slideBelowBoxesInTheWay(other_index);
         }
+        return true;
     }
 
     /// Moves a box down until it's clear of every other box in the graph.
@@ -2922,6 +3118,14 @@ pub const commands = struct {
     pub const remove_selected = Command{ .name = "graph-remove-selected", .description = "Take the selected boxes out of the graph", .run = removeSelected_ };
     pub const arrange = Command{ .name = "graph-arrange", .description = "Lay the boxes out in columns again", .run = arrange_ };
     pub const back = Command{ .name = "graph-back", .description = "Go back to the buffer you came from", .run = goBack };
+    pub const add = Command{ .name = "graph-add", .description = "Add a function or type to the graph, picked by name", .run = add_ };
+
+    fn add_(context: *Context) !void {
+        const editor = context.editor;
+        const graph = editor.focusedGraph() orelse return;
+        const index = graph.index orelse return editor.showMessage("This graph isn't of a Zig project", .{});
+        try editor.openMinibuffer(.{ .symbol_list = try symbol_list.SymbolList.init(editor.allocator, index) });
+    }
 
     fn toggleAll(context: *Context) !void {
         const graph = context.editor.focusedGraph() orelse return;
@@ -2946,6 +3150,7 @@ pub const commands = struct {
 pub const keymap = [_]command.Binding{
     bind("TAB", &commands.toggle_all),
     bind("a", &commands.arrange),
+    bind("+", &commands.add),
     bind("DEL", &commands.remove_selected),
     bind("<delete>", &commands.remove_selected),
     bind("q", &commands.back),
@@ -3161,6 +3366,11 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "trays",
         "opened_fields",
         "field_colours",
+        // Not kept yet.
+        "pinned_trays",
+        "pending_placement",
+        "pending_tray_placement",
+        "last_area",
     });
     session.expectEveryFieldDecided(Node, &.{ "function_id", "is_open", "is_visible", "is_root", "custom_width", "custom_line_count", "x", "y", "code_scroll", "code_scroll_x" }, &.{
         // From the function, in the index.

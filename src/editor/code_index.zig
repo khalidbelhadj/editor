@@ -31,6 +31,11 @@ pub const Container = struct {
     /// The container it's declared in (null for a file).
     parent: ?usize,
     fields: std.ArrayList(Field) = .empty,
+    /// What it is, and the line (from 0) it's declared on (0 for a file).
+    kind: Kind = .file,
+    line: usize = 0,
+
+    pub const Kind = enum { file, @"struct", @"union", @"enum", @"opaque" };
 };
 
 /// A field, parameter or local variable: its name, and the name of its type (with any
@@ -300,6 +305,9 @@ pub const Index = struct {
                     const part = c.ts_node_named_child(child, @intCast(part_number));
                     if (isContainerDeclaration(nodeKind(part))) {
                         const nested = try self.addContainer(name, file, container);
+                        const declaration_kind = nodeKind(part);
+                        self.containers.items[nested].kind = std.meta.stringToEnum(Container.Kind, declaration_kind[0 .. std.mem.indexOfScalar(u8, declaration_kind, '_') orelse declaration_kind.len]) orelse .@"struct";
+                        self.containers.items[nested].line = c.ts_node_start_point(child).row;
                         try self.collectDeclarations(file, part, nested);
                     } else if (importOf(text, part)) |imported| {
                         try self.files.items[file].imports.put(memory, name, imported);
