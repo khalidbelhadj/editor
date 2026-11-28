@@ -75,7 +75,7 @@ pub const commands = struct {
     pub const display_line_numbers_mode = Command{ .name = "display-line-numbers-mode", .description = "Show or hide line numbers", .run = toggleLineNumbers };
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
     pub const auto_hide_scroll_bars_mode = Command{ .name = "auto-hide-scroll-bars-mode", .description = "Show scrollbars only while scrolling, or always", .run = toggleAutoHideScrollBars };
-    pub const focus_mode = Command{ .name = "focus-mode", .description = "Dim everything but the function the cursor's in", .run = toggleFocusMode };
+    pub const focus_mode = Command{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .run = toggleFocusMode };
     pub const highlight_folded_lines_mode = Command{ .name = "highlight-folded-lines-mode", .description = "Tint folded lines, so you can see at a glance what's folded", .run = toggleHighlightFoldedLines };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };

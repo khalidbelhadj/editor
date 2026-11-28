@@ -73,8 +73,8 @@ pub const TextView = struct {
     /// Folded lines tinted across their row (M-x highlight-folded-lines-mode). Set by the
     /// editor before each draw, like `shows_line_numbers`.
     highlights_folded_lines: bool = false,
-    /// Focus mode (M-x focus-mode): only the function the cursor's in keeps its colours,
-    /// the rest is comment grey. Set by the editor before each draw, like the others.
+    /// Focus mode (M-x focus-mode): only the function the cursor's in is at full strength,
+    /// the rest is muted. Set by the editor before each draw, like the others.
     focus_mode: bool = false,
     focus: Focus = .{},
     /// The screen rows the lines are drawn as (see "Rows" below).
@@ -148,7 +148,7 @@ pub const TextView = struct {
             self.containers.deinit(allocator);
         }
 
-        /// How lit a position is, from 0 (comment grey) to 1 (its own colour).
+        /// How lit a position is, from 0 (muted) to 1 (full strength).
         fn brightness(self: *const Focus, position: usize) f32 {
             const t = std.math.clamp(self.seconds / fade_seconds, 0, 1);
             const eased = t * t * (3 - 2 * t);
@@ -616,8 +616,8 @@ pub const TextView = struct {
         return null;
     }
 
-    /// A row of text in its syntax colours (plain without `kinds`), dimmed to comment grey
-    /// where focus mode says.
+    /// A row of text in its syntax colours (plain without `kinds`), muted where focus mode
+    /// says.
     fn drawRow(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, kinds: ?[]const syntax.TokenKind, x: f32, y: f32) void {
         if (!self.focus.isDimming()) {
             if (kinds) |colours| return drawRowWithKinds(renderer, self.font, layout, colours, x, y);
@@ -633,9 +633,9 @@ pub const TextView = struct {
                 const next_kind: syntax.TokenKind = if (kinds) |colours| colours[run_end] else .plain;
                 if (next_kind != kind or self.focus.brightness(layout.start + run_end) != brightness) break;
             }
-            const lit = colorFor(kind);
-            var color: kit.Color = undefined;
-            for (&color, theme.syntax_comment, lit) |*channel, dim, bright| channel.* = dim + (bright - dim) * brightness;
+            // Its own colour, faded towards the background: muted, but still itself.
+            var color = colorFor(kind);
+            color[3] *= theme.focus_dimmed_opacity + (1 - theme.focus_dimmed_opacity) * brightness;
             renderer.drawText(self.font, layout.text[run_start..run_end], x + layout.x_offsets[run_start], y, color);
             run_start = run_end;
         }

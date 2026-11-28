@@ -49,6 +49,8 @@ pub const pane_divider_active = hex(0x4a4a4a);
 pub const selection_background = hex(0x444444);
 /// Behind the row under the mouse in lists (dired, git status): fainter than the selection.
 pub const hover_background = kit.Color{ 1, 1, 1, 0.06 };
+/// How strong text outside the focus is in M-x focus-mode: its own colour, this opaque.
+pub const focus_dimmed_opacity = 0.45;
 /// A folded line's row, with M-x highlight-folded-lines-mode: a faint blue.
 pub const folded_line = kit.Color{ 0.36, 0.6, 0.76, 0.12 };
 /// A folded line in the minimap: the same faint blue as in the text.
