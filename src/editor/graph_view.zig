@@ -544,8 +544,9 @@ const header_text_left = chevron_button_inset + chevron_button_size + 4;
 const title_gap_columns = 3;
 const side_padding = 8;
 const node_min_width = 120;
-/// The widest an open box gets (longer lines are cut off).
-const node_max_width = 460;
+/// How much code a box shows across before it's cut off (it scrolls sideways): about
+/// what formatters wrap at, so most lines show whole.
+const max_code_columns = 100;
 const column_gap = 56;
 const row_gap = 12;
 const corner_radius = 2;
@@ -1121,7 +1122,8 @@ pub const GraphView = struct {
         var code_width: f32 = 0;
         for (node.lines.items) |line| code_width = @max(code_width, code_font.measureLineWidth(line));
         node.code_width = code_width;
-        node.width = @min(node_max_width, @max(node.width, @ceil(gutterWidth(node, code_font) + code_width + 2 * side_padding)));
+        const max_width = gutterWidth(node, code_font) + max_code_columns * code_font.measureLineWidth("m") + 2 * side_padding;
+        node.width = @min(max_width, @max(node.width, @ceil(gutterWidth(node, code_font) + code_width + 2 * side_padding)));
         node.height += @as(f32, @floatFromInt(node.visibleLineCount())) * code_font.line_height_in_points + 2 * header_padding;
     }
 
