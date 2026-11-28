@@ -41,6 +41,10 @@ pub const Field = struct {
     /// It's written with a type (`items: std.ArrayList(u8)` has one, with no name the
     /// project knows): a type that isn't the project's is from outside it.
     has_type: bool = false,
+    /// For a struct's field: its type as written (`?*const TextView`), and its default
+    /// value (`= 0`), if it has one.
+    type_text: ?[]const u8 = null,
+    default_value: ?[]const u8 = null,
 };
 
 pub const File = struct {
@@ -305,10 +309,18 @@ pub const Index = struct {
                 const name_node = c.ts_node_child_by_field_name(child, "name", 4);
                 if (c.ts_node_is_null(name_node)) continue;
                 const type_node = c.ts_node_child_by_field_name(child, "type", 4);
+                // The default: the part after the name and the type (`= .{}`, `= 0`).
+                var default_value: ?[]const u8 = null;
+                const last = c.ts_node_named_child(child, c.ts_node_named_child_count(child) - 1);
+                if (!c.ts_node_eq(last, name_node) and (c.ts_node_is_null(type_node) or !c.ts_node_eq(last, type_node))) {
+                    default_value = nodeText(text, last);
+                }
                 try self.containers.items[container].fields.append(memory, .{
                     .name = nodeText(text, name_node),
                     .type_name = typeName(text, type_node),
                     .has_type = !c.ts_node_is_null(type_node),
+                    .type_text = if (c.ts_node_is_null(type_node)) null else nodeText(text, type_node),
+                    .default_value = default_value,
                 });
             } else if (std.mem.eql(u8, kind, "function_declaration")) {
                 try self.addFunction(file, child, container);

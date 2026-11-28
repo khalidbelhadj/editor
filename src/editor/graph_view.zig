@@ -40,18 +40,21 @@
 //! point right), and within a column, boxes are ordered by where the boxes pointing at them
 //! are (so arrows cross less).
 //!
-//! Structs: a struct's methods sit together in a tray, in the struct's own soft colour,
-//! with its name and fields across the top; they move with it (drag a method, or the
+//! Structs: a struct's methods sit together in a tray, with its name and its fields (each
+//! with its type and default) across the top; they move with it (drag a method, or the
 //! tray's top). Inside a tray a box is just "name" (the tray says whose). Only calls are
-//! lines (calls between methods in one tray only while one of them is hovered): anywhere
-//! a struct's name appears in code, it's in the struct's colour, and hovering a tray's
-//! name dims every box that doesn't mention the struct.
+//! lines (calls between methods in one tray only while one of them is hovered), and
+//! hovering a tray's top dims every box that doesn't mention the struct.
 //!
-//!   ╭ Editor ─────────────────────────────╮
-//!   │ buffers, panes, kill_ring: KillRing  │
-//!   │ ┌ > frame ─────┐                     │
-//!   │ ┌ > openPath ──┐                     │
-//!   ╰─────────────────────────────────────╯
+//!   ┌ Editor ────────────────────────────────┐
+//!   │ ┌────────────────────────────────────┐ │
+//!   │ │ allocator   std.mem.Allocator      │ │
+//!   │ │ zoom        f32               = 1  │ │
+//!   │ │ +38 more                           │ │
+//!   │ └────────────────────────────────────┘ │
+//!   │ ┌ > frame ─────┐                       │
+//!   │ ┌ > openPath ──┐                       │
+//!   └────────────────────────────────────────┘
 
 const std = @import("std");
 const kit = @import("kit");
@@ -458,13 +461,21 @@ const Tray = struct {
     y: f32,
     width: f32,
     height: f32,
-    color: kit.Color,
 };
 
 /// Round a tray's methods, and between them.
 const tray_padding = 10;
 const tray_gap = 8;
-const tray_corner_radius = 8;
+/// A tray's fields block: the gap above it, and inside it.
+const fields_block_gap = 4;
+const fields_block_padding = 4;
+/// The most rows a fields block shows until it's opened up: the first fields, then
+/// "+N more" (a click shows them all).
+const max_field_rows = 8;
+/// The widest a fields block gets (long types and defaults are cut short), and its types'
+/// column (in characters).
+const max_fields_block_width = 520;
+const max_type_columns = 22;
 
 /// Part of an arrow, from one column's slot to the next's: `offset` is how far down the
 /// first slot it leaves from.
@@ -550,6 +561,8 @@ pub const GraphView = struct {
     /// The structs with methods in the graph, worked out each frame from where their
     /// methods are (see `updateTrays`).
     trays: std.ArrayList(Tray) = .empty,
+    /// Structs whose fields are all shown (their "+N more" clicked).
+    opened_fields: std.AutoHashMapUnmanaged(usize, void) = .empty,
 
     /// Where to start a project's graph: the function at a line of a file, if there's one.
     pub const StartAt = struct { path: []const u8, line: usize };
@@ -784,6 +797,7 @@ pub const GraphView = struct {
 
     pub fn deinit(self: *GraphView) void {
         self.trays.deinit(self.allocator);
+        self.opened_fields.deinit(self.allocator);
         if (self.caller_ring) |*ring| ring.deinit(self.allocator);
         for (self.nodes.items) |*node| {
             node.lines.deinit(self.allocator);
@@ -1090,7 +1104,6 @@ pub const GraphView = struct {
         const member_offsets = try allocator.alloc(f32, self.nodes.items.len);
         defer allocator.free(member_offsets);
         @memset(member_offsets, 0);
-        const tray_top = tray_padding + trayTopHeight(code_font);
         for (self.nodes.items, columns, node_slots, 0..) |node, column, *node_slot, index| {
             if (!node.is_visible) continue;
             const container = node.container orelse {
@@ -1111,8 +1124,10 @@ pub const GraphView = struct {
                 continue;
             }
             node_slot.* = slots.items.len;
+            const tray_top = tray_padding + self.trayTopHeight(code_font, container);
             member_offsets[index] = tray_top;
-            try slots.append(allocator, .{ .column = column, .width = node.width + 2 * tray_padding, .height = tray_top + node.height + tray_padding, .anchor = tray_top + header_middle });
+            const tray_width = @max(node.width, self.fieldColumns(code_font, container).width) + 2 * tray_padding;
+            try slots.append(allocator, .{ .column = column, .width = tray_width, .height = tray_top + node.height + tray_padding, .anchor = tray_top + header_middle });
         }
         // Waypoints, and the links between neighbouring columns' slots (each arrow, cut
         // into one link per column it crosses): each knows how far down its first slot
@@ -1564,7 +1579,7 @@ pub const GraphView = struct {
             const text_x = text_left - scroll_x;
             const is_in_function = line >= target.function.first_line and line <= target.function.last_line;
             if (is_in_function) {
-                drawCodeLine(renderer, code_font, code_line.kindsForLine(target.kinds, target.function.source, text), text, text_x, y, 1, self.tints());
+                drawCodeLine(renderer, code_font, code_line.kindsForLine(target.kinds, target.function.source, text), text, text_x, y, 1);
             } else {
                 renderer.drawText(code_font, text, text_x, y, theme.graph_context_text);
             }
@@ -1684,6 +1699,9 @@ pub const GraphView = struct {
             }
             if (mouse.command_held) if (hovered) |index| if (self.callUnderMouse(view, code_font, index, mouse)) |edge_index| {
                 return self.followAndGoTo(edge_index, view.area, code_font, title_font);
+            };
+            if (hovered == null) if (self.fieldsToggleAt(view, code_font, mouse)) |container| {
+                return self.toggleFields(code_font, container);
             };
             if (hovered == null) if (self.trayTopAt(view, code_font, mouse)) |container| {
                 self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .tray = container } };
@@ -1970,7 +1988,7 @@ pub const GraphView = struct {
                 }
             };
             if (is_in_function) {
-                drawCodeLine(renderer, code_font, code_line.kindsForLine(node.kinds, node.function.source, text), text, text_x, view.y(line_y), zoom, self.tints());
+                drawCodeLine(renderer, code_font, code_line.kindsForLine(node.kinds, node.function.source, text), text, text_x, view.y(line_y), zoom);
             } else {
                 renderer.drawTextScaled(code_font, text, text_x, view.y(line_y), zoom, theme.graph_context_text);
             }
@@ -2116,22 +2134,56 @@ pub const GraphView = struct {
         return false;
     }
 
-    /// How tall a tray's top is: its name, then its fields.
-    fn trayTopHeight(code_font: *const kit.Font) f32 {
-        return 2 * code_font.line_height_in_points + tray_padding / 2;
+    /// How tall a tray's top is: its name, then its fields block.
+    fn trayTopHeight(self: *const GraphView, code_font: *const kit.Font, container: usize) f32 {
+        const line_height = code_font.line_height_in_points;
+        var height = tray_padding / 2 + line_height;
+        const rows = self.fieldRowCount(container);
+        if (rows > 0) height += fields_block_gap + @as(f32, @floatFromInt(rows)) * line_height + 2 * fields_block_padding;
+        return height;
+    }
+
+    /// How many rows a struct's fields block has: every field when there are few (or it's
+    /// opened up, then one more to close it again), otherwise the first few and "+N more".
+    fn fieldRowCount(self: *const GraphView, container: usize) usize {
+        const index = self.index orelse return 0;
+        const count = index.containers.items[container].fields.items.len;
+        if (count <= max_field_rows) return count;
+        if (self.opened_fields.contains(container)) return count + 1;
+        return max_field_rows;
+    }
+
+    /// The columns of a struct's fields block: how wide the names and types are, and the
+    /// whole block (up to `max_fields_block_width`).
+    fn fieldColumns(self: *const GraphView, code_font: *const kit.Font, container: usize) struct { name: f32, type: f32, width: f32 } {
+        const index = self.index orelse return .{ .name = 0, .type = 0, .width = 0 };
+        const fields = index.containers.items[container].fields.items;
+        const space = code_font.measureLineWidth(" ");
+        var name_width: f32 = 0;
+        var type_width: f32 = 0;
+        var default_width: f32 = 0;
+        for (fields) |field| {
+            name_width = @max(name_width, code_font.measureLineWidth(field.name));
+            if (field.type_text) |type_text| type_width = @max(type_width, code_font.measureLineWidth(type_text));
+            if (field.default_value) |value| default_width = @max(default_width, code_font.measureLineWidth("= ") + code_font.measureLineWidth(value));
+        }
+        // A long type is cut short, so it doesn't push every default off the edge.
+        type_width = @min(type_width, max_type_columns * space);
+        const width = @ceil(2 * side_padding + name_width + 2 * space + type_width + (if (default_width > 0) 2 * space + default_width else 0) + 1);
+        return .{ .name = name_width, .type = type_width, .width = @min(width, max_fields_block_width) };
     }
 
     /// Works out each tray from where its methods are: round them all.
     fn updateTrays(self: *GraphView, code_font: *const kit.Font) void {
         self.trays.clearRetainingCapacity();
-        const index = self.index orelse return;
+        if (self.index == null) return;
         for (self.nodes.items) |node| {
             if (!node.is_visible) continue;
             const container = node.container orelse continue;
             const tray = for (self.trays.items) |*tray| {
                 if (tray.container == container) break tray;
             } else new: {
-                self.trays.append(self.allocator, .{ .container = container, .x = node.x, .y = node.y, .width = 0, .height = 0, .color = structColor(index.containers.items[container].name) }) catch return;
+                self.trays.append(self.allocator, .{ .container = container, .x = node.x, .y = node.y, .width = 0, .height = 0 }) catch return;
                 const tray = &self.trays.items[self.trays.items.len - 1];
                 // Its right and bottom edges, until they're turned into a size below.
                 tray.width = node.x + node.width;
@@ -2145,13 +2197,13 @@ pub const GraphView = struct {
             tray.width = right;
             tray.height = bottom;
         }
-        const top = trayTopHeight(code_font);
         for (self.trays.items) |*tray| {
             const right = tray.width + tray_padding;
             const bottom = tray.height + tray_padding;
             tray.x -= tray_padding;
-            tray.y -= tray_padding + top;
-            tray.width = right - tray.x;
+            tray.y -= tray_padding + self.trayTopHeight(code_font, tray.container);
+            // Wide enough for its fields block too.
+            tray.width = @max(right - tray.x, self.fieldColumns(code_font, tray.container).width + 2 * tray_padding);
             tray.height = bottom - tray.y;
         }
     }
@@ -2161,13 +2213,9 @@ pub const GraphView = struct {
         if (!mouse.isOver(view.area)) return null;
         var found: ?usize = null;
         for (self.trays.items) |tray| {
-            if (mouse.isOver(view.rect(tray.x, tray.y, tray.width, tray_padding + trayTopHeight(code_font)))) found = tray.container;
+            if (mouse.isOver(view.rect(tray.x, tray.y, tray.width, tray_padding + self.trayTopHeight(code_font, tray.container)))) found = tray.container;
         }
         return found;
-    }
-
-    fn tints(self: *const GraphView) Tints {
-        return .{ .trays = self.trays.items, .index = self.index };
     }
 
     /// Whether a box has anything to do with a struct: it's one of its methods, or its
@@ -2184,58 +2232,120 @@ pub const GraphView = struct {
         return false;
     }
 
-    /// Each tray: a soft wash of its struct's colour, its name, and its fields (each in
-    /// its own struct's colour, if that has a tray too). Faded when another struct is
-    /// hovered and nothing in it uses that one.
+    /// Each tray: a card like the boxes, with the struct's name, and its fields block
+    /// (name, type, default). Veiled when another struct's tray is hovered and nothing in
+    /// it uses that one.
     fn drawTrays(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, focus: ?usize) void {
         const index = self.index orelse return;
         const zoom = view.zoom;
         const line_height = code_font.line_height_in_points;
+        const corner_radii: [4]f32 = @splat(view.size(corner_radius));
+        const space = code_font.measureLineWidth(" ");
         for (self.trays.items) |tray| {
             const rect = view.rect(tray.x, tray.y, tray.width, tray.height);
             if (!overlaps(rect, view.area)) continue;
-            const is_faded = if (focus) |container| container != tray.container and !self.trayUses(tray.container, container) else false;
-            const strength: f32 = if (is_faded) 0.35 else 1;
             renderer.drawRect(rect, .{
-                .fill_color = withAlpha(tray.color, 0.06 * strength),
-                .corner_radii = @splat(view.size(tray_corner_radius)),
+                .fill_color = theme.graph_tray_background,
+                .corner_radii = corner_radii,
                 .border_width = 1,
-                .border_color = withAlpha(tray.color, (if (focus == tray.container) @as(f32, 0.6) else 0.25) * strength),
+                .border_color = if (focus == tray.container) theme.graph_edge_lit else theme.graph_node_border,
             });
             const container = index.containers.items[tray.container];
             const left = tray.x + tray_padding;
-            const right = tray.x + tray.width - tray_padding;
             const name_y = tray.y + tray_padding / 2;
-            renderer.drawTextScaled(code_font, container.name, view.x(left), view.y(name_y), zoom, withAlpha(tray.color, strength));
-            // The fields, as many as fit, then how many more.
-            const fields_y = name_y + line_height;
-            var x = left;
-            const comma = ", ";
-            for (container.fields.items, 0..) |field, field_number| {
-                const field_tint = if (field.type_name) |type_name| self.tints().colorOf(type_name) else null;
-                const more = container.fields.items.len - field_number;
-                var more_buffer: [16]u8 = undefined;
-                const more_text = std.fmt.bufPrint(&more_buffer, "+{d}", .{more}) catch "";
-                const width = code_font.measureLineWidth(field.name) + (if (field_tint != null) code_font.measureLineWidth(": ") + code_font.measureLineWidth(field.type_name.?) else 0);
-                const separator = if (field_number > 0) comma else "";
-                const room_for_more = if (more > 1) code_font.measureLineWidth(comma) + code_font.measureLineWidth("+99") else 0;
-                if (x + code_font.measureLineWidth(separator) + width + room_for_more > right) {
-                    renderer.drawTextScaled(code_font, separator, view.x(x), view.y(fields_y), zoom, withAlpha(theme.title_text, strength));
-                    x += code_font.measureLineWidth(separator);
-                    renderer.drawTextScaled(code_font, more_text, view.x(x), view.y(fields_y), zoom, withAlpha(theme.title_text, strength));
-                    break;
-                }
-                renderer.drawTextScaled(code_font, separator, view.x(x), view.y(fields_y), zoom, withAlpha(theme.title_text, strength));
-                x += code_font.measureLineWidth(separator);
-                renderer.drawTextScaled(code_font, field.name, view.x(x), view.y(fields_y), zoom, withAlpha(theme.title_text, strength));
-                x += code_font.measureLineWidth(field.name);
-                if (field_tint) |tint| {
-                    renderer.drawTextScaled(code_font, ": ", view.x(x), view.y(fields_y), zoom, withAlpha(theme.title_text, strength));
-                    x += code_font.measureLineWidth(": ");
-                    renderer.drawTextScaled(code_font, field.type_name.?, view.x(x), view.y(fields_y), zoom, withAlpha(tint, strength));
-                    x += code_font.measureLineWidth(field.type_name.?);
+            renderer.drawTextScaled(code_font, container.name, view.x(left), view.y(name_y), zoom, theme.syntax_type);
+
+            // The fields: a row each, in columns.
+            const rows = self.fieldRowCount(tray.container);
+            if (rows > 0) {
+                const columns = self.fieldColumns(code_font, tray.container);
+                const block_y = name_y + line_height + fields_block_gap;
+                const block_width = tray.width - 2 * tray_padding;
+                const block_height = @as(f32, @floatFromInt(rows)) * line_height + 2 * fields_block_padding;
+                const block = view.rect(left, block_y, block_width, block_height);
+                renderer.drawRect(block, .{ .fill_color = theme.graph_node_background, .corner_radii = corner_radii, .border_width = 1, .border_color = theme.graph_node_border });
+                renderer.setClip(intersect(block, view.area));
+                defer renderer.setClip(view.area);
+                const name_x = left + side_padding;
+                const type_x = name_x + columns.name + 2 * space;
+                const default_x = type_x + columns.type + 2 * space;
+                const right = left + block_width - side_padding;
+                const fields = container.fields.items;
+                const is_cut_short = fields.len > rows;
+                for (0..rows) |row| {
+                    const y = view.y(block_y + fields_block_padding + @as(f32, @floatFromInt(row)) * line_height);
+                    // The last row: "+N more" (or "fewer", when they're all shown).
+                    if (is_cut_short and row == rows - 1) {
+                        var more_buffer: [24]u8 = undefined;
+                        const more = std.fmt.bufPrint(&more_buffer, "+{d} more", .{fields.len - row}) catch "";
+                        renderer.drawTextScaled(code_font, more, view.x(name_x), y, zoom, theme.title_text);
+                        break;
+                    }
+                    if (row == fields.len) {
+                        renderer.drawTextScaled(code_font, "fewer", view.x(name_x), y, zoom, theme.title_text);
+                        break;
+                    }
+                    const field = fields[row];
+                    renderer.drawTextScaled(code_font, field.name, view.x(name_x), y, zoom, theme.text);
+                    var buffer: [256]u8 = undefined;
+                    if (field.type_text) |type_text| {
+                        const fitted = kit.fitText(&buffer, type_text, code_font, columns.type + 0.5, .end);
+                        renderer.drawTextScaled(code_font, fitted, view.x(type_x), y, zoom, theme.syntax_type);
+                    }
+                    if (field.default_value) |value| {
+                        var default_buffer: [256]u8 = undefined;
+                        const text = std.fmt.bufPrint(&default_buffer, "= {s}", .{value}) catch "";
+                        const fitted = kit.fitText(&buffer, text, code_font, @max(0, right - default_x + 0.5), .end);
+                        if (default_x < right) renderer.drawTextScaled(code_font, fitted, view.x(default_x), y, zoom, theme.title_text);
+                    }
                 }
             }
+            const is_faded = if (focus) |focused| focused != tray.container and !self.trayUses(tray.container, focused) else false;
+            if (is_faded) renderer.drawRect(view.rect(tray.x, tray.y, tray.width, tray_padding + self.trayTopHeight(code_font, tray.container)), .{ .fill_color = theme.graph_unfocused_veil, .corner_radii = corner_radii });
+        }
+    }
+
+    /// The "+N more" (or "fewer") row of a tray's fields block under the mouse, by struct.
+    fn fieldsToggleAt(self: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?usize {
+        const index = self.index orelse return null;
+        const line_height = code_font.line_height_in_points;
+        for (self.trays.items) |tray| {
+            // Only a block with more fields than it shows at first has the row.
+            if (index.containers.items[tray.container].fields.items.len <= max_field_rows) continue;
+            const rows = self.fieldRowCount(tray.container);
+            const row_y = tray.y + tray_padding / 2 + line_height + fields_block_gap + fields_block_padding + @as(f32, @floatFromInt(rows - 1)) * line_height;
+            if (mouse.isOver(view.rect(tray.x + tray_padding, row_y, tray.width - 2 * tray_padding, line_height))) return tray.container;
+        }
+        return null;
+    }
+
+    /// Shows all of a struct's fields, or just the first few again. Its methods move down
+    /// (or up) with the block, and boxes the tray now covers move down out of its way.
+    fn toggleFields(self: *GraphView, code_font: *const kit.Font, container: usize) void {
+        const before = self.trayTopHeight(code_font, container);
+        if (self.opened_fields.contains(container)) {
+            _ = self.opened_fields.remove(container);
+        } else {
+            self.opened_fields.put(self.allocator, container, {}) catch return;
+        }
+        const moved_by = self.trayTopHeight(code_font, container) - before;
+        for (self.nodes.items, 0..) |*node, node_index| {
+            if (!node.is_visible or node.container != container) continue;
+            node.y += moved_by;
+            for (self.edges.items) |*edge| {
+                if (edge.from == node_index or edge.to == node_index) edge.waypoint_count = 0;
+            }
+        }
+        self.updateTrays(code_font);
+        const tray = for (self.trays.items) |tray| {
+            if (tray.container == container) break tray;
+        } else return;
+        const covered: kit.Rect = .{ .x = tray.x - column_gap / 2, .y = tray.y, .width = tray.width + column_gap, .height = tray.height + row_gap };
+        for (self.nodes.items, 0..) |*other, other_index| {
+            if (!other.is_visible or other.container == container) continue;
+            if (!overlaps(covered, .{ .x = other.x, .y = other.y, .width = other.width, .height = other.height })) continue;
+            other.y = covered.y + covered.height;
+            self.slideBelowBoxesInTheWay(other_index);
         }
     }
 
@@ -2565,9 +2675,8 @@ fn drawGrip(renderer: *kit.Renderer, corner_x: f32, corner_y: f32) void {
     renderer.drawLine(x - grip_size / 2, y, x, y - grip_size / 2, 1, theme.graph_edge_lit);
 }
 
-/// One line of code, syntax-coloured, at a zoom. A struct with a tray in the graph is in
-/// its tray's colour wherever it's named.
-fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, zoom: f32, tints: Tints) void {
+/// One line of code, syntax-coloured, at a zoom.
+fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, zoom: f32) void {
     const colours = kinds orelse return renderer.drawTextScaled(font, text, x, y, zoom, theme.text);
     // One piece of text per run of bytes with the same colour.
     var run_start: usize = 0;
@@ -2575,36 +2684,9 @@ fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const 
         var run_end = run_start + 1;
         while (run_end < text.len and colours[run_end] == colours[run_start]) run_end += 1;
         const run_x = x + font.measureLineWidth(text[0..run_start]) * zoom;
-        const run = text[run_start..run_end];
-        const color = if (colours[run_start] == .type) tints.colorOf(run) orelse text_view_colors.colorFor(.type) else text_view_colors.colorFor(colours[run_start]);
-        renderer.drawTextScaled(font, run, run_x, y, zoom, color);
+        renderer.drawTextScaled(font, text[run_start..run_end], run_x, y, zoom, text_view_colors.colorFor(colours[run_start]));
         run_start = run_end;
     }
-}
-
-/// The structs with trays in the graph, by name, for colouring their names in code.
-const Tints = struct {
-    trays: []const Tray = &.{},
-    index: ?*const code_index.Index = null,
-
-    fn colorOf(self: Tints, name: []const u8) ?kit.Color {
-        const index = self.index orelse return null;
-        for (self.trays) |tray| {
-            if (std.mem.eql(u8, index.containers.items[tray.container].name, name)) return tray.color;
-        }
-        return null;
-    }
-};
-
-/// A struct's own colour, the same every time (from its name): one of a few soft hues.
-fn structColor(name: []const u8) kit.Color {
-    return theme.graph_struct_colors[std.hash.Fnv1a_32.hash(name) % theme.graph_struct_colors.len];
-}
-
-fn withAlpha(color: kit.Color, alpha: f32) kit.Color {
-    var result = color;
-    result[3] = alpha;
-    return result;
 }
 
 /// Whether `name` appears as a whole word in `text`.
@@ -2994,6 +3076,7 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "last_mouse_x",
         "last_mouse_y",
         "trays",
+        "opened_fields",
     });
     session.expectEveryFieldDecided(Node, &.{ "function_id", "is_open", "is_visible", "is_root", "custom_width", "custom_line_count", "x", "y", "code_scroll", "code_scroll_x" }, &.{
         // From the function, in the index.
