@@ -463,6 +463,57 @@ const Tray = struct {
     height: f32,
 };
 
+/// A struct's fields' syntax colours: each field's type and default, as slices of one
+/// highlighted snippet (null for a field without one, or without a grammar).
+const FieldColours = struct {
+    all: ?[]syntax.TokenKind,
+    fields: []Field,
+
+    const Field = struct { type_kinds: ?[]const syntax.TokenKind = null, default_kinds: ?[]const syntax.TokenKind = null };
+
+    /// Highlights a struct's fields all at once, written out as Zig:
+    ///   const _ = struct {
+    ///       allocator: std.mem.Allocator,
+    ///       zoom: f32 = 1,
+    ///   };
+    fn of(allocator: std.mem.Allocator, fields: []const code_index.Field) !FieldColours {
+        var snippet: std.ArrayList(u8) = .empty;
+        defer snippet.deinit(allocator);
+        const Spans = struct { type_start: usize = 0, default_start: usize = 0 };
+        const spans = try allocator.alloc(Spans, fields.len);
+        defer allocator.free(spans);
+        try snippet.appendSlice(allocator, "const _ = struct {\n");
+        for (fields, spans) |field, *span| {
+            try snippet.appendSlice(allocator, "    f");
+            if (field.type_text) |type_text| {
+                try snippet.appendSlice(allocator, ": ");
+                span.type_start = snippet.items.len;
+                try snippet.appendSlice(allocator, type_text);
+            }
+            if (field.default_value) |value| {
+                try snippet.appendSlice(allocator, " = ");
+                span.default_start = snippet.items.len;
+                try snippet.appendSlice(allocator, value);
+            }
+            try snippet.appendSlice(allocator, ",\n");
+        }
+        try snippet.appendSlice(allocator, "};\n");
+        const result_fields = try allocator.alloc(Field, fields.len);
+        @memset(result_fields, .{});
+        const all = highlightText(allocator, .zig, snippet.items) orelse return .{ .all = null, .fields = result_fields };
+        for (fields, spans, result_fields) |field, span, *colours| {
+            if (field.type_text) |type_text| colours.type_kinds = all[span.type_start..][0..type_text.len];
+            if (field.default_value) |value| colours.default_kinds = all[span.default_start..][0..value.len];
+        }
+        return .{ .all = all, .fields = result_fields };
+    }
+
+    fn deinit(self: *FieldColours, allocator: std.mem.Allocator) void {
+        if (self.all) |all| allocator.free(all);
+        allocator.free(self.fields);
+    }
+};
+
 /// Round a tray's methods, and between them.
 const tray_padding = 10;
 const tray_gap = 8;
@@ -563,6 +614,9 @@ pub const GraphView = struct {
     trays: std.ArrayList(Tray) = .empty,
     /// Structs whose fields are all shown (their "+N more" clicked).
     opened_fields: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// Each struct's fields' syntax colours (their types and defaults), worked out the
+    /// first time its tray is drawn.
+    field_colours: std.AutoHashMapUnmanaged(usize, FieldColours) = .empty,
 
     /// Where to start a project's graph: the function at a line of a file, if there's one.
     pub const StartAt = struct { path: []const u8, line: usize };
@@ -798,6 +852,9 @@ pub const GraphView = struct {
     pub fn deinit(self: *GraphView) void {
         self.trays.deinit(self.allocator);
         self.opened_fields.deinit(self.allocator);
+        var colours = self.field_colours.valueIterator();
+        while (colours.next()) |entry| entry.deinit(self.allocator);
+        self.field_colours.deinit(self.allocator);
         if (self.caller_ring) |*ring| ring.deinit(self.allocator);
         for (self.nodes.items) |*node| {
             node.lines.deinit(self.allocator);
@@ -2176,7 +2233,7 @@ pub const GraphView = struct {
     /// Works out each tray from where its methods are: round them all.
     fn updateTrays(self: *GraphView, code_font: *const kit.Font) void {
         self.trays.clearRetainingCapacity();
-        if (self.index == null) return;
+        const index = self.index orelse return;
         for (self.nodes.items) |node| {
             if (!node.is_visible) continue;
             const container = node.container orelse continue;
@@ -2196,6 +2253,15 @@ pub const GraphView = struct {
             tray.y = @min(tray.y, node.y);
             tray.width = right;
             tray.height = bottom;
+        }
+        // Each struct's fields' colours, the first time.
+        for (self.trays.items) |tray| {
+            if (self.field_colours.contains(tray.container)) continue;
+            const colours = FieldColours.of(self.allocator, index.containers.items[tray.container].fields.items) catch continue;
+            self.field_colours.put(self.allocator, tray.container, colours) catch {
+                var unused = colours;
+                unused.deinit(self.allocator);
+            };
         }
         for (self.trays.items) |*tray| {
             const right = tray.width + tray_padding;
@@ -2286,18 +2352,16 @@ pub const GraphView = struct {
                         break;
                     }
                     const field = fields[row];
+                    const colours: FieldColours.Field = if (self.field_colours.get(tray.container)) |found| (if (row < found.fields.len) found.fields[row] else .{}) else .{};
                     renderer.drawTextScaled(code_font, field.name, view.x(name_x), y, zoom, theme.text);
-                    var buffer: [256]u8 = undefined;
                     if (field.type_text) |type_text| {
-                        const fitted = kit.fitText(&buffer, type_text, code_font, columns.type + 0.5, .end);
-                        renderer.drawTextScaled(code_font, fitted, view.x(type_x), y, zoom, theme.syntax_type);
+                        drawFittedCode(renderer, code_font, type_text, colours.type_kinds, view.x(type_x), y, zoom, columns.type + 0.5);
                     }
-                    if (field.default_value) |value| {
-                        var default_buffer: [256]u8 = undefined;
-                        const text = std.fmt.bufPrint(&default_buffer, "= {s}", .{value}) catch "";
-                        const fitted = kit.fitText(&buffer, text, code_font, @max(0, right - default_x + 0.5), .end);
-                        if (default_x < right) renderer.drawTextScaled(code_font, fitted, view.x(default_x), y, zoom, theme.title_text);
-                    }
+                    if (field.default_value) |value| if (default_x < right) {
+                        const equals_width = code_font.measureLineWidth("= ");
+                        renderer.drawTextScaled(code_font, "=", view.x(default_x), y, zoom, theme.title_text);
+                        drawFittedCode(renderer, code_font, value, colours.default_kinds, view.x(default_x + equals_width), y, zoom, right - default_x - equals_width + 0.5);
+                    };
                 }
             }
             const is_faded = if (focus) |focused| focused != tray.container and !self.trayUses(tray.container, focused) else false;
@@ -2689,6 +2753,20 @@ fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const 
     }
 }
 
+/// Code in its syntax colours, cut short with "..." if it's wider than `room` (canvas
+/// points; `x` is on screen).
+fn drawFittedCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, x: f32, y: f32, zoom: f32, room: f32) void {
+    if (room <= 0) return;
+    var buffer: [256]u8 = undefined;
+    const fitted = kit.fitText(&buffer, text, font, room, .end);
+    if (fitted.len == text.len) return drawCodeLine(renderer, font, kinds, text, x, y, zoom);
+    // Cut short: what's kept in its colours, then the dots.
+    const ellipsis = "...";
+    const kept = if (std.mem.endsWith(u8, fitted, ellipsis)) fitted.len - ellipsis.len else fitted.len;
+    drawCodeLine(renderer, font, if (kinds) |all| all[0..kept] else null, text[0..kept], x, y, zoom);
+    renderer.drawTextScaled(font, ellipsis, x + font.measureLineWidth(text[0..kept]) * zoom, y, zoom, theme.title_text);
+}
+
 /// Whether `name` appears as a whole word in `text`.
 fn mentionsWord(text: []const u8, name: []const u8) bool {
     var from: usize = 0;
@@ -3077,6 +3155,7 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "last_mouse_y",
         "trays",
         "opened_fields",
+        "field_colours",
     });
     session.expectEveryFieldDecided(Node, &.{ "function_id", "is_open", "is_visible", "is_root", "custom_width", "custom_line_count", "x", "y", "code_scroll", "code_scroll_x" }, &.{
         // From the function, in the index.
