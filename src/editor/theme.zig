@@ -161,3 +161,25 @@ pub const top_padding = 4;
 pub const modeline_vertical_padding = 1;
 pub const scrollbar_width = 8;
 pub const scrollbar_min_height = 32;
+
+/// The profiler overlay (C-c p): its see-through square cards, and its chart lines.
+pub const profiler_card_background = kit.Color{ 0.06, 0.06, 0.06, 0.92 };
+pub const profiler_card_border = kit.Color{ 1, 1, 1, 0.1 };
+/// The frame chart's line for all the work done in a frame.
+pub const profiler_work_line = hex(0xd8d8d8);
+/// The dashed line at one display refresh: frames above it are late.
+pub const profiler_budget_line = hex(0xa85a5a);
+/// Each section's line on the frame chart, in turn, and the other charts' lines.
+pub const profiler_series = [_]kit.Color{
+    hex(0x7aa2c7), // blue
+    hex(0x9b8ec4), // purple
+    hex(0xc49a6c), // orange
+    hex(0x8fbf7a), // green
+    hex(0xc47a9b), // pink
+    hex(0x6cbfb0), // teal
+    hex(0xc4b56c), // yellow
+    hex(0xc46c6c), // red
+};
+/// Memory going up over the chart's span, or down.
+pub const profiler_increase = hex(0xc47a6c);
+pub const profiler_decrease = hex(0x8fbf7a);

@@ -25,4 +25,5 @@ test {
     _ = @import("definition_list.zig");
     _ = @import("structure.zig");
     _ = @import("symbol_list.zig");
+    _ = @import("profiler_overlay.zig");
 }

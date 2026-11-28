@@ -10,6 +10,12 @@ pub fn build(b: *std.Build) void {
     const sdl_include = b.pathJoin(&.{ sdl_prefix, "include" });
     const sdl_lib = b.pathJoin(&.{ sdl_prefix, "lib" });
 
+    // The profiler (C-c p shows it): on in Debug builds, compiled out entirely otherwise.
+    // zig build -Dprofiling=true (or false) to choose.
+    const profiling = b.option(bool, "profiling", "Record timings for the profiler overlay (default: on in Debug)") orelse (optimize == .Debug);
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "profiling", profiling);
+
     // Translate the SDL3 headers into a Zig module named "c".
     const c_headers = b.addTranslateC(.{
         .root_source_file = b.path("src/kit/c.h"),
@@ -30,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "c", .module = c_headers.createModule() },
+            .{ .name = "build_options", .module = build_options.createModule() },
         },
     });
     kit.addLibraryPath(.{ .cwd_relative = sdl_lib });
@@ -52,8 +59,10 @@ pub fn build(b: *std.Build) void {
     kit.addCSourceFile(.{ .file = b.path("src/kit/macos/title_bar.m") });
     kit.addCSourceFile(.{ .file = b.path("src/kit/macos/live_resize.m") });
     kit.addCSourceFile(.{ .file = b.path("src/kit/macos/menu.m") });
+    kit.addCSourceFile(.{ .file = b.path("src/kit/macos/profiling.m") });
     kit.linkFramework("Cocoa", .{});
     kit.linkFramework("QuartzCore", .{});
+    kit.linkFramework("Metal", .{});
 
     // The demo app.
     const exe = b.addExecutable(.{

@@ -10,6 +10,7 @@ const draw = @import("draw.zig");
 pub const Icon = enum {
     chevron_right,
     chevron_down,
+    pause,
 };
 
 /// The standard sizes, in points. Pick one of these rather than a one-off number,
@@ -33,6 +34,8 @@ fn linesOf(icon: Icon) []const Line {
         .chevron_right => &.{ .{ 9, 6, 15, 12 }, .{ 15, 12, 9, 18 } },
         // Lucide "chevron-down": 6,9 -> 12,15 -> 18,9
         .chevron_down => &.{ .{ 6, 9, 12, 15 }, .{ 12, 15, 18, 9 } },
+        // Lucide "pause", as two bars: 9,5 -> 9,19 and 15,5 -> 15,19
+        .pause => &.{ .{ 9, 5, 9, 19 }, .{ 15, 5, 15, 19 } },
     };
 }
 

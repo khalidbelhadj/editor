@@ -3,6 +3,7 @@
 #include "macos/title_bar.h"
 #include "macos/live_resize.h"
 #include "macos/menu.h"
+#include "macos/profiling.h"
 // The C library's file system functions: listing directories, file details, the time.
 #include <dirent.h>
 #include <stdio.h>

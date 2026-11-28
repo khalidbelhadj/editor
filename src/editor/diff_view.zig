@@ -401,6 +401,8 @@ pub const DiffView = struct {
     }
 
     pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         if (self.onlySide()) |side| return self.drawOneSide(renderer, area, side, scroll_delta, seconds, mouse, home_path);
         const header_height = self.lineHeight() + 2 * header_padding;
         const content_top = area.y + header_height;

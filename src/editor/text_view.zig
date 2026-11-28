@@ -373,6 +373,8 @@ pub const TextView = struct {
     /// then how the fold ends (`}` or `};`). With highlight-folded-lines-mode, the row is tinted too (drawn
     /// before the text, by `drawFoldedLineTint`).
     fn drawFoldMarker(self: *TextView, renderer: *kit.Renderer, row: usize, layout: RowLayout, text_left: f32, y: f32) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         if (!self.isFoldedRow(row)) return;
         const line = self.file.buffer.lineOf(layout.start);
         // The last folded line, trimmed: how the fold ends.
@@ -428,6 +430,8 @@ pub const TextView = struct {
 
     /// The pinned lines along the top, over the text, each as it looks in the file.
     fn drawStickyLines(self: *TextView, renderer: *kit.Renderer, area: kit.Rect, cursor_line: usize) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         self.sticky_line_count = self.findStickyLines(&self.sticky_lines);
         if (self.sticky_line_count == 0) return;
         const line_height = self.lineHeight();
@@ -619,6 +623,8 @@ pub const TextView = struct {
     /// A row of text in its syntax colours (plain without `kinds`), muted where focus mode
     /// says.
     fn drawRow(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, kinds: ?[]const syntax.TokenKind, x: f32, y: f32) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         if (!self.focus.isDimming()) {
             if (kinds) |colours| return drawRowWithKinds(renderer, self.font, layout, colours, x, y);
             return renderer.drawText(self.font, layout.text, x, y, theme.text);
@@ -869,6 +875,8 @@ pub const TextView = struct {
 
     /// What the minimap shows for this file, and which part of it is on screen.
     pub fn minimapColumn(self: *TextView, minimap_font: *const kit.Font) minimap.Column {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         // The minimap shows lines, not rows: which lines are on screen.
         const offset = self.scroll.offset_in_points;
         const first_line = self.lineAtHeight(offset);
@@ -1086,6 +1094,10 @@ pub const TextView = struct {
         mouse: kit.Mouse,
         cursor_look: CursorLook,
     ) bool {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
+        const section = kit.profiler.section("text");
+        defer section.end();
         self.visible_height_in_points = area.height;
         if (self.flash) |*flash| {
             flash.seconds_left -= seconds_since_last_frame;
@@ -1433,6 +1445,8 @@ const Rows = struct {
     /// `hidden` (sorted) are folded lines: they get no rows. Only lines that could be too
     /// wide get measured (most lines are short), so this stays quick in big files.
     fn rebuild(self: *Rows, allocator: std.mem.Allocator, buffer: *Buffer, font: *const kit.Font, width: f32, hidden: []const LineRange) !void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         self.starts.clearRetainingCapacity();
         self.line_first_rows.clearRetainingCapacity();
         const widest_character = font.widestCharacterInPoints();

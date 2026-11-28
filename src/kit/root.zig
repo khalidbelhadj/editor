@@ -10,6 +10,7 @@ pub const animation = @import("animation.zig");
 pub const fit = @import("fit.zig");
 pub const icons = @import("icons.zig");
 pub const layout = @import("layout.zig");
+pub const profiler = @import("profiler.zig");
 
 pub const App = platform.App;
 pub const AppOptions = platform.AppOptions;
@@ -36,4 +37,5 @@ pub const drawIconInPoints = icons.drawIconInPoints;
 
 test {
     _ = layout;
+    _ = profiler;
 }

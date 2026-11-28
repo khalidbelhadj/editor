@@ -137,6 +137,10 @@ pub fn contains(area: kit.Rect, mouse: kit.Mouse) bool {
 /// Draws the column over whatever is already there: a backing, bands, the visible
 /// lines, then the box over what's on screen (brighter while it's being dragged).
 pub fn draw(renderer: *kit.Renderer, area: kit.Rect, column: *const Column, is_dragging: bool) void {
+    const zone = kit.profiler.zone(@src());
+    defer zone.end();
+    const section = kit.profiler.section("minimap");
+    defer section.end();
     const map_offset = column.mapOffset(area);
     const line_height = column.lineHeight();
     renderer.setClip(area);

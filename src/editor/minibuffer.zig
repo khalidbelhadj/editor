@@ -385,6 +385,8 @@ pub const Minibuffer = struct {
         /// A message to show after what's typed, like Emacs's "[No match]". Empty for none.
         message: []const u8,
     ) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         const line_height = font.line_height_in_points;
         const character_width = draw_helpers.characterWidth(font);
         const bold_character_width = draw_helpers.characterWidth(bold_font);

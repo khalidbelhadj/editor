@@ -166,6 +166,8 @@ pub fn down(root: c.TSNode, text: []const u8, position: usize) ?usize {
 
 /// Every function in the file (from the language's definitions query), in order.
 pub fn functions(memory: std.mem.Allocator, grammar: *const grammars.Grammar, text: []const u8, root: c.TSNode) ![]Range {
+    const zone = kit.profiler.zone(@src());
+    defer zone.end();
     const all = try definitions.collect(memory, grammar, text, root);
     var list: std.ArrayList(Range) = .empty;
     for (all) |definition| {

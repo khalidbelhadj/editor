@@ -48,6 +48,8 @@ const buffer_list = @import("buffer_list.zig");
 const grammars = @import("grammars.zig");
 const git = @import("git.zig");
 const minimap = @import("minimap.zig");
+const profiler_overlay = @import("profiler_overlay.zig");
+const ProfilerOverlay = profiler_overlay.ProfilerOverlay;
 const Buffer = @import("buffer.zig").Buffer;
 const FileBuffer = @import("file_buffer.zig").FileBuffer;
 const panes = @import("panes.zig");
@@ -77,6 +79,7 @@ pub const commands = struct {
     pub const auto_hide_scroll_bars_mode = Command{ .name = "auto-hide-scroll-bars-mode", .description = "Show scrollbars only while scrolling, or always", .run = toggleAutoHideScrollBars };
     pub const focus_mode = Command{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .run = toggleFocusMode };
     pub const highlight_folded_lines_mode = Command{ .name = "highlight-folded-lines-mode", .description = "Tint folded lines, so you can see at a glance what's folded", .run = toggleHighlightFoldedLines };
+    pub const profiler_mode = Command{ .name = "profiler-mode", .description = "Show or hide the profiler: frame times, the slowest functions, CPU, GPU and memory", .run = toggleProfiler };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
@@ -244,6 +247,15 @@ pub const commands = struct {
         context.editor.highlight_folded_lines = !context.editor.highlight_folded_lines;
     }
 
+    /// C-c p: show or hide the profiler's charts. Only Debug builds record timings.
+    fn toggleProfiler(context: *Context) !void {
+        if (!kit.profiler.enabled) {
+            context.editor.showMessage("This build has no profiler (zig build -Dprofiling=true)", .{});
+            return;
+        }
+        context.editor.show_profiler = !context.editor.show_profiler;
+    }
+
     fn toggleMinimap(context: *Context) !void {
         context.editor.show_minimap = !context.editor.show_minimap;
     }
@@ -323,6 +335,7 @@ pub const global_keymap = [_]command.Binding{
     bind("M-g n", &commands.next_result),
     bind("M-g p", &commands.previous_result),
     bind("M-x", &commands.execute_extended_command),
+    bind("C-c p", &commands.profiler_mode),
     bind("C-x C-c", &commands.quit),
     bind("C-g", &commands.keyboard_quit),
     bind("ESC", &commands.keyboard_quit),
@@ -521,6 +534,9 @@ pub const Editor = struct {
     highlight_folded_lines: bool = false,
     /// Only the function the cursor's in coloured (M-x focus-mode).
     focus_mode: bool = false,
+    /// C-c p: the profiler's charts over everything (in builds that have the profiler).
+    show_profiler: bool = false,
+    profiler_overlay: ProfilerOverlay = .{},
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
     main_area_height: f32 = 0,
@@ -605,11 +621,46 @@ pub const Editor = struct {
         // Typing shows the cursor straight away and restarts the blinking.
         self.seconds_since_last_key_press += app.seconds_since_last_frame;
         if (app.inputEvents().len > 0) self.seconds_since_last_key_press = 0;
-        self.handleInput(app.inputEvents());
+        {
+            const input = kit.profiler.section("input");
+            defer input.end();
+            self.handleInput(app.inputEvents());
+        }
         self.checkGrammarInstallation();
         self.checkReloadBuild(app);
-        self.draw(renderer, app);
+        // Over the profiler's cards, the mouse is the profiler's, not the editor's.
+        const overlay_area = self.profilerArea(app);
+        const overlay_fonts: profiler_overlay.Fonts = .{ .code = self.code_font, .bold = self.code_bold_font };
+        const mouse = app.mouse;
+        const scroll_y = app.scroll_delta_y_in_points;
+        const scroll_x = app.scroll_delta_x_in_points;
+        const overlay_has_mouse = self.show_profiler and ProfilerOverlay.hasMouse(overlay_area, overlay_fonts, mouse);
+        if (overlay_has_mouse) {
+            app.mouse = .{ .command_held = mouse.command_held };
+            app.scroll_delta_y_in_points = 0;
+            app.scroll_delta_x_in_points = 0;
+        }
+        {
+            const drawing = kit.profiler.section("drawing");
+            defer drawing.end();
+            self.draw(renderer, app);
+        }
+        app.mouse = mouse;
+        app.scroll_delta_y_in_points = scroll_y;
+        app.scroll_delta_x_in_points = scroll_x;
+        if (self.show_profiler) {
+            const overlay = kit.profiler.section("overlay");
+            defer overlay.end();
+            self.profiler_overlay.draw(renderer, overlay_fonts, overlay_area, mouse, app.display_refresh_rate);
+            if (overlay_has_mouse) app.setPointer(.arrow);
+        }
         return !self.should_quit;
+    }
+
+    /// Where the profiler's cards go: between the title bar and the minibuffer.
+    fn profilerArea(self: *const Editor, app: *const kit.App) kit.Rect {
+        const top = app.title_bar_height_in_points;
+        return .{ .x = 0, .y = top, .width = app.window_width_in_points, .height = @max(0, app.window_height_in_points - top - self.minibuffer_height_in_points) };
     }
 
     // ---- Key presses ----
@@ -702,6 +753,8 @@ pub const Editor = struct {
     const RunOptions = struct { typed_character: ?u8 = null, shift_selected: bool = false };
 
     fn runCommandWithOptions(self: *Editor, to_run: *const Command, options: RunOptions) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         var context: Context = .{
             .editor = self,
             .typed_character = options.typed_character,
@@ -1217,6 +1270,7 @@ pub const Editor = struct {
             .show_minimap = self.show_minimap,
             .highlight_folded_lines = self.highlight_folded_lines,
             .focus_mode = self.focus_mode,
+            .show_profiler = self.show_profiler,
             .auto_hide_scroll_bars = scrollbar_module.auto_hide,
             .command_history = history.items,
         };
@@ -1287,6 +1341,7 @@ pub const Editor = struct {
         self.show_minimap = saved.show_minimap;
         self.highlight_folded_lines = saved.highlight_folded_lines;
         self.focus_mode = saved.focus_mode;
+        self.show_profiler = saved.show_profiler and kit.profiler.enabled;
         scrollbar_module.auto_hide = saved.auto_hide_scroll_bars;
         self.command_history.clearRetainingCapacity();
         for (saved.command_history) |name| {
@@ -1835,6 +1890,8 @@ pub const Editor = struct {
     /// Draws what `pane` shows in `area`. `mouse` and `scroll_delta` are nothing unless the
     /// mouse is this pane's.
     fn drawPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, area: kit.Rect, mouse: kit.Mouse, scroll_delta: f32, scroll_delta_x: f32, now_in_seconds: i64) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         const seconds = app.seconds_since_last_frame;
         const is_selected = pane == self.selected;
         const owns_pointer = mouse.is_in_window;
@@ -1934,6 +1991,8 @@ pub const Editor = struct {
     /// Shortened to fit between the close/minimise/zoom buttons and the same gap on the
     /// right (it's centred), with folders abbreviated first.
     fn drawTitleBar(self: *const Editor, renderer: *kit.Renderer, window_width: f32, title_bar_height: f32, buttons_right_edge: f32) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         renderer.drawRect(.{ .x = 0, .y = 0, .width = window_width, .height = title_bar_height }, .{ .fill_color = theme.background });
         var path_buffer: [1024]u8 = undefined;
         const full_title = switch (self.shownView().*) {
@@ -1963,6 +2022,8 @@ pub const Editor = struct {
     /// out with kit.layout: when the pane's narrow, the line number gives way first, then
     /// the language, then the name is shortened in the middle.
     fn drawModeline(self: *const Editor, renderer: *kit.Renderer, pane: *const Pane, modeline: kit.Rect) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         const is_selected = pane == self.selected;
         renderer.drawRect(modeline, .{ .fill_color = if (is_selected) theme.modeline_background else theme.modeline_inactive_background });
         const text_color = if (is_selected) theme.text else theme.title_text;
@@ -2038,7 +2099,7 @@ pub const Editor = struct {
 };
 
 test "every Editor field is saved in a session, or deliberately left out" {
-    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers", "highlight_folded_lines", "focus_mode" }, &.{
+    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers", "highlight_folded_lines", "focus_mode", "show_profiler" }, &.{
         // Set up again when it starts.
         "allocator",
         "io",
@@ -2051,6 +2112,7 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "suggested_grammar",
         "kill_ring",
         // Worked out again as it's drawn.
+        "profiler_overlay",
         "minibuffer_height_in_points",
         "main_area_height",
         "seconds_since_last_key_press",

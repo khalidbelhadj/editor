@@ -132,6 +132,8 @@ pub const Request = struct {
 /// Works out where the name at the cursor is defined. Everything in the answer is
 /// allocated in `memory` (an arena: nothing is freed on its own).
 pub fn find(memory: std.mem.Allocator, request: Request) !Answer {
+    const zone = kit.profiler.zone(@src());
+    defer zone.end();
     const parser = c.ts_parser_new() orelse return error.OutOfMemory;
     defer c.ts_parser_delete(parser);
     if (!c.ts_parser_set_language(parser, request.grammar.language)) return error.IncompatibleGrammar;

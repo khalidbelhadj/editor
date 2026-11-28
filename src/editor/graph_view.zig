@@ -1409,6 +1409,8 @@ pub const GraphView = struct {
     /// call leading to it; one that's no longer reached leaves (its followed calls are
     /// remembered, so following it again brings back what was beyond it).
     fn updateVisibility(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         // Boxes already in place: they're what a new box has to fit around. (More boxes
         // can be made along the way, as boxes coming in get their calls.)
         var settled: std.ArrayList(bool) = .empty;
@@ -1549,6 +1551,8 @@ pub const GraphView = struct {
     /// gets a waypoint in each one it crosses, which takes a place there like a thin,
     /// invisible box: so the arrow gets a lane of its own, rather than running under a box.
     fn layOut(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) !void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         for (self.nodes.items) |*node| sizeNode(node, code_font, title_font);
         if (!self.needs_arranging) return;
         self.needs_arranging = false;
@@ -1747,6 +1751,10 @@ pub const GraphView = struct {
 
     /// Draws the graph, and handles the mouse over it. Returns the pointer to show.
     pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_x: f32, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) kit.Pointer {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
+        const section = kit.profiler.section("graph");
+        defer section.end();
         const line_height = code_font.line_height_in_points;
         if (!self.has_placed_view) {
             // Each box's code starts scrolled to its function (with a line above), before
@@ -2036,6 +2044,8 @@ pub const GraphView = struct {
     /// `scroll` down and `scroll_x` across, its calls' lines marked, and `marked_line`
     /// brighter. Returns where the code's text is (for a scrollbar).
     fn drawCodePanel(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, rect: kit.Rect, node_index: usize, has_header: bool, scroll: f32, scroll_x: f32, marked_line: ?usize) kit.Rect {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         const target = &self.nodes.items[node_index];
         renderer.setClip(view.area);
         renderer.drawRect(rect, .{ .fill_color = theme.graph_node_background, .corner_radii = @splat(corner_radius) });
@@ -2439,6 +2449,8 @@ pub const GraphView = struct {
     }
 
     fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *Node, index: usize, hovered: ?usize, looks_selected: bool, mouse: kit.Mouse) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         const area = view.area;
         const box = view.rect(node.x, node.y, node.width, node.height);
         if (box.x > area.x + area.width or box.y > area.y + area.height or box.x + box.width < area.x or box.y + box.height < area.y) return;
@@ -2698,6 +2710,8 @@ pub const GraphView = struct {
 
     /// Works out each tray from where its methods are: round them all.
     fn updateTrays(self: *GraphView, code_font: *const kit.Font) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         self.trays.clearRetainingCapacity();
         const index = self.index orelse return;
         for (self.nodes.items) |node| {
@@ -2791,6 +2805,8 @@ pub const GraphView = struct {
     /// (name, type, default). Veiled when another struct's tray is hovered and nothing in
     /// it uses that one.
     fn drawTrays(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, focus: ?usize) void {
+        const zone = kit.profiler.zone(@src());
+        defer zone.end();
         const index = self.index orelse return;
         const zoom = view.zoom;
         const line_height = code_font.line_height_in_points;
@@ -3422,6 +3438,8 @@ fn drawArrow(renderer: *kit.Renderer, view: View, start_x: f32, start_y: f32, to
 /// cubic Bézier, drawn as short straight pieces. Going backwards (right to left), it loops
 /// out further, so it still leaves and arrives the right way.
 fn drawCurve(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: kit.Color) void {
+    const zone = kit.profiler.zone(@src());
+    defer zone.end();
     if (start_y == end_y and end_x >= start_x) return renderer.drawLine(start_x, start_y, end_x, end_y, edge_thickness, color);
     const pull = @max(@abs(end_x - start_x) / 2, 20);
     const start = [2]f32{ start_x, start_y };

@@ -13,6 +13,8 @@ pub const Span = @import("project_search.zig").Span;
 /// plain without). Positions are measured with the font, so this works for proportional
 /// fonts too.
 pub fn draw(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, highlights: []const Span, highlight_color: kit.Color) void {
+    const zone = kit.profiler.zone(@src());
+    defer zone.end();
     for (highlights) |span| {
         if (span.end <= span.start or span.end > text.len) continue;
         const start_x = x + font.measureLineWidth(text[0..span.start]);

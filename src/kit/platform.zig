@@ -5,6 +5,7 @@ const c = @import("c");
 const draw = @import("draw.zig");
 const Font = @import("font.zig").Font;
 const input = @import("input.zig");
+const profiler = @import("profiler.zig");
 
 /// Logs SDL's description of what went wrong, then returns an error.
 pub fn reportSdlFailure(failed_function_name: []const u8) error{SdlFailure} {
@@ -85,6 +86,8 @@ pub const App = struct {
     input_event_count: usize = 0,
     /// Time between this frame and the previous one. Use it to make motion frame-rate independent.
     seconds_since_last_frame: f32 = 0,
+    /// How many times a second the window's display refreshes (60 if it won't say).
+    display_refresh_rate: f32 = 60,
     previous_frame_time_in_nanoseconds: u64 = 0,
 
     pub fn init(options: AppOptions) !App {
@@ -129,6 +132,7 @@ pub const App = struct {
 
         const swapchain_format = c.SDL_GetGPUSwapchainTextureFormat(gpu_device, window);
         const renderer = try draw.Renderer.init(gpu_device, swapchain_format);
+        profiler.init(gpu_device);
 
         return .{
             .window = window,
@@ -138,6 +142,7 @@ pub const App = struct {
             .window_is_focused = c.SDL_GetWindowFlags(window) & c.SDL_WINDOW_INPUT_FOCUS != 0,
             .title_bar_height_in_points = title_bar_size.height_in_points,
             .title_bar_buttons_right_edge_in_points = title_bar_size.buttons_right_edge_in_points,
+            .display_refresh_rate = refreshRateOf(window),
         };
     }
 
@@ -188,6 +193,11 @@ pub const App = struct {
         self.current_pointer = pointer;
     }
 
+    fn refreshRateOf(window: *c.SDL_Window) f32 {
+        const mode = c.SDL_GetCurrentDisplayMode(c.SDL_GetDisplayForWindow(window)) orelse return 60;
+        return if (mode.*.refresh_rate > 0) mode.*.refresh_rate else 60;
+    }
+
     /// Where the window is on screen, and its size, in points.
     pub fn windowFrame(self: *const App) WindowFrame {
         var frame: WindowFrame = .{};
@@ -232,7 +242,12 @@ pub const App = struct {
         defer c.SDL_RemoveEventWatch(redrawDuringResize, self);
 
         while (self.keep_running) {
-            if (!self.collectEvents()) break;
+            const window_is_open = collecting: {
+                const events = profiler.section("events");
+                defer events.end();
+                break :collecting self.collectEvents();
+            };
+            if (!window_is_open) break;
             try self.drawOneFrame();
         }
     }
@@ -262,6 +277,7 @@ pub const App = struct {
                 self.last_key_had_command_modifier = event.key.mod & (c.SDL_KMOD_CTRL | c.SDL_KMOD_GUI) != 0;
             }
             if (event.type == c.SDL_EVENT_WINDOW_FOCUS_GAINED) self.window_is_focused = true;
+            if (event.type == c.SDL_EVENT_WINDOW_DISPLAY_CHANGED) self.display_refresh_rate = refreshRateOf(self.window);
             if (event.type == c.SDL_EVENT_WINDOW_FOCUS_LOST) self.window_is_focused = false;
             if (event.type == c.SDL_EVENT_KEY_DOWN) {
                 if (input.keyFromSdlKeyEvent(event.key)) |key| self.addInputEvent(.{ .key_press = key });
@@ -304,14 +320,19 @@ pub const App = struct {
     /// Draws one frame: gets an image from the display, lets the app fill the renderer,
     /// then sends it all to the GPU.
     fn drawOneFrame(self: *App) !void {
+        profiler.collectGpuTimes();
         // 1. Start a list of GPU commands, and wait until the display gives us an image to draw into.
         const command_buffer = c.SDL_AcquireGPUCommandBuffer(self.gpu_device) orelse
             return reportSdlFailure("SDL_AcquireGPUCommandBuffer");
         var swapchain_texture: ?*c.SDL_GPUTexture = null;
         var width_in_pixels: u32 = 0;
         var height_in_pixels: u32 = 0;
-        if (!c.SDL_WaitAndAcquireGPUSwapchainTexture(command_buffer, self.window, &swapchain_texture, &width_in_pixels, &height_in_pixels))
-            return reportSdlFailure("SDL_WaitAndAcquireGPUSwapchainTexture");
+        {
+            const waiting = profiler.section("waiting");
+            defer waiting.end();
+            if (!c.SDL_WaitAndAcquireGPUSwapchainTexture(command_buffer, self.window, &swapchain_texture, &width_in_pixels, &height_in_pixels))
+                return reportSdlFailure("SDL_WaitAndAcquireGPUSwapchainTexture");
+        }
 
         // The window's width in points vs. the image's width in pixels gives pixels per point.
         var window_width_in_points: c_int = 0;
@@ -360,8 +381,18 @@ pub const App = struct {
         self.mouse.left_button_was_pressed = false;
 
         // 3. Draw everything the app added and send it to the screen.
-        self.renderer.uploadAndDraw(&frame, self.background_color);
-        if (!c.SDL_SubmitGPUCommandBuffer(command_buffer))
-            return reportSdlFailure("SDL_SubmitGPUCommandBuffer");
+        {
+            profiler.noteDrawCounts(self.renderer.drawCounts());
+            {
+                const upload = profiler.section("upload");
+                defer upload.end();
+                self.renderer.uploadAndDraw(&frame, self.background_color);
+            }
+            const submitting = profiler.section("submit");
+            defer submitting.end();
+            // With the profiler, this also keeps a fence to learn the GPU's time later.
+            if (!profiler.submit(command_buffer)) return reportSdlFailure("SDL_SubmitGPUCommandBuffer");
+        }
+        profiler.nextFrame();
     }
 };

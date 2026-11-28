@@ -2,6 +2,7 @@
 //! Rects that share a texture are drawn together in one GPU draw call.
 
 const std = @import("std");
+const profiler = @import("profiler.zig");
 const c = @import("c");
 const platform = @import("platform.zig");
 const Font = @import("font.zig").Font;
@@ -108,6 +109,8 @@ pub const Renderer = struct {
     rect_count: u32 = 0,
     batches: [max_batches_per_frame]DrawBatch = undefined,
     batch_count: u32 = 0,
+    /// What this frame has drawn so far, by kind, for the profiler.
+    draw_counts: profiler.DrawCounts = .{},
 
     /// Rects past this are ignored. Every letter of text is a rect, so this adds up fast.
     pub const max_rects_per_frame: u32 = 65536;
@@ -237,6 +240,14 @@ pub const Renderer = struct {
         self.frame_rects = rects[0..max_rects_per_frame];
         self.rect_count = 0;
         self.batch_count = 0;
+        self.draw_counts = .{};
+    }
+
+    /// What this frame has drawn so far, by kind, for the profiler.
+    pub fn drawCounts(self: *const Renderer) profiler.DrawCounts {
+        var counts = self.draw_counts;
+        counts.batches = self.batch_count;
+        return counts;
     }
 
     pub fn drawRect(self: *Renderer, rect: Rect, style: RectStyle) void {
@@ -494,6 +505,18 @@ pub const Renderer = struct {
         self.frame_rects[self.rect_count] = rect;
         self.rect_count += 1;
         self.batches[self.batch_count - 1].rect_count += 1;
+        if (profiler.enabled) {
+            const counts = &self.draw_counts;
+            if (texture != self.white_texture) {
+                counts.glyphs += 1;
+            } else if (rect.shape == 0) {
+                counts.rects += 1;
+            } else if (rect.shape == 1) {
+                counts.lines += 1;
+            } else {
+                counts.other += 1;
+            }
+        }
     }
 
     /// Uploads this frame's rects to the GPU and draws them, after clearing to `background_color`.
