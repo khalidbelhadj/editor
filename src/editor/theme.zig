@@ -38,6 +38,18 @@ pub const graph_port = hex(0x6e6e6e);
 /// Selected boxes' borders, and the region dragged out with Shift to select them.
 pub const graph_selected_border = hex(0x7fa7d4);
 /// Over the graph while the ring of callers is out, so the ring stands out.
+/// Structs' own colours in the graph (a struct gets one by its name): soft hues, for its
+/// tray and wherever it's named.
+pub const graph_struct_colors = [_]kit.Color{
+    hex(0xc6a4e6), // violet
+    hex(0x7fcfb3), // sea green
+    hex(0xe0b37a), // sand
+    hex(0x8fb8e6), // sky
+    hex(0xe39ab5), // rose
+    hex(0xb5cf86), // moss
+};
+/// Over a box that doesn't use the struct whose tray is hovered.
+pub const graph_unfocused_veil = kit.Color{ 0.09, 0.09, 0.09, 0.7 };
 pub const graph_ring_backdrop = kit.Color{ 0.07, 0.07, 0.07, 0.6 };
 pub const graph_region_fill = kit.Color{ 0.498, 0.655, 0.831, 0.08 }; // the border colour, faint
 /// The line between two panes.
