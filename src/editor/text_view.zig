@@ -25,6 +25,7 @@ const bind = command.bind;
 const CursorLook = @import("editor.zig").CursorLook;
 const session = @import("session.zig");
 const structure = @import("structure.zig");
+const definitions = @import("definitions.zig");
 
 pub const TextView = struct {
     allocator: std.mem.Allocator,
@@ -72,6 +73,10 @@ pub const TextView = struct {
     /// Folded lines tinted across their row (M-x highlight-folded-lines-mode). Set by the
     /// editor before each draw, like `shows_line_numbers`.
     highlights_folded_lines: bool = false,
+    /// Focus mode (M-x focus-mode): only the function the cursor's in keeps its colours,
+    /// the rest is comment grey. Set by the editor before each draw, like the others.
+    focus_mode: bool = false,
+    focus: Focus = .{},
     /// The screen rows the lines are drawn as (see "Rows" below).
     rows: Rows = .{},
     /// From the last draw: how wide the line numbers' column is, and how wide a row of
@@ -120,6 +125,47 @@ pub const TextView = struct {
     sticky_line_count: usize = 0,
 
     const Fold = struct { start: Marker, end: Marker };
+
+    /// What focus mode keeps lit, and the fade from what it lit before (see `updateFocus`).
+    const Focus = struct {
+        /// Lit now, and before: null is the whole file (nothing to focus on, or focus
+        /// mode just turned on, so everything fades down to the function).
+        current: ?structure.Range = null,
+        previous: ?structure.Range = null,
+        /// Since `current` changed: the fade from `previous` takes `fade_seconds`.
+        seconds: f32 = 0,
+        was_on: bool = false,
+        /// The file's functions, and what holds things (structs, classes), worked out
+        /// again after an edit.
+        edit_count: ?u64 = null,
+        functions: std.ArrayList(structure.Range) = .empty,
+        containers: std.ArrayList(structure.Range) = .empty,
+
+        const fade_seconds = 0.25;
+
+        fn deinit(self: *Focus, allocator: std.mem.Allocator) void {
+            self.functions.deinit(allocator);
+            self.containers.deinit(allocator);
+        }
+
+        /// How lit a position is, from 0 (comment grey) to 1 (its own colour).
+        fn brightness(self: *const Focus, position: usize) f32 {
+            const t = std.math.clamp(self.seconds / fade_seconds, 0, 1);
+            const eased = t * t * (3 - 2 * t);
+            const was_lit: f32 = if (isIn(self.previous, position)) 1 else 0;
+            const is_lit: f32 = if (isIn(self.current, position)) 1 else 0;
+            return was_lit + (is_lit - was_lit) * eased;
+        }
+
+        fn isIn(range: ?structure.Range, position: usize) bool {
+            const lit = range orelse return true;
+            return position >= lit.start and position < lit.end;
+        }
+
+        fn isDimming(self: *const Focus) bool {
+            return self.current != null or self.previous != null;
+        }
+    };
     const FoldMarker = struct { rect: kit.Rect, line: usize };
     const max_sticky_lines = 4;
 
@@ -399,11 +445,7 @@ pub const TextView = struct {
             renderer.setClip(self.textRegion(area));
             const layout = self.layoutRow(self.rowOfPosition(line_start)) catch continue;
             const kinds = if (self.file.syntax_tree) |*tree| tree.highlight(&self.file.buffer, layout.start, layout.start + layout.text.len) else &[_]syntax.TokenKind{};
-            if (kinds.len == layout.text.len) {
-                drawRowWithKinds(renderer, self.font, layout, kinds, self.contentLeft(area), y);
-            } else {
-                renderer.drawText(self.font, layout.text, self.contentLeft(area), y, theme.text);
-            }
+            self.drawRow(renderer, layout, if (kinds.len == layout.text.len) kinds else null, self.contentLeft(area), y);
             renderer.setClip(area);
         }
     }
@@ -490,6 +532,115 @@ pub const TextView = struct {
         self.fold_chevron = .{ .rect = target, .line = line };
     }
 
+    // ---- Focus mode ----
+
+    /// Works out what focus mode lights: the innermost function around the cursor (with
+    /// the comment lines just above it), or else the innermost struct or class; nothing
+    /// around it lights the whole file. A change fades over `Focus.fade_seconds`.
+    fn updateFocus(self: *TextView, seconds: f32) void {
+        const focus = &self.focus;
+        if (!self.focus_mode or self.file.syntax_tree == null) {
+            focus.* = .{ .functions = focus.functions, .containers = focus.containers, .edit_count = focus.edit_count };
+            return;
+        }
+        focus.seconds += seconds;
+        self.updateFocusScopes() catch return;
+        const lit = self.focusedRange();
+        // Turning on: from the whole file lit, down to the function.
+        if (!focus.was_on) {
+            focus.was_on = true;
+            focus.previous = null;
+            focus.current = lit;
+            focus.seconds = 0;
+            return;
+        }
+        if (std.meta.eql(lit, focus.current)) return;
+        focus.previous = focus.current;
+        focus.current = lit;
+        focus.seconds = 0;
+    }
+
+    /// The file's functions and containers, worked out again after an edit.
+    fn updateFocusScopes(self: *TextView) !void {
+        const focus = &self.focus;
+        if (focus.edit_count == self.file.buffer.edit_count) return;
+        const tree = &self.file.syntax_tree.?;
+        const root = tree.root() orelse return error.NoTree;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const text = self.file.buffer.contiguousText();
+        focus.functions.clearRetainingCapacity();
+        focus.containers.clearRetainingCapacity();
+        for (try definitions.collect(arena.allocator(), tree.grammar, text, root)) |definition| {
+            const range: structure.Range = .{ .start = self.withCommentsAbove(definition.start), .end = definition.end };
+            if (definition.kind == .function) {
+                try focus.functions.append(self.allocator, range);
+            } else if (!definition.is_local and (definition.kind == .type or definition.kind == .variable or definition.kind == .namespace) and
+                std.mem.indexOfScalar(u8, text[definition.start..definition.end], '\n') != null)
+            {
+                try focus.containers.append(self.allocator, range);
+            }
+        }
+        focus.edit_count = self.file.buffer.edit_count;
+    }
+
+    /// `position` moved back over the comment lines right above its line (a function's
+    /// doc comment belongs with it).
+    fn withCommentsAbove(self: *TextView, position: usize) usize {
+        const buffer = &self.file.buffer;
+        var line = buffer.lineOf(position);
+        var start = buffer.lineStart(line);
+        var scratch: [256]u8 = undefined;
+        while (line > 0) {
+            const above = line - 1;
+            const above_start = buffer.lineStart(above);
+            const text = std.mem.trimStart(u8, buffer.text.readRange(above_start, @min(buffer.lineEnd(above), above_start + scratch.len), &scratch), " \t");
+            if (!std.mem.startsWith(u8, text, self.file.comment_prefix)) break;
+            line = above;
+            start = above_start;
+        }
+        return @min(start, position);
+    }
+
+    /// The innermost function around the cursor, else the innermost container, else null.
+    fn focusedRange(self: *const TextView) ?structure.Range {
+        const position = self.cursor();
+        for ([_][]const structure.Range{ self.focus.functions.items, self.focus.containers.items }) |ranges| {
+            var best: ?structure.Range = null;
+            for (ranges) |range| {
+                if (position < range.start or position > range.end) continue;
+                if (best == null or range.end - range.start < best.?.end - best.?.start) best = range;
+            }
+            if (best) |range| return range;
+        }
+        return null;
+    }
+
+    /// A row of text in its syntax colours (plain without `kinds`), dimmed to comment grey
+    /// where focus mode says.
+    fn drawRow(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, kinds: ?[]const syntax.TokenKind, x: f32, y: f32) void {
+        if (!self.focus.isDimming()) {
+            if (kinds) |colours| return drawRowWithKinds(renderer, self.font, layout, colours, x, y);
+            return renderer.drawText(self.font, layout.text, x, y, theme.text);
+        }
+        // Runs of the same colour and the same brightness.
+        var run_start: usize = 0;
+        while (run_start < layout.text.len) {
+            const kind: syntax.TokenKind = if (kinds) |colours| colours[run_start] else .plain;
+            const brightness = self.focus.brightness(layout.start + run_start);
+            var run_end = run_start + 1;
+            while (run_end < layout.text.len) : (run_end += 1) {
+                const next_kind: syntax.TokenKind = if (kinds) |colours| colours[run_end] else .plain;
+                if (next_kind != kind or self.focus.brightness(layout.start + run_end) != brightness) break;
+            }
+            const lit = colorFor(kind);
+            var color: kit.Color = undefined;
+            for (&color, theme.syntax_comment, lit) |*channel, dim, bright| channel.* = dim + (bright - dim) * brightness;
+            renderer.drawText(self.font, layout.text[run_start..run_end], x + layout.x_offsets[run_start], y, color);
+            run_start = run_end;
+        }
+    }
+
     /// Lights `line` up for a moment, so the eye finds it.
     pub fn flashLine(self: *TextView, line: usize) void {
         self.flash = .{ .line = line, .seconds_left = flash_seconds };
@@ -524,6 +675,7 @@ pub const TextView = struct {
         self.minimap_lines.deinit(self.allocator);
         self.minimap_bands.deinit(self.allocator);
         self.expansions.deinit(self.allocator);
+        self.focus.deinit(self.allocator);
         if (self.tree_panel) |*panel| panel.deinit();
         self.rows.deinit(self.allocator);
         self.layout_text.deinit(self.allocator);
@@ -1006,6 +1158,7 @@ pub const TextView = struct {
             kinds_start = self.rowRange(first_row).start;
             visible_kinds = tree.highlight(&self.file.buffer, kinds_start, self.rowRange(last_row).end);
         }
+        self.updateFocus(seconds_since_last_frame);
         self.fold_markers.clearRetainingCapacity();
         for (first_row..last_row + 1) |row| {
             const layout = self.layoutRow(row) catch continue;
@@ -1025,11 +1178,8 @@ pub const TextView = struct {
             if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, text_left, row_y, row_height, area);
             if (self.search != null) self.drawSearchMatches(renderer, layout, text_left, row_y, row_height);
             if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, text_left, row_y, row_height);
-            if (visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len) {
-                drawRowWithKinds(renderer, self.font, layout, visible_kinds[layout.start - kinds_start ..][0..layout.text.len], text_left, row_y);
-            } else {
-                renderer.drawText(self.font, layout.text, text_left, row_y, theme.text);
-            }
+            const has_kinds = visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len;
+            self.drawRow(renderer, layout, if (has_kinds) visible_kinds[layout.start - kinds_start ..][0..layout.text.len] else null, text_left, row_y);
             if (self.rows.wraps) self.drawFoldMarker(renderer, row, layout, text_left, row_y);
         }
         renderer.setClip(area);
@@ -2467,6 +2617,8 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "wraps_lines",
         "shows_line_numbers",
         "highlights_folded_lines",
+        "focus_mode",
+        "focus",
         // Worked out again as it's drawn.
         "layout_text",
         "layout_x_offsets",

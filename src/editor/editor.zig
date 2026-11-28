@@ -75,6 +75,7 @@ pub const commands = struct {
     pub const display_line_numbers_mode = Command{ .name = "display-line-numbers-mode", .description = "Show or hide line numbers", .run = toggleLineNumbers };
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
     pub const auto_hide_scroll_bars_mode = Command{ .name = "auto-hide-scroll-bars-mode", .description = "Show scrollbars only while scrolling, or always", .run = toggleAutoHideScrollBars };
+    pub const focus_mode = Command{ .name = "focus-mode", .description = "Dim everything but the function the cursor's in", .run = toggleFocusMode };
     pub const highlight_folded_lines_mode = Command{ .name = "highlight-folded-lines-mode", .description = "Tint folded lines, so you can see at a glance what's folded", .run = toggleHighlightFoldedLines };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
@@ -231,6 +232,11 @@ pub const commands = struct {
     /// whenever there's something to scroll.
     fn toggleAutoHideScrollBars(_: *Context) !void {
         scrollbar_module.auto_hide = !scrollbar_module.auto_hide;
+    }
+
+    /// M-x focus-mode: only the function the cursor's in keeps its colours.
+    fn toggleFocusMode(context: *Context) !void {
+        context.editor.focus_mode = !context.editor.focus_mode;
     }
 
     /// M-x highlight-folded-lines-mode: folded lines get a faint tint across their row.
@@ -513,6 +519,8 @@ pub const Editor = struct {
     show_line_numbers: bool = true,
     /// Folded lines tinted (M-x highlight-folded-lines-mode).
     highlight_folded_lines: bool = false,
+    /// Only the function the cursor's in coloured (M-x focus-mode).
+    focus_mode: bool = false,
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
     main_area_height: f32 = 0,
@@ -1208,6 +1216,7 @@ pub const Editor = struct {
             .show_line_numbers = self.show_line_numbers,
             .show_minimap = self.show_minimap,
             .highlight_folded_lines = self.highlight_folded_lines,
+            .focus_mode = self.focus_mode,
             .auto_hide_scroll_bars = scrollbar_module.auto_hide,
             .command_history = history.items,
         };
@@ -1277,6 +1286,7 @@ pub const Editor = struct {
         self.show_line_numbers = saved.show_line_numbers;
         self.show_minimap = saved.show_minimap;
         self.highlight_folded_lines = saved.highlight_folded_lines;
+        self.focus_mode = saved.focus_mode;
         scrollbar_module.auto_hide = saved.auto_hide_scroll_bars;
         self.command_history.clearRetainingCapacity();
         for (saved.command_history) |name| {
@@ -1845,6 +1855,7 @@ pub const Editor = struct {
             text_view.wraps_lines = self.wrap_lines;
             text_view.shows_line_numbers = self.show_line_numbers;
             text_view.highlights_folded_lines = self.highlight_folded_lines;
+            text_view.focus_mode = self.focus_mode;
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
                 if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |map_row| text_view.centerOnLine(column.fileLine(map_row));
@@ -2027,7 +2038,7 @@ pub const Editor = struct {
 };
 
 test "every Editor field is saved in a session, or deliberately left out" {
-    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers", "highlight_folded_lines" }, &.{
+    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers", "highlight_folded_lines", "focus_mode" }, &.{
         // Set up again when it starts.
         "allocator",
         "io",

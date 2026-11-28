@@ -39,6 +39,7 @@ pub const Session = struct {
     show_line_numbers: bool = true,
     show_minimap: bool = true,
     highlight_folded_lines: bool = false,
+    focus_mode: bool = false,
     auto_hide_scroll_bars: bool = true,
     /// M-x's history, most recent first, by command name.
     command_history: []const []const u8 = &.{},
