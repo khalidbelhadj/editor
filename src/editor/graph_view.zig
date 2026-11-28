@@ -42,8 +42,9 @@
 //! are (so arrows cross less).
 //!
 //! Layouts: g puts the selected boxes in a grid, h in a hierarchy (columns by call depth,
-//! callers left of what they call), f lets them settle by force (calls pull together,
-//! everything pushes apart); with nothing selected, all of them. A tray moves as
+//! callers left of what they call, stacked in order), f in layers that settle by force
+//! (the same columns, each box pulled level with what it's linked to); with nothing
+//! selected, all of them. A tray moves as
 //! one, with its methods; everything glides to where it's going.
 //!
 //! + adds any function or type in the project, picked by name: a function as an open box
@@ -540,10 +541,10 @@ const PinnedTray = struct {
 
 /// Between things a grid layout puts side by side, and how fast boxes glide to a layout.
 const grid_gap = 32;
-/// The force layout: how far a step can move a box at first (it cools to nothing), and
-/// how hard everything's pulled to the middle.
-const force_start_temperature = 200;
-const force_gravity = 0.05;
+/// The layered layout (f): how many rounds it settles for, and how far each round pulls a
+/// box towards the height of what it's linked to.
+const layered_rounds = 40;
+const layered_pull = 0.5;
 const layout_glide_speed = 14;
 
 /// Round a tray's methods, and between them.
@@ -589,8 +590,11 @@ const edge_thickness = 1.5;
 /// The arrowhead's length and half its width.
 const arrow_length = 7;
 const arrow_half_width = 4;
-/// How many straight pieces each curved arrow is drawn with.
-const curve_segments = 32;
+/// A curved arrow is drawn as straight pieces about this long (in screen points), and
+/// at least and at most this many of them.
+const curve_piece_length = 3;
+const min_curve_segments = 12;
+const max_curve_segments = 400;
 /// Space left around the graph when it starts out wider than the view.
 const view_margin = 40;
 /// An open box shows this many lines around its function when it's not scrolled...
@@ -1026,7 +1030,7 @@ pub const GraphView = struct {
         switch (kind) {
             .grid => self.gridTargets(units.items, targets, left, top),
             .hierarchy => try self.hierarchyTargets(units.items, targets, left, top),
-            .force => try self.forceTargets(units.items, targets),
+            .force => try self.layeredTargets(units.items, targets, left),
         }
         for (units.items, targets) |unit, target| self.moveUnitTo(unit, target);
         return units.items.len;
@@ -1169,98 +1173,105 @@ pub const GraphView = struct {
         return links;
     }
 
-    /// Lets the units settle (Fruchterman and Reingold's way): each pushes every other
-    /// away, harder the closer they are (and the bigger they are); each call between two
-    /// pulls them together like a spring; a little gravity keeps them from drifting off.
-    /// It runs a few hundred steps from where they are now, each moving less than the
-    /// last, then whatever still overlaps is pushed apart.
-    fn forceTargets(self: *GraphView, units: []const Unit, targets: [][2]f32) !void {
+    /// Layers, settled by force: each unit's column is its call depth (one past the
+    /// furthest unit calling it), so everything flows left to right. Down each column,
+    /// each unit is pulled towards the average height of the units it's linked to (so
+    /// arrows run short and level), and pushed down clear of the one above; each column
+    /// stays centred where it was. A few dozen rounds of that.
+    fn layeredTargets(self: *GraphView, units: []const Unit, targets: [][2]f32, left: f32) !void {
         const count = units.len;
         var links = try self.unitLinks(units);
         defer links.deinit(self.allocator);
-        const centers = try self.allocator.alloc([2]f32, count);
+        const ranks = try self.allocator.alloc(usize, count);
+        defer self.allocator.free(ranks);
+        try self.unitRanks(units, ranks);
+        var column_count: usize = 0;
+        for (ranks) |rank| column_count = @max(column_count, rank + 1);
+        const widths = try self.allocator.alloc(f32, column_count);
+        defer self.allocator.free(widths);
+        @memset(widths, 0);
+        for (units, ranks) |unit, rank| widths[rank] = @max(widths[rank], unit.width);
+
+        const centers = try self.allocator.alloc(f32, count);
         defer self.allocator.free(centers);
-        const moves = try self.allocator.alloc([2]f32, count);
-        defer self.allocator.free(moves);
-        const radii = try self.allocator.alloc(f32, count);
-        defer self.allocator.free(radii);
-        var middle: [2]f32 = .{ 0, 0 };
-        var total_radius: f32 = 0;
-        for (units, centers, radii, 0..) |unit, *center, *radius, at| {
-            // Two starting on the same spot are nudged apart, so they can push.
-            const nudge = @as(f32, @floatFromInt(at % 7)) * 0.5;
-            center.* = .{ unit.x + unit.width / 2 + nudge, unit.y + unit.height / 2 + nudge };
-            radius.* = @sqrt(unit.width * unit.width + unit.height * unit.height) / 2;
-            middle[0] += center[0];
-            middle[1] += center[1];
-            total_radius += radius.*;
-        }
-        middle = .{ middle[0] / @as(f32, @floatFromInt(count)), middle[1] / @as(f32, @floatFromInt(count)) };
-        // The distance a spring is happy at: about a box and a gap.
-        const ideal = total_radius / @as(f32, @floatFromInt(count)) * 2 + column_gap;
-        const steps = 300;
-        for (0..steps) |step| {
-            const temperature = force_start_temperature * (1 - @as(f32, @floatFromInt(step)) / steps);
-            @memset(moves, .{ 0, 0 });
-            for (0..count) |a| {
-                for (a + 1..count) |b| {
-                    const dx = centers[a][0] - centers[b][0];
-                    const dy = centers[a][1] - centers[b][1];
-                    const distance = @max(1, @sqrt(dx * dx + dy * dy));
-                    // Apart: more when they're nearer than their sizes allow.
-                    const too_close = @max(0, radii[a] + radii[b] - distance);
-                    const push = ideal * ideal / distance + too_close * 2;
-                    moves[a][0] += dx / distance * push;
-                    moves[a][1] += dy / distance * push;
-                    moves[b][0] -= dx / distance * push;
-                    moves[b][1] -= dy / distance * push;
+        for (units, centers) |unit, *center| center.* = unit.y + unit.height / 2;
+        const order = try self.allocator.alloc(usize, count);
+        defer self.allocator.free(order);
+        for (0..layered_rounds) |_| {
+            // Towards the linked units' average height.
+            for (0..count) |at| {
+                var total: f32 = 0;
+                var linked: f32 = 0;
+                for (links.items) |link| {
+                    const other = if (link[0] == at) link[1] else if (link[1] == at) link[0] else continue;
+                    total += centers[other];
+                    linked += 1;
                 }
+                if (linked > 0) centers[at] += (total / linked - centers[at]) * layered_pull;
             }
-            for (links.items) |link| {
-                const dx = centers[link[0]][0] - centers[link[1]][0];
-                const dy = centers[link[0]][1] - centers[link[1]][1];
-                const distance = @max(1, @sqrt(dx * dx + dy * dy));
-                const pull = distance * distance / ideal;
-                moves[link[0]][0] -= dx / distance * pull;
-                moves[link[0]][1] -= dy / distance * pull;
-                moves[link[1]][0] += dx / distance * pull;
-                moves[link[1]][1] += dy / distance * pull;
-            }
-            for (centers, moves) |*center, move| {
-                const gravity_x = (middle[0] - center[0]) * force_gravity;
-                const gravity_y = (middle[1] - center[1]) * force_gravity;
-                const move_x = move[0] + gravity_x;
-                const move_y = move[1] + gravity_y;
-                const length = @max(0.001, @sqrt(move_x * move_x + move_y * move_y));
-                const step_length = @min(length, temperature);
-                center[0] += move_x / length * step_length;
-                center[1] += move_y / length * step_length;
-            }
-        }
-        // Whatever still overlaps (with a gap between): pushed apart along the way that
-        // takes least moving.
-        for (0..200) |_| {
-            var any_overlap = false;
-            for (0..count) |a| {
-                for (a + 1..count) |b| {
-                    const overlap_x = (units[a].width + units[b].width) / 2 + grid_gap - @abs(centers[a][0] - centers[b][0]);
-                    const overlap_y = (units[a].height + units[b].height) / 2 + grid_gap - @abs(centers[a][1] - centers[b][1]);
-                    if (overlap_x <= 0 or overlap_y <= 0) continue;
-                    any_overlap = true;
-                    if (overlap_x < overlap_y) {
-                        const direction: f32 = if (centers[a][0] < centers[b][0]) -1 else 1;
-                        centers[a][0] += direction * overlap_x / 2;
-                        centers[b][0] -= direction * overlap_x / 2;
-                    } else {
-                        const direction: f32 = if (centers[a][1] < centers[b][1]) -1 else 1;
-                        centers[a][1] += direction * overlap_y / 2;
-                        centers[b][1] -= direction * overlap_y / 2;
+            // Down each column, clear of the one above, keeping the column's middle.
+            for (0..column_count) |column| {
+                var in_column: usize = 0;
+                var middle_before: f32 = 0;
+                for (0..count) |at| {
+                    if (ranks[at] != column) continue;
+                    order[in_column] = at;
+                    in_column += 1;
+                    middle_before += centers[at];
+                }
+                if (in_column == 0) continue;
+                middle_before /= @floatFromInt(in_column);
+                const column_order = order[0..in_column];
+                std.mem.sort(usize, column_order, centers, struct {
+                    fn before(all: []f32, a: usize, b: usize) bool {
+                        return all[a] < all[b];
                     }
+                }.before);
+                var previous_bottom: f32 = -std.math.inf(f32);
+                var middle_after: f32 = 0;
+                for (column_order) |at| {
+                    const top = @max(centers[at] - units[at].height / 2, previous_bottom + row_gap);
+                    centers[at] = top + units[at].height / 2;
+                    previous_bottom = top + units[at].height;
+                    middle_after += centers[at];
                 }
+                middle_after /= @floatFromInt(in_column);
+                for (column_order) |at| centers[at] += middle_before - middle_after;
             }
-            if (!any_overlap) break;
         }
-        for (units, centers, targets) |unit, center, *target| target.* = .{ @round(center[0] - unit.width / 2), @round(center[1] - unit.height / 2) };
+        for (units, ranks, centers, targets) |unit, rank, center, *target| {
+            var x = left;
+            for (widths[0..rank]) |width| x += width + column_gap;
+            target.* = .{ @round(x), @round(center - unit.height / 2) };
+        }
+    }
+
+    /// Each unit's column by call depth: one past the furthest unit calling it (at most
+    /// one per unit, so a cycle can't go on forever).
+    fn unitRanks(self: *GraphView, units: []const Unit, ranks: []usize) !void {
+        const count = units.len;
+        const unit_of_node = try self.allocator.alloc(?usize, self.nodes.items.len);
+        defer self.allocator.free(unit_of_node);
+        @memset(unit_of_node, null);
+        for (units, 0..) |unit, at| {
+            if (unit.node) |node| unit_of_node[node] = at;
+            if (unit.container) |container| for (self.nodes.items, 0..) |node, node_index| {
+                if (node.is_visible and node.container == container) unit_of_node[node_index] = at;
+            };
+        }
+        @memset(ranks, 0);
+        for (0..count) |_| {
+            var changed = false;
+            for (self.edges.items) |edge| {
+                if (!self.edgeIsShown(edge)) continue;
+                const from = unit_of_node[edge.from] orelse continue;
+                const to = unit_of_node[edge.to] orelse continue;
+                if (from == to or ranks[to] >= ranks[from] + 1 or ranks[from] + 1 >= count) continue;
+                ranks[to] = ranks[from] + 1;
+                changed = true;
+            }
+            if (!changed) break;
+        }
     }
 
     /// Sets everything in a unit gliding so its top-left ends up at `target`.
@@ -3411,13 +3422,23 @@ fn drawCurve(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, en
     const pull = @max(@abs(end_x - start_x) / 2, 20);
     const start = [2]f32{ start_x, start_y };
     const end = [2]f32{ end_x, end_y };
+    const control_1 = [2]f32{ start_x + pull, start_y };
+    const control_2 = [2]f32{ end_x - pull, end_y };
+    // Enough pieces that none is longer than a few points, however long or sharply bent
+    // the curve is (its control polygon's length is at least the curve's).
+    const polygon_length = pointDistance(start, control_1) + pointDistance(control_1, control_2) + pointDistance(control_2, end);
+    const segments: usize = @intFromFloat(std.math.clamp(@ceil(polygon_length / curve_piece_length), min_curve_segments, max_curve_segments));
     var previous = start;
-    for (1..curve_segments + 1) |segment| {
-        const t = @as(f32, @floatFromInt(segment)) / curve_segments;
-        const point = cubicBezier(start, .{ start_x + pull, start_y }, .{ end_x - pull, end_y }, end, t);
+    for (1..segments + 1) |segment| {
+        const t = @as(f32, @floatFromInt(segment)) / @as(f32, @floatFromInt(segments));
+        const point = cubicBezier(start, control_1, control_2, end, t);
         renderer.drawLine(previous[0], previous[1], point[0], point[1], edge_thickness, color);
         previous = point;
     }
+}
+
+fn pointDistance(a: [2]f32, b: [2]f32) f32 {
+    return @sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
 }
 
 /// Where the links into `index` from the column before leave from, on average (null if
@@ -3451,7 +3472,7 @@ pub const commands = struct {
     pub const arrange = Command{ .name = "graph-arrange", .description = "Lay the boxes out in columns again", .run = arrange_ };
     pub const back = Command{ .name = "graph-back", .description = "Go back to the buffer you came from", .run = goBack };
     pub const layout_grid = Command{ .name = "graph-layout-grid", .description = "Put the selected boxes (or all of them) in a grid", .run = layoutGrid };
-    pub const layout_force = Command{ .name = "graph-layout-force", .description = "Let the selected boxes (or all of them) settle by force: calls pull together, everything pushes apart", .run = layoutForce };
+    pub const layout_force = Command{ .name = "graph-layout-force", .description = "Lay the selected boxes (or all of them) out in layers left to right, each level with what it's linked to", .run = layoutForce };
     pub const layout_hierarchy = Command{ .name = "graph-layout-hierarchy", .description = "Put the selected boxes (or all of them) in columns by call depth", .run = layoutHierarchy };
 
     fn layoutGrid(context: *Context) !void {
