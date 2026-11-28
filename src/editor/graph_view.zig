@@ -545,6 +545,10 @@ const grid_gap = 32;
 /// box towards the height of what it's linked to.
 const layered_rounds = 40;
 const layered_pull = 0.5;
+/// Between layers (columns) and between boxes stacked in one, in the f and h layouts:
+/// roomier than the graph's usual gaps.
+const layer_gap = 120;
+const stack_gap = 32;
 const layout_glide_speed = 14;
 
 /// Round a tray's methods, and between them.
@@ -1130,7 +1134,7 @@ pub const GraphView = struct {
         @memset(heights, 0);
         for (units, ranks) |unit, rank| {
             widths[rank] = @max(widths[rank], unit.width);
-            heights[rank] += unit.height + row_gap;
+            heights[rank] += unit.height + stack_gap;
         }
         var tallest: f32 = 0;
         for (heights) |height| tallest = @max(tallest, height);
@@ -1140,9 +1144,9 @@ pub const GraphView = struct {
         for (order) |at| {
             const rank = ranks[at];
             var x = left;
-            for (widths[0..rank]) |width| x += width + column_gap;
+            for (widths[0..rank]) |width| x += width + layer_gap;
             targets[at] = .{ x, @round(next_y[rank]) };
-            next_y[rank] += units[at].height + row_gap;
+            next_y[rank] += units[at].height + stack_gap;
         }
     }
 
@@ -1230,7 +1234,7 @@ pub const GraphView = struct {
                 var previous_bottom: f32 = -std.math.inf(f32);
                 var middle_after: f32 = 0;
                 for (column_order) |at| {
-                    const top = @max(centers[at] - units[at].height / 2, previous_bottom + row_gap);
+                    const top = @max(centers[at] - units[at].height / 2, previous_bottom + stack_gap);
                     centers[at] = top + units[at].height / 2;
                     previous_bottom = top + units[at].height;
                     middle_after += centers[at];
@@ -1241,7 +1245,7 @@ pub const GraphView = struct {
         }
         for (units, ranks, centers, targets) |unit, rank, center, *target| {
             var x = left;
-            for (widths[0..rank]) |width| x += width + column_gap;
+            for (widths[0..rank]) |width| x += width + layer_gap;
             target.* = .{ @round(x), @round(center - unit.height / 2) };
         }
     }
