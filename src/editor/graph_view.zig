@@ -41,6 +41,10 @@
 //! point right), and within a column, boxes are ordered by where the boxes pointing at them
 //! are (so arrows cross less).
 //!
+//! Layouts: g puts the selected boxes in a grid, h in a hierarchy (columns by call depth,
+//! callers left of what they call); with nothing selected, all of them. A tray moves as
+//! one, with its methods; everything glides to where it's going.
+//!
 //! + adds any function or type in the project, picked by name: a function as an open box
 //! in the middle of the view (in its struct's tray, if it's a method), a type as a tray of
 //! its own (its name and fields), which its methods join as they come in.
@@ -118,6 +122,8 @@ pub const Node = struct {
     /// Where it was when a drag moving it started.
     drag_start_x: f32 = 0,
     drag_start_y: f32 = 0,
+    /// Where a layout (g, h) is moving it: it glides there.
+    layout_target: ?[2]f32 = null,
     /// How far the code is scrolled, in points from the source's first line.
     code_scroll: f32 = 0,
     /// And sideways (lines wider than the box are cut off), with a bar showing where.
@@ -528,7 +534,12 @@ const PinnedTray = struct {
     drag_start_x: f32 = 0,
     drag_start_y: f32 = 0,
     is_selected: bool = false,
+    layout_target: ?[2]f32 = null,
 };
+
+/// Between things a grid layout puts side by side, and how fast boxes glide to a layout.
+const grid_gap = 32;
+const layout_glide_speed = 14;
 
 /// Round a tray's methods, and between them.
 const tray_padding = 10;
@@ -959,6 +970,199 @@ pub const GraphView = struct {
                 try self.pinned_trays.append(self.allocator, .{ .container = container, .x = @round(center_x - 150), .y = @round(center_y - 60), .is_selected = true });
                 self.pending_tray_placement = container;
             },
+        }
+    }
+
+    // ---- Layouts of a selection (g, h) ----
+
+    pub const LayoutKind = enum { grid, hierarchy };
+
+    /// A thing a layout places: a box outside any tray, or a whole tray (its methods, and
+    /// itself if it was added on its own). Canvas points.
+    const Unit = struct {
+        node: ?usize = null,
+        container: ?usize = null,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    };
+
+    /// g or h: lays the selected boxes (or all of them) out as a grid or a hierarchy,
+    /// starting where their top-left was. Returns how many things it placed.
+    pub fn layOutSelection(self: *GraphView, kind: LayoutKind) !usize {
+        var units: std.ArrayList(Unit) = .empty;
+        defer units.deinit(self.allocator);
+        var any_selected = false;
+        for (self.nodes.items) |node| any_selected = any_selected or (node.is_visible and node.is_selected);
+        for (self.pinned_trays.items) |pinned| any_selected = any_selected or pinned.is_selected;
+        for (self.nodes.items, 0..) |node, index| {
+            if (!node.is_visible or (any_selected and !node.is_selected)) continue;
+            if (node.container) |container| {
+                try self.addTrayUnit(&units, container);
+            } else {
+                try units.append(self.allocator, .{ .node = index, .x = node.x, .y = node.y, .width = node.width, .height = node.height });
+            }
+        }
+        for (self.pinned_trays.items) |pinned| {
+            if (any_selected and !pinned.is_selected) continue;
+            try self.addTrayUnit(&units, pinned.container);
+        }
+        if (units.items.len < 2) return units.items.len;
+
+        var left: f32 = std.math.inf(f32);
+        var top: f32 = std.math.inf(f32);
+        for (units.items) |unit| {
+            left = @min(left, unit.x);
+            top = @min(top, unit.y);
+        }
+        const targets = try self.allocator.alloc([2]f32, units.items.len);
+        defer self.allocator.free(targets);
+        switch (kind) {
+            .grid => self.gridTargets(units.items, targets, left, top),
+            .hierarchy => try self.hierarchyTargets(units.items, targets, left, top),
+        }
+        for (units.items, targets) |unit, target| self.moveUnitTo(unit, target);
+        return units.items.len;
+    }
+
+    /// A tray as a unit, once (its rect from the last frame).
+    fn addTrayUnit(self: *GraphView, units: *std.ArrayList(Unit), container: usize) !void {
+        for (units.items) |unit| {
+            if (unit.container == container) return;
+        }
+        const tray = for (self.trays.items) |tray| {
+            if (tray.container == container) break tray;
+        } else return;
+        try units.append(self.allocator, .{ .container = container, .x = tray.x, .y = tray.y, .width = tray.width, .height = tray.height });
+    }
+
+    /// In reading order (as they are now: top to bottom, then left to right), in about
+    /// as many columns as rows; each column as wide as its widest, each row as tall as
+    /// its tallest.
+    fn gridTargets(self: *GraphView, units: []Unit, targets: [][2]f32, left: f32, top: f32) void {
+        std.mem.sort(Unit, units, {}, struct {
+            fn before(_: void, a: Unit, b: Unit) bool {
+                // Rows: things within half a box's height of each other count as level.
+                if (@abs(a.y - b.y) > 40) return a.y < b.y;
+                return a.x < b.x;
+            }
+        }.before);
+        const count = units.len;
+        const column_count: usize = @intFromFloat(@ceil(@sqrt(@as(f32, @floatFromInt(count)))));
+        const row_count = (count + column_count - 1) / column_count;
+        var column_widths: [64]f32 = @splat(0);
+        var row_heights: [64]f32 = @splat(0);
+        for (units, 0..) |unit, at| {
+            const column = @min(at % column_count, 63);
+            const row = @min(at / column_count, 63);
+            column_widths[column] = @max(column_widths[column], unit.width);
+            row_heights[row] = @max(row_heights[row], unit.height);
+        }
+        _ = row_count;
+        _ = self;
+        for (units, targets, 0..) |_, *target, at| {
+            const column = @min(at % column_count, 63);
+            const row = @min(at / column_count, 63);
+            var x = left;
+            for (column_widths[0..column]) |width| x += width + grid_gap;
+            var y = top;
+            for (row_heights[0..row]) |height| y += height + grid_gap;
+            target.* = .{ x, y };
+        }
+    }
+
+    /// Columns by call depth among the units (a unit's column is one past the furthest
+    /// unit calling it), each column top to bottom as they are now, centred on each other.
+    fn hierarchyTargets(self: *GraphView, units: []Unit, targets: [][2]f32, left: f32, top: f32) !void {
+        const count = units.len;
+        const unit_of_node = try self.allocator.alloc(?usize, self.nodes.items.len);
+        defer self.allocator.free(unit_of_node);
+        @memset(unit_of_node, null);
+        for (units, 0..) |unit, at| {
+            if (unit.node) |node| unit_of_node[node] = at;
+            if (unit.container) |container| for (self.nodes.items, 0..) |node, node_index| {
+                if (node.is_visible and node.container == container) unit_of_node[node_index] = at;
+            };
+        }
+        const ranks = try self.allocator.alloc(usize, count);
+        defer self.allocator.free(ranks);
+        @memset(ranks, 0);
+        // Longest path from the units nothing calls (at most `count` rounds, for cycles).
+        for (0..count) |_| {
+            var changed = false;
+            for (self.edges.items) |edge| {
+                if (!self.edgeIsShown(edge)) continue;
+                const from = unit_of_node[edge.from] orelse continue;
+                const to = unit_of_node[edge.to] orelse continue;
+                if (from == to or ranks[to] >= ranks[from] + 1 or ranks[from] + 1 >= count) continue;
+                ranks[to] = ranks[from] + 1;
+                changed = true;
+            }
+            if (!changed) break;
+        }
+        var column_count: usize = 0;
+        for (ranks) |rank| column_count = @max(column_count, rank + 1);
+        // Each column's width and height, then x; units stacked down it in their order now.
+        const order = try self.allocator.alloc(usize, count);
+        defer self.allocator.free(order);
+        for (order, 0..) |*slot, at| slot.* = at;
+        std.mem.sort(usize, order, units, struct {
+            fn before(all: []Unit, a: usize, b: usize) bool {
+                return all[a].y < all[b].y;
+            }
+        }.before);
+        const widths = try self.allocator.alloc(f32, column_count);
+        defer self.allocator.free(widths);
+        const heights = try self.allocator.alloc(f32, column_count);
+        defer self.allocator.free(heights);
+        @memset(widths, 0);
+        @memset(heights, 0);
+        for (units, ranks) |unit, rank| {
+            widths[rank] = @max(widths[rank], unit.width);
+            heights[rank] += unit.height + row_gap;
+        }
+        var tallest: f32 = 0;
+        for (heights) |height| tallest = @max(tallest, height);
+        const next_y = try self.allocator.alloc(f32, column_count);
+        defer self.allocator.free(next_y);
+        for (next_y, heights) |*y, height| y.* = top + (tallest - height) / 2;
+        for (order) |at| {
+            const rank = ranks[at];
+            var x = left;
+            for (widths[0..rank]) |width| x += width + column_gap;
+            targets[at] = .{ x, @round(next_y[rank]) };
+            next_y[rank] += units[at].height + row_gap;
+        }
+    }
+
+    /// Sets everything in a unit gliding so its top-left ends up at `target`.
+    fn moveUnitTo(self: *GraphView, unit: Unit, target: [2]f32) void {
+        const dx = @round(target[0] - unit.x);
+        const dy = @round(target[1] - unit.y);
+        for (self.nodes.items, 0..) |*node, index| {
+            const is_in = if (unit.node) |node_index| node_index == index else (node.is_visible and node.container == unit.container);
+            if (!is_in) continue;
+            const from = node.layout_target orelse [2]f32{ node.x, node.y };
+            node.layout_target = .{ from[0] + dx, from[1] + dy };
+        }
+        if (unit.container) |container| for (self.pinned_trays.items) |*pinned| {
+            if (pinned.container != container) continue;
+            pinned.x += dx;
+            pinned.y += dy;
+        };
+    }
+
+    /// Boxes a layout is moving glide to where they're going.
+    fn glideToLayout(self: *GraphView, seconds: f32) void {
+        for (self.nodes.items, 0..) |*node, index| {
+            const target = node.layout_target orelse continue;
+            node.x = kit.glideTowardsWithin(node.x, target[0], layout_glide_speed, seconds, 0.5);
+            node.y = kit.glideTowardsWithin(node.y, target[1], layout_glide_speed, seconds, 0.5);
+            if (node.x == target[0] and node.y == target[1]) node.layout_target = null;
+            for (self.edges.items) |*edge| {
+                if (edge.from == index or edge.to == index) edge.waypoint_count = 0;
+            }
         }
     }
 
@@ -1455,6 +1659,7 @@ pub const GraphView = struct {
             if (self.pan_x == goal[0] and self.pan_y == goal[1]) self.pan_goal = null;
         }
         self.glideZoom(area, seconds);
+        self.glideToLayout(seconds);
         const view = View.of(self, area);
         const dragging = if (self.press) |press| press.is_drag else self.caller_ring != null;
         self.updatePopover(view, code_font, title_font, mouse, seconds);
@@ -3118,6 +3323,22 @@ pub const commands = struct {
     pub const remove_selected = Command{ .name = "graph-remove-selected", .description = "Take the selected boxes out of the graph", .run = removeSelected_ };
     pub const arrange = Command{ .name = "graph-arrange", .description = "Lay the boxes out in columns again", .run = arrange_ };
     pub const back = Command{ .name = "graph-back", .description = "Go back to the buffer you came from", .run = goBack };
+    pub const layout_grid = Command{ .name = "graph-layout-grid", .description = "Put the selected boxes (or all of them) in a grid", .run = layoutGrid };
+    pub const layout_hierarchy = Command{ .name = "graph-layout-hierarchy", .description = "Put the selected boxes (or all of them) in columns by call depth", .run = layoutHierarchy };
+
+    fn layoutGrid(context: *Context) !void {
+        try layOut(context, .grid);
+    }
+
+    fn layoutHierarchy(context: *Context) !void {
+        try layOut(context, .hierarchy);
+    }
+
+    fn layOut(context: *Context, kind: GraphView.LayoutKind) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        if (try graph.layOutSelection(kind) < 2) context.editor.showMessage("Select a few boxes first (Shift-click, or Shift-drag round them)", .{});
+    }
+
     pub const add = Command{ .name = "graph-add", .description = "Add a function or type to the graph, picked by name", .run = add_ };
 
     fn add_(context: *Context) !void {
@@ -3151,6 +3372,8 @@ pub const keymap = [_]command.Binding{
     bind("TAB", &commands.toggle_all),
     bind("a", &commands.arrange),
     bind("+", &commands.add),
+    bind("g", &commands.layout_grid),
+    bind("h", &commands.layout_hierarchy),
     bind("DEL", &commands.remove_selected),
     bind("<delete>", &commands.remove_selected),
     bind("q", &commands.back),
@@ -3389,5 +3612,6 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "is_selected",
         "drag_start_x",
         "drag_start_y",
+        "layout_target",
     });
 }
