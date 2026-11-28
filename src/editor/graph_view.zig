@@ -42,7 +42,8 @@
 //! are (so arrows cross less).
 //!
 //! Layouts: g puts the selected boxes in a grid, h in a hierarchy (columns by call depth,
-//! callers left of what they call); with nothing selected, all of them. A tray moves as
+//! callers left of what they call), f lets them settle by force (calls pull together,
+//! everything pushes apart); with nothing selected, all of them. A tray moves as
 //! one, with its methods; everything glides to where it's going.
 //!
 //! + adds any function or type in the project, picked by name: a function as an open box
@@ -539,6 +540,10 @@ const PinnedTray = struct {
 
 /// Between things a grid layout puts side by side, and how fast boxes glide to a layout.
 const grid_gap = 32;
+/// The force layout: how far a step can move a box at first (it cools to nothing), and
+/// how hard everything's pulled to the middle.
+const force_start_temperature = 200;
+const force_gravity = 0.05;
 const layout_glide_speed = 14;
 
 /// Round a tray's methods, and between them.
@@ -975,7 +980,7 @@ pub const GraphView = struct {
 
     // ---- Layouts of a selection (g, h) ----
 
-    pub const LayoutKind = enum { grid, hierarchy };
+    pub const LayoutKind = enum { grid, hierarchy, force };
 
     /// A thing a layout places: a box outside any tray, or a whole tray (its methods, and
     /// itself if it was added on its own). Canvas points.
@@ -1021,6 +1026,7 @@ pub const GraphView = struct {
         switch (kind) {
             .grid => self.gridTargets(units.items, targets, left, top),
             .hierarchy => try self.hierarchyTargets(units.items, targets, left, top),
+            .force => try self.forceTargets(units.items, targets),
         }
         for (units.items, targets) |unit, target| self.moveUnitTo(unit, target);
         return units.items.len;
@@ -1134,6 +1140,127 @@ pub const GraphView = struct {
             targets[at] = .{ x, @round(next_y[rank]) };
             next_y[rank] += units[at].height + row_gap;
         }
+    }
+
+    /// Pairs of units with a call between them (each pair once).
+    fn unitLinks(self: *GraphView, units: []const Unit) !std.ArrayList([2]usize) {
+        var links: std.ArrayList([2]usize) = .empty;
+        errdefer links.deinit(self.allocator);
+        const unit_of_node = try self.allocator.alloc(?usize, self.nodes.items.len);
+        defer self.allocator.free(unit_of_node);
+        @memset(unit_of_node, null);
+        for (units, 0..) |unit, at| {
+            if (unit.node) |node| unit_of_node[node] = at;
+            if (unit.container) |container| for (self.nodes.items, 0..) |node, node_index| {
+                if (node.is_visible and node.container == container) unit_of_node[node_index] = at;
+            };
+        }
+        for (self.edges.items) |edge| {
+            if (!self.edgeIsShown(edge)) continue;
+            const from = unit_of_node[edge.from] orelse continue;
+            const to = unit_of_node[edge.to] orelse continue;
+            if (from == to) continue;
+            const pair: [2]usize = .{ @min(from, to), @max(from, to) };
+            const is_known = for (links.items) |link| {
+                if (link[0] == pair[0] and link[1] == pair[1]) break true;
+            } else false;
+            if (!is_known) try links.append(self.allocator, pair);
+        }
+        return links;
+    }
+
+    /// Lets the units settle (Fruchterman and Reingold's way): each pushes every other
+    /// away, harder the closer they are (and the bigger they are); each call between two
+    /// pulls them together like a spring; a little gravity keeps them from drifting off.
+    /// It runs a few hundred steps from where they are now, each moving less than the
+    /// last, then whatever still overlaps is pushed apart.
+    fn forceTargets(self: *GraphView, units: []const Unit, targets: [][2]f32) !void {
+        const count = units.len;
+        var links = try self.unitLinks(units);
+        defer links.deinit(self.allocator);
+        const centers = try self.allocator.alloc([2]f32, count);
+        defer self.allocator.free(centers);
+        const moves = try self.allocator.alloc([2]f32, count);
+        defer self.allocator.free(moves);
+        const radii = try self.allocator.alloc(f32, count);
+        defer self.allocator.free(radii);
+        var middle: [2]f32 = .{ 0, 0 };
+        var total_radius: f32 = 0;
+        for (units, centers, radii, 0..) |unit, *center, *radius, at| {
+            // Two starting on the same spot are nudged apart, so they can push.
+            const nudge = @as(f32, @floatFromInt(at % 7)) * 0.5;
+            center.* = .{ unit.x + unit.width / 2 + nudge, unit.y + unit.height / 2 + nudge };
+            radius.* = @sqrt(unit.width * unit.width + unit.height * unit.height) / 2;
+            middle[0] += center[0];
+            middle[1] += center[1];
+            total_radius += radius.*;
+        }
+        middle = .{ middle[0] / @as(f32, @floatFromInt(count)), middle[1] / @as(f32, @floatFromInt(count)) };
+        // The distance a spring is happy at: about a box and a gap.
+        const ideal = total_radius / @as(f32, @floatFromInt(count)) * 2 + column_gap;
+        const steps = 300;
+        for (0..steps) |step| {
+            const temperature = force_start_temperature * (1 - @as(f32, @floatFromInt(step)) / steps);
+            @memset(moves, .{ 0, 0 });
+            for (0..count) |a| {
+                for (a + 1..count) |b| {
+                    const dx = centers[a][0] - centers[b][0];
+                    const dy = centers[a][1] - centers[b][1];
+                    const distance = @max(1, @sqrt(dx * dx + dy * dy));
+                    // Apart: more when they're nearer than their sizes allow.
+                    const too_close = @max(0, radii[a] + radii[b] - distance);
+                    const push = ideal * ideal / distance + too_close * 2;
+                    moves[a][0] += dx / distance * push;
+                    moves[a][1] += dy / distance * push;
+                    moves[b][0] -= dx / distance * push;
+                    moves[b][1] -= dy / distance * push;
+                }
+            }
+            for (links.items) |link| {
+                const dx = centers[link[0]][0] - centers[link[1]][0];
+                const dy = centers[link[0]][1] - centers[link[1]][1];
+                const distance = @max(1, @sqrt(dx * dx + dy * dy));
+                const pull = distance * distance / ideal;
+                moves[link[0]][0] -= dx / distance * pull;
+                moves[link[0]][1] -= dy / distance * pull;
+                moves[link[1]][0] += dx / distance * pull;
+                moves[link[1]][1] += dy / distance * pull;
+            }
+            for (centers, moves) |*center, move| {
+                const gravity_x = (middle[0] - center[0]) * force_gravity;
+                const gravity_y = (middle[1] - center[1]) * force_gravity;
+                const move_x = move[0] + gravity_x;
+                const move_y = move[1] + gravity_y;
+                const length = @max(0.001, @sqrt(move_x * move_x + move_y * move_y));
+                const step_length = @min(length, temperature);
+                center[0] += move_x / length * step_length;
+                center[1] += move_y / length * step_length;
+            }
+        }
+        // Whatever still overlaps (with a gap between): pushed apart along the way that
+        // takes least moving.
+        for (0..200) |_| {
+            var any_overlap = false;
+            for (0..count) |a| {
+                for (a + 1..count) |b| {
+                    const overlap_x = (units[a].width + units[b].width) / 2 + grid_gap - @abs(centers[a][0] - centers[b][0]);
+                    const overlap_y = (units[a].height + units[b].height) / 2 + grid_gap - @abs(centers[a][1] - centers[b][1]);
+                    if (overlap_x <= 0 or overlap_y <= 0) continue;
+                    any_overlap = true;
+                    if (overlap_x < overlap_y) {
+                        const direction: f32 = if (centers[a][0] < centers[b][0]) -1 else 1;
+                        centers[a][0] += direction * overlap_x / 2;
+                        centers[b][0] -= direction * overlap_x / 2;
+                    } else {
+                        const direction: f32 = if (centers[a][1] < centers[b][1]) -1 else 1;
+                        centers[a][1] += direction * overlap_y / 2;
+                        centers[b][1] -= direction * overlap_y / 2;
+                    }
+                }
+            }
+            if (!any_overlap) break;
+        }
+        for (units, centers, targets) |unit, center, *target| target.* = .{ @round(center[0] - unit.width / 2), @round(center[1] - unit.height / 2) };
     }
 
     /// Sets everything in a unit gliding so its top-left ends up at `target`.
@@ -3324,10 +3451,15 @@ pub const commands = struct {
     pub const arrange = Command{ .name = "graph-arrange", .description = "Lay the boxes out in columns again", .run = arrange_ };
     pub const back = Command{ .name = "graph-back", .description = "Go back to the buffer you came from", .run = goBack };
     pub const layout_grid = Command{ .name = "graph-layout-grid", .description = "Put the selected boxes (or all of them) in a grid", .run = layoutGrid };
+    pub const layout_force = Command{ .name = "graph-layout-force", .description = "Let the selected boxes (or all of them) settle by force: calls pull together, everything pushes apart", .run = layoutForce };
     pub const layout_hierarchy = Command{ .name = "graph-layout-hierarchy", .description = "Put the selected boxes (or all of them) in columns by call depth", .run = layoutHierarchy };
 
     fn layoutGrid(context: *Context) !void {
         try layOut(context, .grid);
+    }
+
+    fn layoutForce(context: *Context) !void {
+        try layOut(context, .force);
     }
 
     fn layoutHierarchy(context: *Context) !void {
@@ -3374,6 +3506,7 @@ pub const keymap = [_]command.Binding{
     bind("+", &commands.add),
     bind("g", &commands.layout_grid),
     bind("h", &commands.layout_hierarchy),
+    bind("f", &commands.layout_force),
     bind("DEL", &commands.remove_selected),
     bind("<delete>", &commands.remove_selected),
     bind("q", &commands.back),
