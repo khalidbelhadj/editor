@@ -95,6 +95,7 @@ pub const region = hex(0x444444); // the text between the cursor and the mark (W
 pub const minibuffer_region = hex(0x606060); // the same in the minibuffer, brighter so it shows over the path's highlight
 pub const search_current_match = hex(0x5b98c2); // the match C-s is on
 pub const search_other_match = hex(0x384048); // every other match on screen (Wombat's lazy-highlight)
+pub const selection_occurrence = hex(0x34393e); // the selected text's other copies on screen (fainter than search_other_match)
 pub const directory_name = blue; // directory names in dired
 pub const time = blue; // "3 days ago", "Nov 22 10:15"
 pub const size = pink; // "3.7k"

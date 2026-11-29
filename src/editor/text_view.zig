@@ -1162,6 +1162,9 @@ pub const TextView = struct {
         seconds_since_last_frame: f32,
         mouse: kit.Mouse,
         cursor_look: CursorLook,
+        /// The text selected in the selected pane (this one's or another's): its copies on
+        /// screen get a faint background.
+        selected_text: ?*const SelectedText,
     ) bool {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
@@ -1242,6 +1245,11 @@ pub const TextView = struct {
         }
         self.updateFocus(seconds_since_last_frame);
         self.fold_markers.clearRetainingCapacity();
+        // The selected text's copies on screen (not while searching: its matches are shown).
+        var occurrence_buffer: [max_occurrences]Range = undefined;
+        const occurrences: []const Range = if (self.search == null and self.search_preview == null) if (selected_text) |selected|
+            self.findCopies(selected, .{ .start = self.rowRange(first_row).start, .end = self.rowRange(last_row).end }, &occurrence_buffer)
+        else &.{} else &.{};
         for (first_row..last_row + 1) |row| {
             const layout = self.layoutRow(row) catch continue;
             const row_y = area.y + self.rowTop(row) - offset;
@@ -1257,6 +1265,7 @@ pub const TextView = struct {
             if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
                 drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.hover_background);
             };
+            for (occurrences) |copy| drawRangeOnRow(renderer, copy, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.selection_occurrence);
             if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, text_left, row_y, row_height, area);
             if (self.search != null) self.drawSearchMatches(renderer, layout, text_left, row_y, row_height);
             if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, text_left, row_y, row_height);
@@ -1360,6 +1369,42 @@ pub const TextView = struct {
         self.setMark(self.cursor());
         self.deactivateMark();
         self.showSearchPosition(position);
+    }
+
+    /// The selected text, if its copies should light up (like VS Code's selection
+    /// highlight): a selection on one line, of up to `max_occurrence_length` characters,
+    /// that isn't just spaces. Null while searching.
+    pub fn selectedText(self: *TextView) ?SelectedText {
+        if (self.search != null or self.search_preview != null) return null;
+        const region = self.activeRegion() orelse return null;
+        const buffer = &self.file.buffer;
+        const length = region.end - region.start;
+        if (length == 0 or length > max_occurrence_length) return null;
+        if (buffer.lineOf(region.start) != buffer.lineOf(region.end)) return null;
+        var selected: SelectedText = .{ .length = length, .whole_word = isWholeWord(buffer, region), .source = self, .start = region.start };
+        // Copied: `Buffer.read` hands back its one scratch buffer, which the next read reuses.
+        @memcpy(selected.bytes[0..length], buffer.read(region.start, region.end) catch return null);
+        if (std.mem.trim(u8, selected.text(), " \t").len == 0) return null;
+        return selected;
+    }
+
+    /// The copies of `selected` in [visible.start, visible.end), at most `out.len`. In the
+    /// pane it's selected in, the selection itself isn't one.
+    fn findCopies(self: *TextView, selected: *const SelectedText, visible: Range, out: []Range) []Range {
+        if (visible.end <= visible.start) return out[0..0];
+        const needle = selected.text();
+        const text = self.file.buffer.read(visible.start, visible.end) catch return out[0..0];
+        var count: usize = 0;
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, needle)) |at| : (from = at + 1) {
+            const start = visible.start + at;
+            if (selected.source == self and start == selected.start) continue; // the selection itself
+            if (selected.whole_word and !hasWordEdges(text, at, needle.len)) continue;
+            out[count] = .{ .start = start, .end = start + needle.len };
+            count += 1;
+            if (count == out.len) break;
+        }
+        return out[0..count];
     }
 
     /// Every match of the search on this row gets a background; the current one stands out.
@@ -2586,6 +2631,83 @@ fn matchesAt(text: []const u8, query: []const u8, position: usize, case_sensitiv
 }
 
 /// The first match starting at or after `from`.
+/// The most copies of the selection painted in one frame, and the longest selection looked for.
+const max_occurrences = 256;
+const max_occurrence_length = 200;
+
+/// Text selected in one pane, whose copies light up in every pane on screen.
+pub const SelectedText = struct {
+    bytes: [max_occurrence_length]u8 = undefined,
+    length: usize,
+    /// It's a whole word, so only whole words match.
+    whole_word: bool,
+    /// The view it's selected in, and where: that copy is the selection itself.
+    source: *const TextView,
+    start: usize,
+
+    pub fn text(self: *const SelectedText) []const u8 {
+        return self.bytes[0..self.length];
+    }
+};
+
+fn isNameCharacter(character: u8) bool {
+    return std.ascii.isAlphanumeric(character) or character == '_';
+}
+
+/// Whether the selection is a whole word: all name characters, with none just outside it.
+fn isWholeWord(buffer: *Buffer, region: Range) bool {
+    const before_start = if (region.start > 0) region.start - 1 else region.start;
+    const after_end = @min(region.end + 1, buffer.length());
+    const around = buffer.read(before_start, after_end) catch return false;
+    const inner_start = region.start - before_start;
+    const inner = around[inner_start..][0 .. region.end - region.start];
+    for (inner) |character| if (!isNameCharacter(character)) return false;
+    return hasWordEdges(around, inner_start, inner.len);
+}
+
+/// Whether text[at..at + length] has no name character just before or just after it.
+fn hasWordEdges(text: []const u8, at: usize, length: usize) bool {
+    if (at > 0 and isNameCharacter(text[at - 1])) return false;
+    const end = at + length;
+    return end >= text.len or !isNameCharacter(text[end]);
+}
+
+test "a selected word only matches whole words" {
+    try std.testing.expect(hasWordEdges("a draw(b)", 2, 4));
+    try std.testing.expect(!hasWordEdges("drawRect(b)", 0, 4));
+    try std.testing.expect(!hasWordEdges("redraw", 2, 4));
+    try std.testing.expect(hasWordEdges("draw", 0, 4));
+}
+
+test "the selection's copies are found, but not the selection itself" {
+    var file = try FileBuffer.initWithText(std.testing.allocator, "const draw = 1;\ndraw(drawRect, draw);\n");
+    defer file.deinit();
+    var view = try TextView.init(std.testing.allocator, &file, undefined);
+    defer view.deinit();
+    var other = try TextView.init(std.testing.allocator, &file, undefined);
+    defer other.deinit();
+    var out: [8]Range = undefined;
+    const all: Range = .{ .start = 0, .end = file.buffer.length() };
+    // "draw" in the first line: the two whole-word copies on the second, not drawRect.
+    view.setMark(6);
+    view.mark_active = true;
+    view.setCursor(10);
+    const word = view.selectedText().?;
+    try std.testing.expect(word.whole_word);
+    const copies = view.findCopies(&word, all, &out);
+    try std.testing.expectEqual(2, copies.len);
+    try std.testing.expectEqual(16, copies[0].start);
+    try std.testing.expectEqual(31, copies[1].start);
+    // In another pane, the selected copy counts too.
+    try std.testing.expectEqual(3, other.findCopies(&word, all, &out).len);
+    // "dra" isn't a whole word, so it matches inside drawRect too.
+    view.setCursor(9);
+    try std.testing.expectEqual(3, view.findCopies(&view.selectedText().?, all, &out).len);
+    // Across a line break: nothing.
+    view.setCursor(20);
+    try std.testing.expectEqual(null, view.selectedText());
+}
+
 fn findForward(text: []const u8, query: []const u8, from: usize) ?usize {
     const case_sensitive = caseSensitive(query);
     var position = from;

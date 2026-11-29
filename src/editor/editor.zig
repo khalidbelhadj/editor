@@ -607,6 +607,9 @@ pub const Editor = struct {
     /// The projects you work in, each with its code indexed in the background (for the
     /// dots beside calls, and C-x p i).
     projects: Projects,
+    /// The text selected in the selected pane, worked out once a frame, whose copies every
+    /// text pane on screen lights up (like VS Code's selection highlight, across panes).
+    selected_text: ?text_view_module.SelectedText = null,
     /// C-x p i in a project whose index is still being built: the list opens when it's done.
     pending_project_symbols: ?*Project = null,
     /// Calls joined to their boxes in a graph beside the file (see call_links.zig).
@@ -2335,6 +2338,8 @@ pub const Editor = struct {
         }
         const pane_with_mouse = self.pane_pressed orelse pane_under_mouse;
         self.call_hover = null;
+        // What's selected in the selected pane: its copies light up in every pane.
+        self.selected_text = if (self.mainTextView()) |text_view| text_view.selectedText() else null;
 
         for (placed.items) |item| {
             const area: kit.Rect = .{ .x = item.rect.x, .y = item.rect.y, .width = item.rect.width, .height = item.rect.height - modeline_height };
@@ -2461,7 +2466,7 @@ pub const Editor = struct {
                 }
             };
             renderer.setClip(text_area);
-            const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, text_mouse, look);
+            const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, text_mouse, look, if (self.selected_text) |*selected| selected else null);
             renderer.setClip(null);
             if (index) |code| {
                 var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
@@ -2705,6 +2710,7 @@ test "every Editor field is saved in a session, or deliberately left out" {
         // Built again in the background; links point at panes and buffers by address.
         "projects",
         "pending_project_symbols",
+        "selected_text",
         "call_links",
         // Points at panes and buffers by address, which a new session doesn't have.
         "definition_jumps",
