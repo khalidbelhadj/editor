@@ -93,6 +93,8 @@ pub const commands = struct {
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
     pub const auto_hide_scroll_bars_mode = Command{ .name = "auto-hide-scroll-bars-mode", .description = "Show scrollbars only while scrolling, or always", .run = toggleAutoHideScrollBars };
     pub const focus_mode = Command{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .run = toggleFocusMode };
+    pub const indent_guides_mode = Command{ .name = "indent-guides-mode", .description = "Show or hide lines marking each indentation step", .run = toggleIndentGuides };
+    pub const whitespace_mode = Command{ .name = "whitespace-mode", .description = "Show spaces, tabs and line ends as faint marks", .run = toggleWhitespace };
     pub const highlight_folded_lines_mode = Command{ .name = "highlight-folded-lines-mode", .description = "Tint folded lines, so you can see at a glance what's folded", .run = toggleHighlightFoldedLines };
     pub const profiler_mode = Command{ .name = "profiler-mode", .description = "Show or hide the profiler: frame times, the slowest functions, CPU, GPU and memory", .run = toggleProfiler };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
@@ -292,6 +294,17 @@ pub const commands = struct {
     /// M-x focus-mode: only the function the cursor's in keeps its colours.
     fn toggleFocusMode(context: *Context) !void {
         context.editor.focus_mode = !context.editor.focus_mode;
+    }
+
+    /// M-x indent-guides-mode: a faint line at each indentation step, brighter for the
+    /// block the cursor's in.
+    fn toggleIndentGuides(context: *Context) !void {
+        context.editor.show_indent_guides = !context.editor.show_indent_guides;
+    }
+
+    /// M-x whitespace-mode: a dot for each space, an arrow for each tab, a mark at each line end.
+    fn toggleWhitespace(context: *Context) !void {
+        context.editor.show_whitespace = !context.editor.show_whitespace;
     }
 
     /// M-x highlight-folded-lines-mode: folded lines get a faint tint across their row.
@@ -646,6 +659,8 @@ pub const Editor = struct {
     show_line_numbers: bool = true,
     /// Folded lines tinted (M-x highlight-folded-lines-mode).
     highlight_folded_lines: bool = false,
+    show_indent_guides: bool = true,
+    show_whitespace: bool = false,
     /// Only the function the cursor's in coloured (M-x focus-mode).
     focus_mode: bool = false,
     /// C-c p: the profiler's charts over everything (in builds that have the profiler).
@@ -1760,6 +1775,8 @@ pub const Editor = struct {
             .show_line_numbers = self.show_line_numbers,
             .show_minimap = self.show_minimap,
             .highlight_folded_lines = self.highlight_folded_lines,
+            .show_indent_guides = self.show_indent_guides,
+            .show_whitespace = self.show_whitespace,
             .focus_mode = self.focus_mode,
             .show_profiler = self.show_profiler,
             .auto_hide_scroll_bars = scrollbar_module.auto_hide,
@@ -1831,6 +1848,8 @@ pub const Editor = struct {
         self.show_line_numbers = saved.show_line_numbers;
         self.show_minimap = saved.show_minimap;
         self.highlight_folded_lines = saved.highlight_folded_lines;
+        self.show_indent_guides = saved.show_indent_guides;
+        self.show_whitespace = saved.show_whitespace;
         self.focus_mode = saved.focus_mode;
         self.show_profiler = saved.show_profiler and kit.profiler.enabled;
         scrollbar_module.auto_hide = saved.auto_hide_scroll_bars;
@@ -2439,6 +2458,8 @@ pub const Editor = struct {
             text_view.wraps_lines = self.wrap_lines;
             text_view.shows_line_numbers = self.show_line_numbers;
             text_view.highlights_folded_lines = self.highlight_folded_lines;
+            text_view.shows_indent_guides = self.show_indent_guides;
+            text_view.shows_whitespace = self.show_whitespace;
             text_view.focus_mode = self.focus_mode;
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
@@ -2672,7 +2693,7 @@ pub const Editor = struct {
 };
 
 test "every Editor field is saved in a session, or deliberately left out" {
-    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers", "highlight_folded_lines", "focus_mode", "show_profiler" }, &.{
+    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers", "highlight_folded_lines", "show_indent_guides", "show_whitespace", "focus_mode", "show_profiler" }, &.{
         // Set up again when it starts.
         "allocator",
         "io",

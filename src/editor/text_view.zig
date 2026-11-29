@@ -76,6 +76,10 @@ pub const TextView = struct {
     /// Folded lines tinted across their row (M-x highlight-folded-lines-mode). Set by the
     /// editor before each draw, like `shows_line_numbers`.
     highlights_folded_lines: bool = false,
+    /// Indent guides (M-x indent-guides-mode) and whitespace marks (M-x whitespace-mode).
+    /// Set by the editor before each draw, like the others.
+    shows_indent_guides: bool = false,
+    shows_whitespace: bool = false,
     /// Focus mode (M-x focus-mode): only the function the cursor's in is at full strength,
     /// the rest is muted. Set by the editor before each draw, like the others.
     focus_mode: bool = false,
@@ -1250,6 +1254,10 @@ pub const TextView = struct {
         const occurrences: []const Range = if (self.search == null and self.search_preview == null) if (selected_text) |selected|
             self.findCopies(selected, .{ .start = self.rowRange(first_row).start, .end = self.rowRange(last_row).end }, &occurrence_buffer)
         else &.{} else &.{};
+        // The indent guides of the rows on screen, worked out before any are drawn.
+        var guide_rows_buffer: [max_guide_rows]IndentGuides.RowGuides = undefined;
+        const guides: IndentGuides = if (self.shows_indent_guides) self.indentGuides(first_row, last_row, &guide_rows_buffer) else .{ .first_row = first_row, .rows = &.{} };
+        const space_width = self.font.measureLineWidth(" ");
         for (first_row..last_row + 1) |row| {
             const layout = self.layoutRow(row) catch continue;
             const row_y = area.y + self.rowTop(row) - offset;
@@ -1269,8 +1277,12 @@ pub const TextView = struct {
             if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, text_left, row_y, row_height, area);
             if (self.search != null) self.drawSearchMatches(renderer, layout, text_left, row_y, row_height);
             if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, text_left, row_y, row_height);
+            if (guides.forRow(row)) |row_guides| {
+                self.drawIndentGuides(renderer, row_guides, layout.start, space_width, text_left, row_y, row_height);
+            }
             const has_kinds = visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len;
             self.drawRow(renderer, layout, if (has_kinds) visible_kinds[layout.start - kinds_start ..][0..layout.text.len] else null, text_left, row_y);
+            if (self.shows_whitespace) self.drawWhitespace(renderer, layout, self.rowEndsLine(row), region, text_left, row_y, row_height);
             if (self.rows.wraps) self.drawFoldMarker(renderer, row, layout, text_left, row_y);
         }
         renderer.setClip(area);
@@ -1405,6 +1417,149 @@ pub const TextView = struct {
             if (count == out.len) break;
         }
         return out[0..count];
+    }
+
+    // ---- Indent guides and whitespace marks ----
+
+    /// The guides for the rows `first_row` to `last_row`: how many each has (its line's
+    /// level), and which is the bright one (on the lines of the cursor's block). Rows past
+    /// `rows_buffer.len` get none.
+    fn indentGuides(self: *TextView, first_row: usize, last_row: usize, rows_buffer: []IndentGuides.RowGuides) IndentGuides {
+        const buffer = &self.file.buffer;
+        const rows = rows_buffer[0..@min(last_row + 1 - first_row, rows_buffer.len)];
+        const active = self.activeBlock();
+        var previous_line: ?usize = null;
+        var previous_level: u16 = 0;
+        for (rows, first_row..) |*guides, row| {
+            // Every row of a wrapped line has its line's level: worked out once.
+            const line = buffer.lineOf(self.rowRange(row).start);
+            if (previous_line != line) {
+                previous_level = self.resolvedLevel(line);
+                previous_line = line;
+            }
+            const is_in_block = if (active) |block| line >= block.first_line and line <= block.last_line and previous_level >= block.level else false;
+            guides.* = .{ .count = previous_level, .active = if (is_in_block) active.?.level else null };
+        }
+        return .{ .first_row = first_row, .rows = rows };
+    }
+
+    /// A line's indent level, a blank line taking the deeper of the nearest non-blank
+    /// lines above and below it (so a guide carries on through a gap in a block).
+    fn resolvedLevel(self: *TextView, line: usize) u16 {
+        if (self.leadingLevel(line)) |level| return level;
+        return @max(self.nearestLevel(line, .up) orelse 0, self.nearestLevel(line, .down) orelse 0);
+    }
+
+    /// The level of the nearest non-blank line above or below `line`, looking at most
+    /// `max_blank_scan` lines away.
+    fn nearestLevel(self: *TextView, line: usize, direction: enum { up, down }) ?u16 {
+        const line_count = self.file.buffer.lineCount();
+        var other = line;
+        for (0..max_blank_scan) |_| {
+            switch (direction) {
+                .up => {
+                    if (other == 0) return null;
+                    other -= 1;
+                },
+                .down => {
+                    if (other + 1 >= line_count) return null;
+                    other += 1;
+                },
+            }
+            if (self.leadingLevel(other)) |level| return level;
+        }
+        return null;
+    }
+
+    /// A line's leading whitespace in steps of `indent_columns` (a tab is as wide as
+    /// `kit.Font.spaces_per_tab` spaces), or null for a blank or all-whitespace line.
+    fn leadingLevel(self: *TextView, line: usize) ?u16 {
+        const buffer = &self.file.buffer;
+        const text = buffer.read(buffer.lineStart(line), buffer.lineEnd(line)) catch return null;
+        return levelOfText(text);
+    }
+
+    /// The block the cursor's in, for its brighter guide: the lines around the cursor's
+    /// at its level or deeper (blank lines carry on through). On a block's first line
+    /// (the next line's deeper), it's the block below. Null at the top level.
+    fn activeBlock(self: *TextView) ?IndentGuides.Block {
+        const line_count = self.file.buffer.lineCount();
+        const cursor_line = self.file.buffer.lineOf(self.cursor());
+        var level = self.resolvedLevel(cursor_line);
+        var start = cursor_line;
+        if (cursor_line + 1 < line_count) {
+            const next = self.resolvedLevel(cursor_line + 1);
+            if (next > level) {
+                level = next;
+                start = cursor_line + 1;
+            }
+        }
+        if (level == 0) return null;
+        var first = start;
+        while (first > 0 and start - first < max_block_scan) {
+            const above = self.leadingLevel(first - 1);
+            if (above != null and above.? < level) break;
+            first -= 1;
+        }
+        var last = start;
+        while (last + 1 < line_count and last - start < max_block_scan) {
+            const below = self.leadingLevel(last + 1);
+            if (below != null and below.? < level) break;
+            last += 1;
+        }
+        return .{ .level = level, .first_line = first, .last_line = last };
+    }
+
+    /// A row's guides: a 1-point solid rect at each indent step, one row tall, so the
+    /// rows' pieces meet in one unbroken line.
+    fn drawIndentGuides(self: *const TextView, renderer: *kit.Renderer, guides: IndentGuides.RowGuides, row_start: usize, space_width: f32, text_left: f32, y: f32, row_height: f32) void {
+        const opacity = self.fadeAt(row_start);
+        for (1..@as(usize, guides.count) + 1) |step| {
+            const x = @round(text_left + @as(f32, @floatFromInt(indent_columns * (step - 1))) * space_width);
+            const is_active = if (guides.active) |active| active == step else false;
+            const color = if (is_active) theme.indent_guide_active else theme.indent_guide;
+            renderer.drawRect(.{ .x = x, .y = y, .width = 1, .height = row_height }, .{ .fill_color = fadeTowardsBackground(color, opacity) });
+        }
+    }
+
+    /// whitespace-mode's marks on a row: a dot for each space, an arrow across each tab,
+    /// and a return mark after the line's last character (on its last row). Brighter
+    /// inside the region, to show over its background.
+    fn drawWhitespace(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, ends_line: bool, region: ?Range, text_left: f32, y: f32, row_height: f32) void {
+        const middle = @round(y + row_height / 2);
+        const opacity = self.fadeAt(layout.start);
+        for (layout.text, 0..) |character, index| {
+            if (character != ' ' and character != '\t') continue;
+            const position = layout.start + index;
+            const color = fadeTowardsBackground(markColor(region, position), opacity);
+            const left = text_left + layout.x_offsets[index];
+            const right = text_left + layout.x_offsets[index + 1];
+            if (character == ' ') {
+                const center = @round((left + right) / 2);
+                renderer.drawRect(.{ .x = center - 1, .y = middle - 1, .width = 2, .height = 2 }, .{ .fill_color = color, .corner_radii = @splat(1) });
+            } else {
+                drawTabArrow(renderer, left + 2, right - 3, middle, color);
+            }
+        }
+        if (ends_line) {
+            const position = layout.start + layout.text.len;
+            const color = fadeTowardsBackground(markColor(region, position), opacity);
+            drawReturnMark(renderer, text_left + layout.x_offsets[layout.text.len] + 3, middle, color);
+        }
+    }
+
+    /// How strongly marks at `position` show: fainter outside focus mode's function.
+    fn fadeAt(self: *const TextView, position: usize) f32 {
+        if (!self.focus.isDimming()) return 1;
+        return theme.focus_dimmed_opacity + (1 - theme.focus_dimmed_opacity) * self.focus.brightness(position);
+    }
+
+    /// Whether `row` is the last row of a line that has a line break after it.
+    fn rowEndsLine(self: *TextView, row: usize) bool {
+        const buffer = &self.file.buffer;
+        const range = self.rowRange(row);
+        const line = buffer.lineOf(range.start);
+        return line + 1 < buffer.lineCount() and range.end >= buffer.lineEnd(line);
     }
 
     /// Every match of the search on this row gets a background; the current one stands out.
@@ -2631,6 +2786,117 @@ fn matchesAt(text: []const u8, query: []const u8, position: usize, case_sensitiv
 }
 
 /// The first match starting at or after `from`.
+/// Indent guides: one every this many columns (a tab counts as `kit.Font.spaces_per_tab`).
+const indent_columns = 4;
+/// The most rows given guides in one frame, how far a blank line looks for a non-blank
+/// one, and how far the cursor's block is followed each way.
+const max_guide_rows = 1024;
+const max_blank_scan = 200;
+const max_block_scan = 5000;
+
+/// The indent guides of the rows on screen, worked out once a frame (see `indentGuides`).
+/// A row at level n has n guides, at columns 0, 4, ..., 4(n - 1).
+const IndentGuides = struct {
+    first_row: usize,
+    /// rows[i] is row first_row + i's guides.
+    rows: []const RowGuides,
+
+    const Block = struct { level: u16, first_line: usize, last_line: usize };
+    /// How many guides a row has (its line's level, blank lines resolved), and which of
+    /// them is the bright one, if any.
+    const RowGuides = struct { count: u16, active: ?u16 };
+
+    fn forRow(self: IndentGuides, row: usize) ?RowGuides {
+        if (row < self.first_row or row - self.first_row >= self.rows.len) return null;
+        const guides = self.rows[row - self.first_row];
+        return if (guides.count == 0) null else guides;
+    }
+};
+
+/// A line's leading whitespace in indent steps, or null if it's blank or all whitespace.
+fn levelOfText(text: []const u8) ?u16 {
+    var columns: usize = 0;
+    for (text) |character| switch (character) {
+        ' ' => columns += 1,
+        '\t' => columns += kit.Font.spaces_per_tab,
+        '\r' => {},
+        else => return @intCast(@min(columns / indent_columns, std.math.maxInt(u16))),
+    };
+    return null;
+}
+
+/// A colour `opacity` of the way from the background, solid (so pieces that overlap
+/// don't show darker where they meet).
+fn fadeTowardsBackground(color: kit.Color, opacity: f32) kit.Color {
+    if (opacity >= 1) return color;
+    const back = theme.background;
+    return .{ back[0] + (color[0] - back[0]) * opacity, back[1] + (color[1] - back[1]) * opacity, back[2] + (color[2] - back[2]) * opacity, 1 };
+}
+
+fn markColor(region: ?Range, position: usize) kit.Color {
+    const range = region orelse return theme.whitespace_mark;
+    return if (position >= range.start and position < range.end) theme.whitespace_mark_selected else theme.whitespace_mark;
+}
+
+/// A tab's arrow: a line across its width, with a head at the right.
+fn drawTabArrow(renderer: *kit.Renderer, left: f32, right: f32, y: f32, color: kit.Color) void {
+    if (right - left < 4) return;
+    renderer.drawLine(left, y, right, y, 1, color);
+    renderer.drawLine(right - 3, y - 3, right, y, 1, color);
+    renderer.drawLine(right - 3, y + 3, right, y, 1, color);
+}
+
+/// A line end's return mark, like a small ↵ just after the line's last character.
+fn drawReturnMark(renderer: *kit.Renderer, x: f32, y: f32, color: kit.Color) void {
+    renderer.drawLine(x + 6, y - 4, x + 6, y + 2, 1, color);
+    renderer.drawLine(x + 6, y + 2, x, y + 2, 1, color);
+    renderer.drawLine(x + 3, y - 1, x, y + 2, 1, color);
+    renderer.drawLine(x + 3, y + 5, x, y + 2, 1, color);
+}
+
+test "a line's indent level counts columns in steps of 4, a tab as 4" {
+    try std.testing.expectEqual(@as(?u16, 0), levelOfText("fn a() {"));
+    try std.testing.expectEqual(@as(?u16, 1), levelOfText("    x;"));
+    try std.testing.expectEqual(@as(?u16, 1), levelOfText("      x;")); // 6 columns: a step and a half
+    try std.testing.expectEqual(@as(?u16, 2), levelOfText("\t    x;"));
+    try std.testing.expectEqual(@as(?u16, null), levelOfText("    "));
+    try std.testing.expectEqual(@as(?u16, null), levelOfText(""));
+}
+
+test "a blank line takes the deeper of its neighbours, and the cursor's block is found" {
+    const text =
+        \\fn a() {
+        \\    if (b) {
+        \\        x();
+        \\
+        \\        y();
+        \\    }
+        \\
+        \\}
+    ;
+    var file = try FileBuffer.initWithText(std.testing.allocator, text);
+    defer file.deinit();
+    var view = try TextView.init(std.testing.allocator, &file, undefined);
+    defer view.deinit();
+    try std.testing.expectEqual(2, view.resolvedLevel(3)); // between x() and y()
+    try std.testing.expectEqual(1, view.resolvedLevel(6)); // between } and }
+    // The cursor on x(): the block is x() to y(), at level 2.
+    view.setCursor(file.buffer.lineStart(2));
+    const block = view.activeBlock().?;
+    try std.testing.expectEqual(2, block.level);
+    try std.testing.expectEqual(2, block.first_line);
+    try std.testing.expectEqual(4, block.last_line);
+    // On `if (b) {`, the block below it.
+    view.setCursor(file.buffer.lineStart(1));
+    try std.testing.expectEqual(2, view.activeBlock().?.level);
+    // On `fn a() {`: the function's body, level 1, down to the blank line before `}`.
+    view.setCursor(0);
+    const body = view.activeBlock().?;
+    try std.testing.expectEqual(1, body.level);
+    try std.testing.expectEqual(1, body.first_line);
+    try std.testing.expectEqual(6, body.last_line);
+}
+
 /// The most copies of the selection painted in one frame, and the longest selection looked for.
 const max_occurrences = 256;
 const max_occurrence_length = 200;
@@ -2825,6 +3091,8 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "wraps_lines",
         "shows_line_numbers",
         "highlights_folded_lines",
+        "shows_indent_guides",
+        "shows_whitespace",
         "focus_mode",
         "focus",
         // Worked out again as it's drawn.
