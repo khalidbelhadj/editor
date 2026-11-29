@@ -483,6 +483,22 @@ const FunctionCalls = struct {
     last_line: usize,
     frames_waited: u8 = 0,
 };
+/// A call dot under the mouse: which call, and where the dot is.
+const CallHover = struct { pane: *Pane, index: *code_index.Index, call: FoundCall, x: f32, y: f32 };
+/// Resting on a call dot: how long, and once it's long enough, the function's code. The
+/// index is held while the preview shows code from it.
+const CallPreview = struct {
+    pane: *Pane,
+    call_start: usize,
+    index: *code_index.Index,
+    function: usize,
+    dot_x: f32,
+    dot_y: f32,
+    seconds: f32 = 0,
+    preview: ?call_links_module.Preview = null,
+    title_buffer: [128]u8 = undefined,
+    rect: kit.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+};
 /// The graph pane a file's calls open in.
 const LinkedGraph = struct { pane: *Pane, buffer: *OpenBuffer, is_new: bool };
 /// How many of a function's calls get boxes when it's opened from a graph.
@@ -544,8 +560,14 @@ pub const Editor = struct {
     call_links: std.ArrayList(CallLink) = .empty,
     /// Clicks on calls and on linked boxes, acted on at the end of the frame.
     pending_call_open: ?CallOpen = null,
+    /// One that opened a new graph pane: its boxes go in next frame.
+    deferred_call_open: ?CallOpen = null,
     pending_graph_open: ?GraphOpen = null,
     pending_function_calls: ?FunctionCalls = null,
+    /// The call dot under the mouse this frame (set while drawing the panes), and the
+    /// preview of its function's code, shown once the mouse has rested there.
+    call_hover: ?CallHover = null,
+    call_preview: ?CallPreview = null,
     /// Where M-. jumped from, most recent last, for M-, to go back to.
     definition_jumps: std.ArrayList(DefinitionJump) = .empty,
     /// Commands run from M-x, most recent first, no repeats: M-x lists these first.
@@ -640,6 +662,7 @@ pub const Editor = struct {
         // After the buffers (graphs let go of the indexes they borrowed), and before the
         // grammars (a build reads code with one).
         self.call_links.deinit(self.allocator);
+        self.closeCallPreview();
         self.project_index.deinit();
         // After the buffers: their syntax trees use the grammars.
         if (self.grammar_installation) |installation| installation.finish();
@@ -1150,10 +1173,56 @@ pub const Editor = struct {
         for (self.call_links.items) |link| {
             const text_view = if (link.source.text_view) |*view| view else continue;
             if (!text_view.hasBeenDrawn()) continue;
-            const from = text_view.rowMiddleY(text_view.file.buffer.markerPosition(link.anchor));
+            const name_end = @min(text_view.file.buffer.markerPosition(link.anchor) + link.name_length, text_view.file.buffer.length());
+            const from = call_links_module.dotPoint(text_view, name_end);
             const to = link.graph_buffer.view.graph.linkPoint(link.function, self.code_font) orelse continue;
-            call_links_module.drawLink(renderer, text_view.textRightEdge() - call_links_module.circle_inset, from.y, to.x, to.y, from.is_visible and to.is_inside);
+            call_links_module.drawLink(renderer, from.x, from.y, to.x, to.y, from.is_visible and to.is_inside);
         }
+    }
+
+    /// Resting the mouse on a call's dot for a moment shows the code of the function it
+    /// calls, under the dot. It stays while the mouse is on the dot or the preview.
+    fn updateCallPreview(self: *Editor, renderer: *kit.Renderer, panes_area: kit.Rect, mouse: kit.Mouse, seconds: f32) void {
+        if (self.call_preview) |*shown| {
+            const is_same = if (self.call_hover) |hover| hover.pane == shown.pane and hover.call.start == shown.call_start else false;
+            const over_preview = shown.preview != null and mouse.isOver(shown.rect);
+            if (!is_same and !over_preview) self.closeCallPreview();
+        }
+        if (self.call_preview == null) if (self.call_hover) |hover| {
+            const targets = hover.index.calls.items[hover.call.site.call].targets;
+            if (targets.len > 0) self.call_preview = .{
+                .pane = hover.pane,
+                .call_start = hover.call.start,
+                .index = hover.index.hold(),
+                .function = targets[0],
+                .dot_x = hover.x,
+                .dot_y = hover.y,
+            };
+        };
+        const shown = &(self.call_preview orelse return);
+        if (self.call_hover) |hover| {
+            shown.dot_x = hover.x;
+            shown.dot_y = hover.y;
+        }
+        shown.seconds += seconds;
+        if (shown.seconds < call_links_module.preview_delay_seconds) return;
+        if (shown.preview == null) shown.preview = call_links_module.Preview.init(self.allocator, shown.index, shown.function, &shown.title_buffer);
+        const preview = &shown.preview.?;
+        // Under the dot's row, or above it if there's no room below; inside the panes.
+        const width, const height = preview.size(self.code_font);
+        const line_height = self.code_font.line_height_in_points;
+        const below = shown.dot_y + call_links_module.dot_rise + line_height / 2 + 2; // the row's bottom
+        const top = if (below + height <= panes_area.y + panes_area.height or shown.dot_y - line_height - height < panes_area.y) below else shown.dot_y - line_height / 2 - height;
+        const left = std.math.clamp(shown.dot_x - 16, panes_area.x + 4, @max(panes_area.x + 4, panes_area.x + panes_area.width - width - 4));
+        shown.rect = .{ .x = left, .y = top, .width = width, .height = height };
+        preview.draw(renderer, self.code_font, shown.rect);
+    }
+
+    fn closeCallPreview(self: *Editor) void {
+        const shown = &(self.call_preview orelse return);
+        if (shown.preview) |*preview| preview.deinit(self.allocator);
+        shown.index.release(self.allocator);
+        self.call_preview = null;
     }
 
     /// The call into the project at `position` (on its name), if there is one.
@@ -1183,6 +1252,12 @@ pub const Editor = struct {
         }
         if (chosen_count == 0) return self.showMessage("Nothing here the project's index can follow", .{});
         const graph = try self.linkedGraphBeside(request.pane, index);
+        // A new pane narrows the file's, whose lines can wrap differently: the boxes go
+        // in next frame, once it's been drawn at its new width.
+        if (graph.is_new) {
+            self.deferred_call_open = request;
+            return;
+        }
         for (chosen[0..chosen_count]) |call| _ = try self.linkCall(request.pane, text_view, index, call, graph, true);
     }
 
@@ -1215,7 +1290,8 @@ pub const Editor = struct {
         // file's.
         const area_top = if (graph.is_new) text_view.last_area.y else graph_view.last_area.y;
         const header_middle = self.code_font.line_height_in_points / 2 + 4;
-        const canvas_y = graph_view.canvasYAt(text_view.rowMiddleY(call.start).y, area_top) - header_middle;
+        // Level with the call's dot, so the line from it leaves flat.
+        const canvas_y = graph_view.canvasYAt(call_links_module.dotPoint(text_view, call.end).y, area_top) - header_middle;
         var count: usize = 0;
         for (index.calls.items[call.site.call].targets) |target| {
             // The graph may be reading an older index than the editor's latest.
@@ -1231,6 +1307,7 @@ pub const Editor = struct {
                 .graph = graph.pane,
                 .graph_buffer = graph.buffer,
                 .anchor = anchor,
+                .name_length = call.end - call.start,
                 .function = function,
             });
         }
@@ -2107,6 +2184,7 @@ pub const Editor = struct {
             self.pane_pressed = null;
         }
         const pane_with_mouse = self.pane_pressed orelse pane_under_mouse;
+        self.call_hover = null;
 
         for (placed.items) |item| {
             const area: kit.Rect = .{ .x = item.rect.x, .y = item.rect.y, .width = item.rect.width, .height = item.rect.height - modeline_height };
@@ -2121,8 +2199,10 @@ pub const Editor = struct {
             renderer.drawRect(divider.rect, .{ .fill_color = if (is_active) theme.pane_divider_active else theme.pane_divider });
         }
         if (pane_with_mouse == null and active_divider == null) app.setPointer(.arrow);
-        // Over the panes and the line between them: from calls to their boxes.
+        // Over the panes and the line between them: from calls to their boxes, and the
+        // code of the call the mouse is resting on.
         self.drawCallLinks(renderer, panes_area);
+        self.updateCallPreview(renderer, panes_area, mouse, app.seconds_since_last_frame);
 
         // Drawn after the main view, so they cover anything scrolled behind them.
         self.drawTitleBar(renderer, window_width, title_bar_height, app.title_bar_buttons_right_edge_in_points);
@@ -2155,6 +2235,10 @@ pub const Editor = struct {
         if (self.pending_go_to_definition) {
             self.pending_go_to_definition = false;
             self.runCommand(&commands.go_to_definition, null);
+        }
+        if (self.deferred_call_open) |request| {
+            self.deferred_call_open = null;
+            self.openCalls(request) catch |err| self.showError(err);
         }
         if (self.pending_call_open) |request| {
             self.pending_call_open = null;
@@ -2214,10 +2298,11 @@ pub const Editor = struct {
             const index = if (text_view.file.language == .zig) self.projectIndexFor(text_view) else null;
             var text_mouse = mouse;
             if (index) |code| if (mouse.left_button_was_pressed) {
-                var circles_buffer: [call_links_module.max_circles]call_links_module.Circle = undefined;
-                const circles = call_links_module.circlesFor(code, text_view, self.call_links.items, pane, &circles_buffer);
-                if (call_links_module.circleAt(circles, text_view, mouse)) |hit| {
-                    self.pending_call_open = .{ .pane = pane, .line = circles[hit].line, .position = null };
+                var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
+                const dots = call_links_module.dotsFor(code, text_view, self.call_links.items, pane, &dots_buffer);
+                if (call_links_module.dotAt(dots, mouse)) |hit| {
+                    const call = dots[hit].call;
+                    self.pending_call_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(call.start), .position = call.start };
                     text_mouse.left_button_was_pressed = false;
                     text_mouse.left_button_is_down = false;
                 }
@@ -2226,10 +2311,13 @@ pub const Editor = struct {
             const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, text_mouse, look);
             renderer.setClip(null);
             if (index) |code| {
-                var circles_buffer: [call_links_module.max_circles]call_links_module.Circle = undefined;
-                const circles = call_links_module.circlesFor(code, text_view, self.call_links.items, pane, &circles_buffer);
+                var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
+                const dots = call_links_module.dotsFor(code, text_view, self.call_links.items, pane, &dots_buffer);
+                const hovered = call_links_module.dotAt(dots, mouse);
+                // Resting on a dot shows its function's code (see `updateCallPreview`).
+                if (hovered) |hit| self.call_hover = .{ .pane = pane, .index = code, .call = dots[hit].call, .x = dots[hit].x, .y = dots[hit].y };
                 renderer.setClip(text_area);
-                call_links_module.drawCircles(renderer, circles, text_view, call_links_module.circleAt(circles, text_view, mouse));
+                call_links_module.drawDots(renderer, dots, hovered);
                 // Cmd over a call underlines it: Cmd-click opens it beside.
                 if (mouse.command_held and text_view.wantsTextPointer(mouse, text_area)) {
                     if (callAt(code, text_view, text_view.positionUnderMouse(mouse, text_area))) |call| call_links_module.drawUnderline(renderer, text_view, call);
@@ -2447,8 +2535,11 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "pending_open_from_dired",
         "pending_go_to_definition",
         "pending_call_open",
+        "deferred_call_open",
         "pending_graph_open",
         "pending_function_calls",
+        "call_hover",
+        "call_preview",
         // Built again in the background; links point at panes and buffers by address.
         "project_index",
         "call_links",

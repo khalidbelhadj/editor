@@ -1040,6 +1040,12 @@ pub const TextView = struct {
         return self.contentLeft(self.last_area) + self.xOfPosition(position);
     }
 
+    /// The left edge of the text (right of the line numbers): text scrolled sideways
+    /// past it isn't seen.
+    pub fn textVisibleLeft(self: *const TextView) f32 {
+        return self.textLeft(self.last_area);
+    }
+
     /// The right edge of the text, left of the scrollbar or minimap.
     pub fn textRightEdge(self: *const TextView) f32 {
         const right_edge_width = if (self.overlay_width > 0) self.overlay_width else theme.scrollbar_width;
