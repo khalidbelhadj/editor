@@ -568,6 +568,9 @@ pub const Editor = struct {
     /// preview of its function's code, shown once the mouse has rested there.
     call_hover: ?CallHover = null,
     call_preview: ?CallPreview = null,
+    /// Where the minimaps were drawn this frame, for drawing the lines over them.
+    minimap_areas: [16]kit.Rect = undefined,
+    minimap_area_count: usize = 0,
     /// Where M-. jumped from, most recent last, for M-, to go back to.
     definition_jumps: std.ArrayList(DefinitionJump) = .empty,
     /// Commands run from M-x, most recent first, no repeats: M-x lists these first.
@@ -1169,9 +1172,9 @@ pub const Editor = struct {
     /// The lines from calls to their boxes: the quiet ones (grey) before the panes, so
     /// they're behind the text and the boxes; the active ones (a box selected, or a dot
     /// under the mouse) after, over everything.
-    fn drawCallLinks(self: *Editor, renderer: *kit.Renderer, panes_area: kit.Rect, which: enum { quiet, active }) void {
+    fn drawCallLinks(self: *Editor, renderer: *kit.Renderer, clip: kit.Rect, which: enum { quiet, active }) void {
         if (self.call_links.items.len == 0) return;
-        renderer.setClip(panes_area);
+        renderer.setClip(clip);
         defer renderer.setClip(null);
         for (self.call_links.items) |link| {
             const text_view = if (link.source.text_view) |*view| view else continue;
@@ -2164,6 +2167,7 @@ pub const Editor = struct {
         self.pruneCallLinks();
         // The quiet lines, behind the panes' text (with last frame's hover).
         self.drawCallLinks(renderer, panes_area, .quiet);
+        self.minimap_area_count = 0;
 
         // The line between two panes can be dragged to resize them. While it's under the
         // mouse or being dragged, it has the mouse, not the panes.
@@ -2225,6 +2229,9 @@ pub const Editor = struct {
         if (pane_with_mouse == null and active_divider == null) app.setPointer(.arrow);
         // Over the panes and the line between them: from calls to their boxes, and the
         // code of the call the mouse is resting on.
+        // The quiet lines again over each minimap, clipped to it: behind the text, but on
+        // top of the minimap. The active ones go over everything.
+        for (self.minimap_areas[0..self.minimap_area_count]) |minimap_area| self.drawCallLinks(renderer, minimap_area, .quiet);
         self.drawCallLinks(renderer, panes_area, .active);
         self.updateCallPreview(renderer, panes_area, mouse, app.seconds_since_last_frame);
 
@@ -2364,6 +2371,11 @@ pub const Editor = struct {
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
                 minimap.draw(renderer, minimap_area, &column, pane.minimap.isDragging());
+                // The lines go over it (see `draw`).
+                if (self.minimap_area_count < self.minimap_areas.len) {
+                    self.minimap_areas[self.minimap_area_count] = minimap_area;
+                    self.minimap_area_count += 1;
+                }
             }
             if (panel_area) |panel| {
                 renderer.drawRect(.{ .x = panel.x - 1, .y = panel.y, .width = 1, .height = panel.height }, .{ .fill_color = theme.diff_divider });
@@ -2566,6 +2578,8 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "pending_function_calls",
         "call_hover",
         "call_preview",
+        "minimap_areas",
+        "minimap_area_count",
         // Built again in the background; links point at panes and buffers by address.
         "project_index",
         "call_links",
