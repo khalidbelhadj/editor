@@ -13,7 +13,6 @@
 //! keymap next to its code: text_view.zig, dired.zig, minibuffer.zig.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const kit = @import("kit");
 const c = kit.c;
 const theme = @import("theme.zig");
@@ -593,6 +592,9 @@ pub const Editor = struct {
     /// Every setting's value (see settings.zig): wrapping, line numbers, the minimap,
     /// indent guides, whitespace marks, focus mode, the profiler, ...
     settings: Settings = .{},
+    /// The config file (see `loadConfig`): `-c` on the command line, or `config.zon` where
+    /// the editor was started. Not owned: it's one of the program's arguments.
+    config_path: []const u8 = "config.zon",
     profiler_overlay: ProfilerOverlay = .{},
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
@@ -649,26 +651,23 @@ pub const Editor = struct {
         const first_buffer = try editor.createBuffer(view);
         editor.selected = try Pane.create(allocator, first_buffer, fonts.code);
         editor.layout = try panes.createLeaf(allocator, editor.selected);
-        // Tests keep to the defaults, whatever's in your config.
-        if (!builtin.is_test) editor.loadConfig();
         return editor;
     }
 
-    /// Takes the settings ~/Library/Application Support/kit/config.zon sets, if there is
-    /// one. A problem in it (a name that isn't a setting, a value of the wrong type) is
-    /// shown, and whatever can still be read is taken.
+    /// Takes the settings the config file sets (`config_path`), if there is one. A problem
+    /// in it (too big, a name that isn't a setting, a value of the wrong type) is shown,
+    /// and whatever can still be read is taken. No file: the settings stay as they are.
     pub fn loadConfig(self: *Editor) void {
-        if (self.home_path.len == 0) return;
-        const path = std.fmt.allocPrint(self.allocator, "{s}/Library/Application Support/kit/config.zon", .{self.home_path}) catch return;
-        defer self.allocator.free(path);
-        const source = session.readFile(self.allocator, path) catch return; // no config: the defaults
-        defer self.allocator.free(source);
-        var problem: std.Io.Writer.Allocating = .init(self.allocator);
-        defer problem.deinit();
-        if (settings_module.parseConfig(self.allocator, source, &problem.writer)) |config| self.settings.apply(config);
-        if (problem.written().len > 0) {
-            const first_line = std.mem.sliceTo(problem.written(), '\n');
-            self.showMessage("config.zon: {s}", .{first_line});
+        const source = settings_module.readConfig(self.config_path) catch |err| switch (err) {
+            error.CannotRead => return,
+            error.TooBig => return self.showMessage("{s} is over {d} KB: not read", .{ self.config_path, settings_module.max_config_bytes / 1024 }),
+        };
+        var message: [256]u8 = undefined;
+        var problem: std.Io.Writer = .fixed(&message);
+        if (settings_module.parseConfig(source, &problem)) |config| self.settings.apply(config);
+        if (problem.buffered().len > 0) {
+            const first_line = std.mem.sliceTo(problem.buffered(), '\n');
+            self.showMessage("{s}: {s}", .{ self.config_path, first_line });
         }
     }
 
@@ -2385,6 +2384,7 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "pending_go_to_definition",
         // Built again in the background; links point at panes and buffers by address.
         "projects",
+        "config_path",
         "pending_project_symbols",
         "selected_text",
         "call_links",

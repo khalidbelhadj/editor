@@ -6,12 +6,14 @@
 //!
 //! A setting is a bool, an integer, or a choice (an enum). Everything else comes from the
 //! declaration: M-x toggle and cycle commands, M-x set-setting, saving in the session, and
-//! reading ~/Library/Application Support/kit/config.zon. A value comes from, lowest first:
-//! the default, then config.zon, then what's set with M-x (kept across reloads by the
-//! session).
+//! reading the config file. A value comes from, lowest first:
+//! the default, then the config file, then what's set with M-x (kept across reloads by
+//! the session). The config file is `config.zon` where the editor was started, or the
+//! one named with `-c` (or `--config`).
 
 const std = @import("std");
 const builtin = @import("builtin");
+const c = @import("kit").c;
 const command = @import("command.zig");
 const Command = command.Command;
 const Context = command.Context;
@@ -232,15 +234,97 @@ pub const Config = Config: {
     break :Config @Struct(.auto, null, &names, &types, &attributes);
 };
 
-/// Reads a config file's text. A problem (a name that isn't a setting, a value of the
-/// wrong type, a typo) is described in `problem`; then the parts that can be read are
-/// still taken if they can be, by ignoring names that aren't settings.
-pub fn parseConfig(allocator: std.mem.Allocator, source: [:0]const u8, problem: *std.Io.Writer) ?Config {
+/// The biggest config file read: a list of settings is a few hundred bytes, so this is
+/// generous. A bigger file isn't read at all.
+pub const max_config_bytes = 16 * 1024;
+/// What parsing the biggest config can take (its tokens and syntax tree): the densest
+/// 16 KB measured 568 KB. Checked by the test "the biggest config.zon parses in the fixed
+/// memory". Static memory the system only backs with pages once they're touched.
+const config_parse_bytes = 1024 * 1024;
+/// How deeply brackets can nest. The parser goes one call deeper per level, so 16 KB of
+/// `.{` would run it out of stack; a config needs 2 or 3.
+pub const max_config_depth = 8;
+
+/// Both static: in the program's zeroed memory from the start, never the heap, and reused
+/// by every read. So only one config read at a time, on one thread (the main one).
+var config_source: [max_config_bytes + 1]u8 = undefined; // +1 for the 0 after the text
+var config_parse_memory: [config_parse_bytes]u8 = undefined;
+
+pub const ReadError = error{ CannotRead, TooBig };
+
+/// Reads the config file at `path` into `config_source`. It asks for one byte more than
+/// the limit, so a file that's too big is caught however it changed since it was opened.
+pub fn readConfig(path: []const u8) ReadError![:0]const u8 {
+    var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= path_z.len) return error.CannotRead;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const file = c.SDL_IOFromFile(&path_z, "rb") orelse return error.CannotRead;
+    defer _ = c.SDL_CloseIO(file);
+    var length: usize = 0;
+    while (length < config_source.len) {
+        const read = c.SDL_ReadIO(file, config_source[length..].ptr, config_source.len - length);
+        if (read == 0) break;
+        length += read;
+    }
+    if (length > max_config_bytes) return error.TooBig;
+    config_source[length] = 0;
+    return config_source[0..length :0];
+}
+
+/// Parses a config file's text, in `config_parse_memory` (no heap). A problem (a name
+/// that isn't a setting, a value of the wrong type, a typo) is written to `problem`; then
+/// what can still be read is, by ignoring names that aren't settings.
+pub fn parseConfig(source: [:0]const u8, problem: *std.Io.Writer) ?Config {
+    if (nestingDepth(source) > max_config_depth) {
+        problem.print("nested more than {d} deep", .{max_config_depth}) catch {};
+        return null;
+    }
+    var fixed = std.heap.FixedBufferAllocator.init(&config_parse_memory);
     var diagnostics: std.zon.parse.Diagnostics = .{};
-    defer diagnostics.deinit(allocator);
-    if (std.zon.parse.fromSlice(Config, allocator, source, &diagnostics, .{})) |config| return config else |_| {}
-    problem.print("{f}", .{diagnostics}) catch {};
-    return std.zon.parse.fromSlice(Config, allocator, source, null, .{ .ignore_unknown_fields = true }) catch null;
+    if (std.zon.parse.fromSlice(Config, fixed.allocator(), source, &diagnostics, .{})) |config| {
+        return config;
+    } else |err| switch (err) {
+        error.OutOfMemory => {
+            problem.writeAll("too complex to read") catch {};
+            return null;
+        },
+        error.ParseZon => problem.print("{f}", .{diagnostics}) catch {},
+    }
+    // Again, without the names that aren't settings, so the rest still applies. The
+    // memory's reused from the start (nothing from the first try is kept).
+    fixed.reset();
+    return std.zon.parse.fromSlice(Config, fixed.allocator(), source, null, .{ .ignore_unknown_fields = true }) catch null;
+}
+
+/// How deeply `{`, `[` and `(` nest in ZON text, not counting any in strings, characters
+/// or comments.
+fn nestingDepth(source: []const u8) usize {
+    var depth: usize = 0;
+    var deepest: usize = 0;
+    var at: usize = 0;
+    while (at < source.len) : (at += 1) {
+        switch (source[at]) {
+            '{', '[', '(' => {
+                depth += 1;
+                deepest = @max(deepest, depth);
+            },
+            '}', ']', ')' => depth -|= 1,
+            '"', '\'' => |quote| {
+                // To the closing quote, past escaped ones.
+                at += 1;
+                while (at < source.len and source[at] != quote and source[at] != '\n') : (at += 1) {
+                    if (source[at] == '\\') at += 1;
+                }
+            },
+            '/', '\\' => if (at + 1 < source.len and source[at + 1] == source[at]) {
+                // A comment, or a line of a multiline string: to the end of the line.
+                while (at < source.len and source[at] != '\n') at += 1;
+            },
+            else => {},
+        }
+    }
+    return deepest;
 }
 
 test "a setting's value is read as its type, and set from text" {
@@ -259,14 +343,43 @@ test "a setting's value is read as its type, and set from text" {
 }
 
 test "config.zon sets what it names, and a name that isn't a setting is reported" {
-    var problem: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer problem.deinit();
-    const config = parseConfig(std.testing.allocator,
+    var message: [256]u8 = undefined;
+    var problem: std.Io.Writer = .fixed(&message);
+    const config = parseConfig(
         \\.{ .@"indent-guides" = false, .whitespace = .trailing, .@"no-such-setting" = 1 }
-    , &problem.writer).?;
+    , &problem).?;
     var settings: Settings = .{};
     settings.apply(config);
     try std.testing.expect(!settings.get(text_view.indent_guides));
     try std.testing.expectEqual(text_view.WhitespaceMarks.trailing, settings.get(text_view.whitespace));
-    try std.testing.expect(std.mem.indexOf(u8, problem.written(), "no-such-setting") != null);
+    try std.testing.expect(std.mem.indexOf(u8, problem.buffered(), "no-such-setting") != null);
+}
+
+test "the biggest config.zon parses in the fixed memory" {
+    // The densest in tokens: `.a=1,` over and over, filling the whole limit. A parse
+    // error is fine; running out of memory isn't.
+    var source: [max_config_bytes:0]u8 = undefined;
+    source[0] = '.';
+    source[1] = '{';
+    var length: usize = 2;
+    while (length + 5 < max_config_bytes) : (length += 5) @memcpy(source[length..][0..5], ".a=1,");
+    while (length < max_config_bytes) : (length += 1) source[length] = '}';
+    source[max_config_bytes] = 0;
+    var fixed = std.heap.FixedBufferAllocator.init(&config_parse_memory);
+    const result = std.zon.parse.fromSlice(Config, fixed.allocator(), source[0..max_config_bytes :0], null, .{});
+    try std.testing.expect(result != error.OutOfMemory);
+}
+
+test "config.zon nested too deeply is refused before it's parsed" {
+    // Parsed, 16 KB of `.{` would run the parser out of stack.
+    var source: [max_config_bytes:0]u8 = undefined;
+    var length: usize = 0;
+    while (length + 2 <= max_config_bytes) : (length += 2) @memcpy(source[length..][0..2], ".{");
+    source[length] = 0;
+    var message: [256]u8 = undefined;
+    var problem: std.Io.Writer = .fixed(&message);
+    try std.testing.expectEqual(null, parseConfig(source[0..length :0], &problem));
+    try std.testing.expect(std.mem.indexOf(u8, problem.buffered(), "nested") != null);
+    // Brackets in strings and comments don't count.
+    try std.testing.expectEqual(2, nestingDepth(".{ .a = .{ .b = \"{{{{\" } } // {{{{"));
 }

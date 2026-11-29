@@ -1,6 +1,9 @@
 //! The editor app. Run it with a file or directory to open, or none for the current
 //! directory:  zig build run -- src/main.zig
 //!
+//! Settings come from `config.zon` in the directory it's started in, or from the file
+//! named with `-c path` (or `--config path`), anywhere among the arguments.
+//!
 //! M-x reload-editor builds it again, saves what's open, and has this process start the
 //! new build in its place (`--restore <session>`), which opens it all again. See
 //! editor/session.zig.
@@ -13,20 +16,53 @@ const keys = @import("editor/keys.zig");
 const session = @import("editor/session.zig");
 
 pub fn main(init: std.process.Init) !void {
-    const reload_session_path = try run(init) orelse return;
-    // M-x reload-editor: this process becomes the new build (it never comes back here).
+    var arguments = try Arguments.read(init);
+    const reload_session_path = try run(init, &arguments) orelse return;
+    // M-x reload-editor: this process becomes the new build (it never comes back here),
+    // with the same config file.
     const executable_path = try std.process.executablePathAlloc(init.io, init.gpa);
-    const failure = std.process.replace(init.io, .{ .argv = &.{ executable_path, "--restore", reload_session_path } });
+    const failure = std.process.replace(init.io, .{ .argv = &.{ executable_path, "--config", arguments.config_path, "--restore", reload_session_path } });
     std.debug.print("Couldn't restart the editor ({s}). What was open is saved in {s}\n", .{ @errorName(failure), reload_session_path });
     return failure;
 }
 
+/// The command line: the config file (taken out wherever it is), then the rest in order.
+const Arguments = struct {
+    config_path: []const u8 = "config.zon",
+    /// Everything else, without the program's own path. More than this many is an error.
+    rest: [max_arguments][]const u8 = undefined,
+    rest_count: usize = 0,
+    next_index: usize = 0,
+
+    const max_arguments = 8;
+
+    fn read(init: std.process.Init) !Arguments {
+        var self: Arguments = .{};
+        var iterator = init.minimal.args.iterate();
+        _ = iterator.next(); // the program's own path
+        while (iterator.next()) |argument| {
+            if (std.mem.eql(u8, argument, "-c") or std.mem.eql(u8, argument, "--config")) {
+                self.config_path = iterator.next() orelse return error.ConfigNeedsAPath;
+                continue;
+            }
+            if (self.rest_count == max_arguments) return error.TooManyArguments;
+            self.rest[self.rest_count] = argument;
+            self.rest_count += 1;
+        }
+        return self;
+    }
+
+    fn next(self: *Arguments) ?[]const u8 {
+        if (self.next_index == self.rest_count) return null;
+        defer self.next_index += 1;
+        return self.rest[self.next_index];
+    }
+};
+
 /// Runs the editor until its window closes. Returns the session it saved, if it's
 /// closing to reload (the caller owns the path).
-fn run(init: std.process.Init) !?[]u8 {
+fn run(init: std.process.Init, arguments: *Arguments) !?[]u8 {
     const allocator = init.gpa;
-    var arguments = init.minimal.args.iterate();
-    _ = arguments.next(); // the program's own path
     // A file or directory to open, "--diff old new" to compare two files, or
     // "--restore session" to open what a session had open.
     const first_argument = arguments.next();
@@ -75,6 +111,9 @@ fn run(init: std.process.Init) !?[]u8 {
         break :diff try Editor.initDiff(allocator, init.io, fonts, left_path, right_path);
     } else try Editor.init(allocator, init.io, fonts, if (is_restore) null else first_argument);
     defer editor.deinit();
+    // The config first, then a restored session's settings over it.
+    editor.config_path = arguments.config_path;
+    editor.loadConfig();
 
     if (restoring) |*loaded| {
         // Done with once it's open again, unless some unsaved text couldn't be put back.
