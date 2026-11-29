@@ -17,7 +17,7 @@ const theme = @import("theme.zig");
 
 const margin = 12;
 /// The panel sits in the top-right corner at this size (smaller in a small window).
-const panel_width = 640;
+const panel_width = 400;
 const chart_height = 120;
 const gap = 8;
 const padding = 10;
@@ -57,25 +57,22 @@ pub const ProfilerOverlay = struct {
         const inner: kit.Rect = .{ .x = area.x + area.width - margin - shown_width, .y = area.y + margin, .width = shown_width, .height = area.height - 2 * margin };
         const line_height = fonts.code.line_height_in_points;
         const metric_height = 2 * padding + line_height * metric_scale + line_height;
-        const metric_width = (inner.width - 5 * gap) / 6;
+        // Metrics in two rows of three, then the charts in one column.
+        const metric_width = (inner.width - 2 * gap) / 3;
         var layout: Layout = undefined;
         for (&layout.metrics, 0..) |*metric, index| {
-            metric.* = .{ .x = inner.x + @as(f32, @floatFromInt(index)) * (metric_width + gap), .y = inner.y, .width = metric_width, .height = metric_height };
+            const column: f32 = @floatFromInt(index % 3);
+            const row: f32 = @floatFromInt(index / 3);
+            metric.* = .{ .x = inner.x + column * (metric_width + gap), .y = inner.y + row * (metric_height + gap), .width = metric_width, .height = metric_height };
         }
-        const grid_top = inner.y + metric_height + gap;
-        const column_width = (inner.width - gap) / 2;
-        const row_height = @max(4 * line_height, @min(chart_height, (inner.y + inner.height - grid_top - 2 * gap) / 3));
-        const cell = struct {
-            fn at(left: f32, top: f32, width: f32, height: f32, column: f32, row: f32) kit.Rect {
-                return .{ .x = left + column * (width + gap), .y = top + row * (height + gap), .width = width, .height = height };
-            }
-        }.at;
-        layout.frame = cell(inner.x, grid_top, column_width, row_height, 0, 0);
-        layout.slowest = cell(inner.x, grid_top, column_width, row_height, 1, 0);
-        layout.gpu = cell(inner.x, grid_top, column_width, row_height, 0, 1);
-        layout.gpu_work = cell(inner.x, grid_top, column_width, row_height, 1, 1);
-        layout.cpu = cell(inner.x, grid_top, column_width, row_height, 0, 2);
-        layout.memory = cell(inner.x, grid_top, column_width, row_height, 1, 2);
+        const charts_top = inner.y + 2 * (metric_height + gap);
+        const chart_count = 6;
+        const room = (inner.y + inner.height - charts_top - (chart_count - 1) * gap) / chart_count;
+        const row_height = @max(4 * line_height, @min(chart_height, room));
+        const charts = [_]*kit.Rect{ &layout.frame, &layout.slowest, &layout.gpu, &layout.gpu_work, &layout.cpu, &layout.memory };
+        for (charts, 0..) |chart, index| {
+            chart.* = .{ .x = inner.x, .y = charts_top + @as(f32, @floatFromInt(index)) * (row_height + gap), .width = inner.width, .height = row_height };
+        }
         return layout;
     }
 
