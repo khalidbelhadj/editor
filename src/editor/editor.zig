@@ -634,7 +634,7 @@ pub const Editor = struct {
         const mouse = app.mouse;
         const scroll_y = app.scroll_delta_y_in_points;
         const scroll_x = app.scroll_delta_x_in_points;
-        const overlay_has_mouse = self.show_profiler and ProfilerOverlay.hasMouse(overlay_area, overlay_fonts, mouse);
+        const overlay_has_mouse = self.show_profiler and self.profiler_overlay.hasMouse(overlay_area, overlay_fonts, mouse);
         if (overlay_has_mouse) {
             app.mouse = .{ .command_held = mouse.command_held };
             app.scroll_delta_y_in_points = 0;
