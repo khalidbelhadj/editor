@@ -1,27 +1,26 @@
-//! Calls, linked to a graph beside the file. In a Zig file, each call into the project
-//! has a small dot where its name ends, just before the "(". Resting the mouse on a dot
-//! for half a second shows the function's code; clicking it (or Cmd-clicking the call)
-//! opens a graph to the right with a box for the function, level with the call, and a
-//! line from the dot to the box:
+//! Calls, linked to a graph beside the file. In a Zig file, each line calling into the
+//! project has a small dot per call just after its last character. Resting the mouse on a
+//! dot for half a second shows the function's code (the card a graph's popover shows);
+//! clicking it (or Cmd-clicking the call) opens a graph to the right with a box for the
+//! function, level with the call, and a line from the dot to the box:
 //!
 //!   ┌ buffer.zig ───────────────────────────┬ graph ─────────────────────────┐
 //!   │ pub fn replace(self, start, end, …) { │                                │
-//!   │     try self.updateLineStarts•(…); ───────────╮ ┌ Buffer.updateLineStarts ┐│
-//!   │     self.text.delete°(start, end);    │       ╰─│ fn updateLineStarts(…)  ││
-//!   │     try self.text.insert°(…);         │         └─────────────────────────┘│
+//!   │     try self.updateLineStarts(…); • ──────────╮ ┌ Buffer.updateLineStarts ┐│
+//!   │     self.text.delete(start, end); ○   │       ╰─│ fn updateLineStarts(…)  ││
+//!   │     try self.text.insert(…); ○        │         └─────────────────────────┘│
 //!
-//! Double-clicking a box (or RET on it) opens its function in the file's pane, and the
-//! graph starts over with that function's calls. This file has the pieces that don't need
-//! the editor: finding calls on a line, and drawing the dots, lines and previews. The
-//! editor (editor.zig) keeps the links and decides what a click does.
+//! A line is grey and behind the text, unless its box is selected or its dot is under
+//! the mouse. Double-clicking a box (or RET on it) opens its function in the file's pane,
+//! and the graph starts over with that function's calls. This file has the pieces that
+//! don't need the editor: finding calls on a line, and drawing dots and lines. The editor
+//! (editor.zig) keeps the links and decides what a click does.
 
 const std = @import("std");
 const kit = @import("kit");
 const theme = @import("theme.zig");
 const code_index = @import("code_index.zig");
-const syntax = @import("syntax.zig");
-const text_view_module = @import("text_view.zig");
-const TextView = text_view_module.TextView;
+const TextView = @import("text_view.zig").TextView;
 const Marker = @import("buffer.zig").Marker;
 const panes = @import("panes.zig");
 const Pane = panes.Pane;
@@ -39,8 +38,6 @@ pub const CallLink = struct {
     graph_buffer: *OpenBuffer,
     /// Where the call is in the file (the start of the name called): it moves with edits.
     anchor: Marker,
-    /// How long the name is: its dot is where it ends.
-    name_length: usize,
     /// The function, as the graph's index numbers it.
     function: usize,
 };
@@ -56,10 +53,11 @@ pub const FoundCall = struct {
 pub const max_calls_per_line = 8;
 /// How many dots one pane draws.
 pub const max_dots = 400;
-/// A dot's size, how far above the row's middle it sits (up by the top of the "(", out
-/// of the letters' way), and how near the mouse has to be.
+/// A dot's size, how far after the line's last character the first one sits, how far
+/// apart a line's dots are, and how near the mouse has to be.
 const dot_radius = 2.5;
-pub const dot_rise = 5;
+const dot_gap = 9;
+const dot_spacing = 10;
 const dot_reach = 6;
 
 /// The calls on `line` the index knows of, each found on the line as it's written now
@@ -108,15 +106,16 @@ fn isNameCharacter(character: u8) bool {
     return std.ascii.isAlphanumeric(character) or character == '_';
 }
 
-/// Where a call's dot is on screen, as the text view was last drawn: where its name ends,
-/// raised a little. Not visible when it's scrolled away (up, down or sideways).
-pub fn dotPoint(text_view: *TextView, name_end: usize) struct { x: f32, y: f32, is_visible: bool } {
-    const row = text_view.rowMiddleY(name_end);
-    const x = text_view.screenXOf(name_end);
-    const left = text_view.textVisibleLeft();
-    const right = text_view.textRightEdge();
-    const clamped_x = std.math.clamp(x, left, right);
-    return .{ .x = clamped_x, .y = row.y - dot_rise, .is_visible = row.is_visible and clamped_x == x };
+/// Where the dot of a line's `slot`th call is on screen, as the text view was last drawn:
+/// just after the line's last character, in the middle of its (last) row. A long line's
+/// dots stay inside the right edge. Not visible when the line's scrolled away.
+pub fn dotPoint(text_view: *TextView, line: usize, slot: usize) struct { x: f32, y: f32, is_visible: bool } {
+    const line_end = text_view.file.buffer.lineEnd(line);
+    const row = text_view.rowMiddleY(line_end);
+    const end_x = text_view.screenXOf(line_end);
+    const x = end_x + dot_gap + @as(f32, @floatFromInt(slot)) * dot_spacing;
+    const right = text_view.textRightEdge() - dot_reach;
+    return .{ .x = @min(x, right), .y = row.y, .is_visible = row.is_visible and end_x >= text_view.textVisibleLeft() };
 }
 
 /// A dot on screen.
@@ -139,9 +138,9 @@ pub fn dotsFor(index: *code_index.Index, text_view: *TextView, links: []const Ca
     var found: [max_calls_per_line]FoundCall = undefined;
     var line = lines.first;
     while (line <= lines.last) : (line += 1) {
-        for (callsOnLine(index, sites, text_view, line, &found)) |call| {
+        for (callsOnLine(index, sites, text_view, line, &found), 0..) |call, slot| {
             if (count == out.len) return out[0..count];
-            const point = dotPoint(text_view, call.end);
+            const point = dotPoint(text_view, line, slot);
             if (!point.is_visible) continue;
             const is_linked = for (links) |link| {
                 if (link.source == pane and buffer.markerPosition(link.anchor) == call.start) break true;
@@ -193,13 +192,15 @@ pub fn drawUnderline(renderer: *kit.Renderer, text_view: *TextView, call: FoundC
     renderer.drawRect(.{ .x = left, .y = y, .width = right - left, .height = 1 }, .{ .fill_color = theme.call_link });
 }
 
-/// The line from a call's dot to its box's left edge. Faint while either end is out of
-/// view.
-pub fn drawLink(renderer: *kit.Renderer, from_x: f32, from_y: f32, to_x: f32, to_y: f32, both_in_view: bool) void {
+/// The line from a call's dot to its box's left edge: in the link colour while it's
+/// active (its box selected, or its dot under the mouse), grey otherwise; fainter while
+/// either end is out of view.
+pub fn drawLink(renderer: *kit.Renderer, from_x: f32, from_y: f32, to_x: f32, to_y: f32, is_active: bool, both_in_view: bool) void {
     // Solid, mixed with the background rather than see-through: the curve is many short
     // pieces, and see-through pieces show darker dots where their ends overlap.
-    const color = mix(theme.background, theme.call_link, if (both_in_view) 0.85 else 0.35);
-    drawCurveOfThickness(renderer, from_x, from_y, to_x - 3, to_y, 1.5, color);
+    const full = if (is_active) theme.call_link else theme.graph_edge_lit;
+    const color = mix(theme.background, full, if (!both_in_view) 0.35 else if (is_active) 0.9 else 0.6);
+    drawCurveOfThickness(renderer, from_x + 4, from_y, to_x - 3, to_y, 1.5, color);
     renderer.drawRect(.{ .x = to_x - 3, .y = to_y - 3, .width = 6, .height = 6 }, .{ .fill_color = color, .corner_radii = @splat(3) });
 }
 
@@ -208,135 +209,12 @@ fn mix(from: kit.Color, to: kit.Color, amount: f32) kit.Color {
     return .{ from[0] + (to[0] - from[0]) * amount, from[1] + (to[1] - from[1]) * amount, from[2] + (to[2] - from[2]) * amount, 1 };
 }
 
-// ---- Preview ----
-
 /// How long the mouse rests on a dot before its function's code shows.
 pub const preview_delay_seconds = 0.5;
-/// How many lines of the function show, and how wide the preview gets at most.
-const preview_max_lines = 18;
-const preview_max_width = 640;
-const preview_padding = 8;
-
-/// A function's code, for the preview: its lines (taken out of the index's copy of the
-/// file, so they last as long as the index is held), and the colour of every byte.
-pub const Preview = struct {
-    title: []const u8,
-    file_name: []const u8,
-    /// The function's text, from its first line to the last line shown, and the
-    /// colours of its bytes (null without the grammar).
-    source: []const u8,
-    kinds: ?[]syntax.TokenKind,
-    /// Lines past those shown.
-    more_lines: usize,
-    /// Indentation taken off every line, so a method sits at the left.
-    indent: usize,
-
-    pub fn init(allocator: std.mem.Allocator, index: *const code_index.Index, function_id: usize, title_buffer: []u8) Preview {
-        const function = index.functions.items[function_id];
-        const file = index.files.items[function.file];
-        const last_shown = @min(function.last_line, function.first_line + preview_max_lines - 1);
-        const start = file.line_starts[function.first_line];
-        const end = if (last_shown + 1 < file.line_starts.len) file.line_starts[last_shown + 1] - 1 else file.text.len;
-        const source = file.text[start..end];
-        const title = if (index.typeNameOf(function_id)) |type_name|
-            std.fmt.bufPrint(title_buffer, "{s}.{s}", .{ type_name, function.name }) catch function.name
-        else
-            function.name;
-        return .{
-            .title = title,
-            .file_name = file.path[if (std.mem.lastIndexOfScalar(u8, file.path, '/')) |slash| slash + 1 else 0..],
-            .source = source,
-            .kinds = @import("syntax_tree.zig").highlightText(allocator, .zig, source),
-            .more_lines = function.last_line - last_shown,
-            .indent = indentation(source),
-        };
-    }
-
-    pub fn deinit(self: *Preview, allocator: std.mem.Allocator) void {
-        if (self.kinds) |kinds| allocator.free(kinds);
-    }
-
-    /// How big it is drawn with `font`.
-    pub fn size(self: *const Preview, font: *const kit.Font) [2]f32 {
-        const line_height = font.line_height_in_points;
-        var widest = font.measureLineWidth(self.title) + 2 * font.measureLineWidth("m") + font.measureLineWidth(self.file_name);
-        var lines = std.mem.splitScalar(u8, self.source, '\n');
-        var count: f32 = 0;
-        while (lines.next()) |line| {
-            widest = @max(widest, font.measureLineWidth(line[@min(self.indent, line.len)..]));
-            count += 1;
-        }
-        if (self.more_lines > 0) count += 1;
-        return .{ @min(widest + 2 * preview_padding, preview_max_width), (count + 1) * line_height + 3 * preview_padding };
-    }
-
-    pub fn draw(self: *const Preview, renderer: *kit.Renderer, font: *const kit.Font, rect: kit.Rect) void {
-        const line_height = font.line_height_in_points;
-        renderer.drawShadow(rect, @splat(6), 12, 4, .{ 0, 0, 0, 0.45 });
-        renderer.drawRect(rect, .{ .fill_color = theme.graph_node_background, .corner_radii = @splat(6), .border_width = 1, .border_color = theme.graph_edge_lit });
-        renderer.setClip(.{ .x = rect.x + 1, .y = rect.y + 1, .width = rect.width - 2, .height = rect.height - 2 });
-        const left = rect.x + preview_padding;
-        var y = rect.y + preview_padding;
-        renderer.drawText(font, self.title, left, y, theme.call_link);
-        const file_width = font.measureLineWidth(self.file_name);
-        renderer.drawText(font, self.file_name, rect.x + rect.width - preview_padding - file_width, y, theme.line_number_current);
-        y += line_height + preview_padding / 2;
-        renderer.drawRect(.{ .x = rect.x, .y = y, .width = rect.width, .height = 1 }, .{ .fill_color = theme.graph_node_border });
-        y += preview_padding / 2;
-        var line_start: usize = 0;
-        while (line_start <= self.source.len) {
-            const line_end = std.mem.indexOfScalarPos(u8, self.source, line_start, '\n') orelse self.source.len;
-            const from = line_start + @min(self.indent, line_end - line_start);
-            self.drawLine(renderer, font, from, line_end, left, y);
-            y += line_height;
-            line_start = line_end + 1;
-        }
-        if (self.more_lines > 0) {
-            var buffer: [48]u8 = undefined;
-            const note = std.fmt.bufPrint(&buffer, "… {d} more line{s}", .{ self.more_lines, if (self.more_lines == 1) "" else "s" }) catch "…";
-            renderer.drawText(font, note, left, y, theme.line_number_current);
-        }
-        renderer.setClip(null);
-    }
-
-    /// One line, in runs of one colour each.
-    fn drawLine(self: *const Preview, renderer: *kit.Renderer, font: *const kit.Font, from: usize, to: usize, left: f32, y: f32) void {
-        const kinds = self.kinds orelse return renderer.drawText(font, self.source[from..to], left, y, text_view_module.colorFor(.plain));
-        var x = left;
-        var run_start = from;
-        while (run_start < to) {
-            var run_end = run_start + 1;
-            while (run_end < to and kinds[run_end] == kinds[run_start]) run_end += 1;
-            const run = self.source[run_start..run_end];
-            renderer.drawText(font, run, x, y, text_view_module.colorFor(kinds[run_start]));
-            x += font.measureLineWidth(run);
-            run_start = run_end;
-        }
-    }
-};
-
-/// The least indentation of the lines after the first (the first is the `fn` line,
-/// which keeps its own).
-fn indentation(source: []const u8) usize {
-    var least: ?usize = null;
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trimStart(u8, line, " ");
-        if (trimmed.len == 0) continue;
-        const spaces = line.len - trimmed.len;
-        least = @min(least orelse spaces, spaces);
-    }
-    return least orelse 0;
-}
 
 test "a call's name is found where it's called, as a whole word" {
     try std.testing.expectEqual(@as(?usize, 13), findCalledName("    try self.insert(a);", "insert"));
     try std.testing.expectEqual(@as(?usize, null), findCalledName("    self.reinsert(a);", "insert"));
     try std.testing.expectEqual(@as(?usize, null), findCalledName("    const insert = 1;", "insert"));
     try std.testing.expectEqual(@as(?usize, 16), findCalledName("    x.insert; y.insert (b);", "insert"));
-}
-
-test "a preview takes off the indentation its lines share" {
-    try std.testing.expectEqual(@as(usize, 4), indentation("    pub fn a() void {\n        b();\n    }"));
-    try std.testing.expectEqual(@as(usize, 0), indentation("fn a() void {\n}"));
 }

@@ -776,6 +776,35 @@ pub const GraphView = struct {
         return .{ .x = clamped_x, .y = clamped_y, .is_inside = clamped_x == x and clamped_y == y };
     }
 
+    /// Whether `function_id`'s box is selected.
+    pub fn isFunctionSelected(self: *const GraphView, function_id: usize) bool {
+        const node = self.node_of_function.get(function_id) orelse return false;
+        return self.nodes.items[node].is_visible and self.nodes.items[node].is_selected;
+    }
+
+    /// How big `function_id`'s card is: the one a popover shows (its title, numbered
+    /// code, its calls' lines marked), for showing it outside the graph. Makes its box if
+    /// there isn't one yet (it isn't shown in the graph).
+    pub fn cardSize(self: *GraphView, function_id: usize, code_font: *const kit.Font, title_font: *const kit.Font) ![2]f32 {
+        const node_index = try self.nodeForFunction(function_id);
+        try self.addCallsOf(node_index);
+        const target = &self.nodes.items[node_index];
+        const width = std.math.clamp(@max(gutterWidth(target, code_font) + codeWidthOf(target, code_font), titleWidth(target.function, code_font, title_font)) + 2 * side_padding, popover_min_width, popover_max_width);
+        const line_count: f32 = @floatFromInt(@min(target.lineCount(), popover_max_lines));
+        return .{ width, headerHeight(code_font) + 2 * header_padding + line_count * code_font.line_height_in_points };
+    }
+
+    /// Draws `function_id`'s card (see `cardSize`) in `rect`, inside `clip`, scrolled like
+    /// a popover opens: a line or two above the function.
+    pub fn drawCard(self: *const GraphView, renderer: *kit.Renderer, function_id: usize, rect: kit.Rect, clip: kit.Rect, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const node_index = self.node_of_function.get(function_id) orelse return;
+        const target = &self.nodes.items[node_index];
+        const scroll = @as(f32, @floatFromInt(target.function.first_line -| resting_context_lines)) * code_font.line_height_in_points;
+        const screen: View = .{ .area = clip, .origin_x = 0, .origin_y = 0, .zoom = 1 };
+        _ = self.drawCodePanel(renderer, screen, code_font, title_font, rect, node_index, true, scroll, 0, null);
+        renderer.setClip(null);
+    }
+
     /// The function a box was double-clicked for (or RET), once.
     pub fn takeOpenRequest(self: *GraphView) ?usize {
         defer self.open_request = null;

@@ -485,18 +485,18 @@ const FunctionCalls = struct {
 };
 /// A call dot under the mouse: which call, and where the dot is.
 const CallHover = struct { pane: *Pane, index: *code_index.Index, call: FoundCall, x: f32, y: f32 };
-/// Resting on a call dot: how long, and once it's long enough, the function's code. The
-/// index is held while the preview shows code from it.
+/// Resting on a call dot: how long, and once it's long enough, the function's card. It's
+/// drawn by a graph of its own (never shown), so it's the very card a graph's popover
+/// shows; the graph holds the index while the card shows code from it.
 const CallPreview = struct {
     pane: *Pane,
     call_start: usize,
-    index: *code_index.Index,
+    graph: GraphView,
     function: usize,
     dot_x: f32,
     dot_y: f32,
     seconds: f32 = 0,
-    preview: ?call_links_module.Preview = null,
-    title_buffer: [128]u8 = undefined,
+    size: ?[2]f32 = null,
     rect: kit.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
 };
 /// The graph pane a file's calls open in.
@@ -1166,18 +1166,37 @@ pub const Editor = struct {
         }
     }
 
-    fn drawCallLinks(self: *Editor, renderer: *kit.Renderer, panes_area: kit.Rect) void {
+    /// The lines from calls to their boxes: the quiet ones (grey) before the panes, so
+    /// they're behind the text and the boxes; the active ones (a box selected, or a dot
+    /// under the mouse) after, over everything.
+    fn drawCallLinks(self: *Editor, renderer: *kit.Renderer, panes_area: kit.Rect, which: enum { quiet, active }) void {
         if (self.call_links.items.len == 0) return;
         renderer.setClip(panes_area);
         defer renderer.setClip(null);
         for (self.call_links.items) |link| {
             const text_view = if (link.source.text_view) |*view| view else continue;
             if (!text_view.hasBeenDrawn()) continue;
-            const name_end = @min(text_view.file.buffer.markerPosition(link.anchor) + link.name_length, text_view.file.buffer.length());
-            const from = call_links_module.dotPoint(text_view, name_end);
-            const to = link.graph_buffer.view.graph.linkPoint(link.function, self.code_font) orelse continue;
-            call_links_module.drawLink(renderer, from.x, from.y, to.x, to.y, from.is_visible and to.is_inside);
+            const graph_view = &link.graph_buffer.view.graph;
+            const position = text_view.file.buffer.markerPosition(link.anchor);
+            const is_hovered = if (self.call_hover) |hover| hover.pane == link.source and hover.call.start == position else false;
+            const is_active = is_hovered or graph_view.isFunctionSelected(link.function);
+            if (is_active != (which == .active)) continue;
+            const line = text_view.file.buffer.lineOf(position);
+            const from = call_links_module.dotPoint(text_view, line, self.slotOfCall(text_view, line, position));
+            const to = graph_view.linkPoint(link.function, self.code_font) orelse continue;
+            call_links_module.drawLink(renderer, from.x, from.y, to.x, to.y, is_active, from.is_visible and to.is_inside);
         }
+    }
+
+    /// Which of its line's dots a call has (its place among the line's calls).
+    fn slotOfCall(self: *Editor, text_view: *TextView, line: usize, position: usize) usize {
+        const index = self.project_index.current() orelse return 0;
+        const file = index.fileAt(text_view.path()) orelse return 0;
+        var found: [call_links_module.max_calls_per_line]FoundCall = undefined;
+        for (call_links_module.callsOnLine(index, index.callSitesIn(file), text_view, line, &found), 0..) |call, slot| {
+            if (call.start == position) return slot;
+        }
+        return 0;
     }
 
     /// Resting the mouse on a call's dot for a moment shows the code of the function it
@@ -1185,19 +1204,21 @@ pub const Editor = struct {
     fn updateCallPreview(self: *Editor, renderer: *kit.Renderer, panes_area: kit.Rect, mouse: kit.Mouse, seconds: f32) void {
         if (self.call_preview) |*shown| {
             const is_same = if (self.call_hover) |hover| hover.pane == shown.pane and hover.call.start == shown.call_start else false;
-            const over_preview = shown.preview != null and mouse.isOver(shown.rect);
+            const over_preview = shown.size != null and mouse.isOver(shown.rect);
             if (!is_same and !over_preview) self.closeCallPreview();
         }
         if (self.call_preview == null) if (self.call_hover) |hover| {
             const targets = hover.index.calls.items[hover.call.site.call].targets;
-            if (targets.len > 0) self.call_preview = .{
-                .pane = hover.pane,
-                .call_start = hover.call.start,
-                .index = hover.index.hold(),
-                .function = targets[0],
-                .dot_x = hover.x,
-                .dot_y = hover.y,
-            };
+            if (targets.len > 0) if (GraphView.initLinked(self.allocator, hover.index)) |graph| {
+                self.call_preview = .{
+                    .pane = hover.pane,
+                    .call_start = hover.call.start,
+                    .graph = graph,
+                    .function = targets[0],
+                    .dot_x = hover.x,
+                    .dot_y = hover.y,
+                };
+            } else |_| {};
         };
         const shown = &(self.call_preview orelse return);
         if (self.call_hover) |hover| {
@@ -1206,22 +1227,23 @@ pub const Editor = struct {
         }
         shown.seconds += seconds;
         if (shown.seconds < call_links_module.preview_delay_seconds) return;
-        if (shown.preview == null) shown.preview = call_links_module.Preview.init(self.allocator, shown.index, shown.function, &shown.title_buffer);
-        const preview = &shown.preview.?;
-        // Under the dot's row, or above it if there's no room below; inside the panes.
-        const width, const height = preview.size(self.code_font);
+        if (shown.size == null) shown.size = shown.graph.cardSize(shown.function, self.code_font, self.title_font) catch return;
+        // Under the dot's row (or above it, if there's no room below), starting a little
+        // left of the dot; inside the panes.
+        const width, const height = shown.size.?;
         const line_height = self.code_font.line_height_in_points;
-        const below = shown.dot_y + call_links_module.dot_rise + line_height / 2 + 2; // the row's bottom
-        const top = if (below + height <= panes_area.y + panes_area.height or shown.dot_y - line_height - height < panes_area.y) below else shown.dot_y - line_height / 2 - height;
-        const left = std.math.clamp(shown.dot_x - 16, panes_area.x + 4, @max(panes_area.x + 4, panes_area.x + panes_area.width - width - 4));
-        shown.rect = .{ .x = left, .y = top, .width = width, .height = height };
-        preview.draw(renderer, self.code_font, shown.rect);
+        const gap = 4;
+        const below = shown.dot_y + line_height / 2 + gap;
+        const above = shown.dot_y - line_height / 2 - gap - height;
+        const top = if (below + height <= panes_area.y + panes_area.height or above < panes_area.y) below else above;
+        const left = std.math.clamp(shown.dot_x - 24, panes_area.x + 4, @max(panes_area.x + 4, panes_area.x + panes_area.width - width - 4));
+        shown.rect = .{ .x = @round(left), .y = @round(top), .width = width, .height = height };
+        shown.graph.drawCard(renderer, shown.function, shown.rect, panes_area, self.code_font, self.title_font);
     }
 
     fn closeCallPreview(self: *Editor) void {
         const shown = &(self.call_preview orelse return);
-        if (shown.preview) |*preview| preview.deinit(self.allocator);
-        shown.index.release(self.allocator);
+        shown.graph.deinit();
         self.call_preview = null;
     }
 
@@ -1291,7 +1313,8 @@ pub const Editor = struct {
         const area_top = if (graph.is_new) text_view.last_area.y else graph_view.last_area.y;
         const header_middle = self.code_font.line_height_in_points / 2 + 4;
         // Level with the call's dot, so the line from it leaves flat.
-        const canvas_y = graph_view.canvasYAt(call_links_module.dotPoint(text_view, call.end).y, area_top) - header_middle;
+        const call_line = text_view.file.buffer.lineOf(call.start);
+        const canvas_y = graph_view.canvasYAt(call_links_module.dotPoint(text_view, call_line, 0).y, area_top) - header_middle;
         var count: usize = 0;
         for (index.calls.items[call.site.call].targets) |target| {
             // The graph may be reading an older index than the editor's latest.
@@ -1307,7 +1330,6 @@ pub const Editor = struct {
                 .graph = graph.pane,
                 .graph_buffer = graph.buffer,
                 .anchor = anchor,
-                .name_length = call.end - call.start,
                 .function = function,
             });
         }
@@ -2140,6 +2162,8 @@ pub const Editor = struct {
         const mouse = app.mouse;
         _ = self.project_index.poll();
         self.pruneCallLinks();
+        // The quiet lines, behind the panes' text (with last frame's hover).
+        self.drawCallLinks(renderer, panes_area, .quiet);
 
         // The line between two panes can be dragged to resize them. While it's under the
         // mouse or being dragged, it has the mouse, not the panes.
@@ -2201,7 +2225,7 @@ pub const Editor = struct {
         if (pane_with_mouse == null and active_divider == null) app.setPointer(.arrow);
         // Over the panes and the line between them: from calls to their boxes, and the
         // code of the call the mouse is resting on.
-        self.drawCallLinks(renderer, panes_area);
+        self.drawCallLinks(renderer, panes_area, .active);
         self.updateCallPreview(renderer, panes_area, mouse, app.seconds_since_last_frame);
 
         // Drawn after the main view, so they cover anything scrolled behind them.
@@ -2318,6 +2342,8 @@ pub const Editor = struct {
                 if (hovered) |hit| self.call_hover = .{ .pane = pane, .index = code, .call = dots[hit].call, .x = dots[hit].x, .y = dots[hit].y };
                 renderer.setClip(text_area);
                 call_links_module.drawDots(renderer, dots, hovered);
+                // Which call a dot is for: its name's underlined while the dot's hovered.
+                if (hovered) |hit| call_links_module.drawUnderline(renderer, text_view, dots[hit].call);
                 // Cmd over a call underlines it: Cmd-click opens it beside.
                 if (mouse.command_held and text_view.wantsTextPointer(mouse, text_area)) {
                     if (callAt(code, text_view, text_view.positionUnderMouse(mouse, text_area))) |call| call_links_module.drawUnderline(renderer, text_view, call);
