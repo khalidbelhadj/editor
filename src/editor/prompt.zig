@@ -15,8 +15,18 @@ pub const Prompt = struct {
     /// For a project search: "Search in ~/Developer/kit/: ".
     label_buffer: [600]u8 = undefined,
     label_length: usize = 0,
+    /// For a setting's value: which setting (its place in `settings.all`).
+    setting_index: usize = 0,
 
-    pub const Question = enum { goto_line, project_search, install_grammar };
+    pub const Question = enum { goto_line, project_search, install_grammar, setting_value };
+
+    /// M-x set-setting's question for a number: "Set call-preview-delay-ms to: ".
+    pub fn initSettingValue(index: usize) Prompt {
+        var self: Prompt = .{ .question = .setting_value, .setting_index = index };
+        const label_text = std.fmt.bufPrint(&self.label_buffer, "Set {s} to: ", .{@import("settings.zig").nameAt(index)}) catch "Set to: ";
+        self.label_length = label_text.len;
+        return self;
+    }
 
     /// C-x p s's question: what to search `directory` for. It's called by its project's
     /// name, if it has one ("Search kit: "), otherwise by its path.
@@ -44,6 +54,7 @@ pub const Prompt = struct {
             .goto_line => "Goto line: ",
             .project_search => self.label_buffer[0..self.label_length],
             .install_grammar => "Install grammar (" ++ @import("grammars.zig").installable_names ++ "): ",
+            .setting_value => self.label_buffer[0..self.label_length],
         };
     }
 
@@ -52,6 +63,7 @@ pub const Prompt = struct {
             .goto_line => .{ .goto_line = std.fmt.parseInt(usize, std.mem.trim(u8, list.input(), " "), 10) catch return .no_match },
             .project_search => if (list.input().len == 0) .no_match else .{ .project_search = .{ .directory = self.directory, .query = list.input() } },
             .install_grammar => .{ .install_grammar = std.mem.trim(u8, list.input(), " ") },
+            .setting_value => if (list.input().len == 0) .no_match else .{ .set_setting = .{ .index = self.setting_index, .value = list.input() } },
         };
     }
 };

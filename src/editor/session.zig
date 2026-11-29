@@ -34,18 +34,16 @@ pub const Session = struct {
     panes: []const PaneSession = &.{},
     /// Which pane keys go to: its place among the panes, in reading order.
     selected_pane: usize = 0,
-    /// The modes M-x turns on and off.
-    wrap_lines: bool = true,
-    show_line_numbers: bool = true,
-    show_minimap: bool = true,
-    highlight_folded_lines: bool = false,
-    show_indent_guides: bool = true,
-    show_whitespace: bool = false,
-    focus_mode: bool = false,
-    show_profiler: bool = false,
-    auto_hide_scroll_bars: bool = true,
+    /// The settings that differ from their defaults (see settings.zig), by name.
+    settings: []const SettingSession = &.{},
     /// M-x's history, most recent first, by command name.
     command_history: []const []const u8 = &.{},
+};
+
+/// A setting's value, as text ("true", "500", "trailing").
+pub const SettingSession = struct {
+    name: []const u8,
+    value: []const u8,
 };
 
 pub const BufferSession = union(enum) {
@@ -306,7 +304,7 @@ test "a session survives saving and loading, and fields it doesn't know are skip
             .{ .pane = .{ .buffer = 1 } },
         },
         .selected_pane = 1,
-        .wrap_lines = false,
+        .settings = &.{.{ .name = "wrap-lines", .value = "false" }},
         .command_history = &.{ "graph-view", "find-file" },
     };
     var text: std.Io.Writer.Allocating = .init(allocator);
@@ -326,7 +324,7 @@ test "a session survives saving and loading, and fields it doesn't know are skip
     try std.testing.expectEqual(0.3, loaded.panes[0].split.ratio);
     try std.testing.expectEqual(7, loaded.panes[1].pane.text_view.?.mark.?);
     try std.testing.expectEqual(null, loaded.panes[2].pane.text_view);
-    try std.testing.expect(!loaded.wrap_lines);
-    try std.testing.expect(loaded.show_minimap); // not saved: its default
+    try std.testing.expectEqualStrings("wrap-lines", loaded.settings[0].name);
+    try std.testing.expectEqualStrings("false", loaded.settings[0].value);
     try std.testing.expectEqualStrings("find-file", loaded.command_history[1]);
 }

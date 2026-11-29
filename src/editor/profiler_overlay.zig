@@ -19,6 +19,8 @@
 //! holds still to be looked at.
 
 const std = @import("std");
+
+pub const shown_setting: @import("settings.zig").Setting(bool) = .{ .name = "profiler", .description = "The profiler's charts (Debug builds only)", .default = false };
 const kit = @import("kit");
 const profiler = kit.profiler;
 const theme = @import("theme.zig");

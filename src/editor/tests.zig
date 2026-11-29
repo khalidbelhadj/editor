@@ -28,6 +28,8 @@ test {
     _ = @import("profiler_overlay.zig");
     _ = @import("project_index.zig");
     _ = @import("project.zig");
+    _ = @import("settings.zig");
+    _ = @import("setting_list.zig");
     _ = @import("project_list.zig");
     _ = @import("call_links.zig");
 }

@@ -13,6 +13,7 @@
 //! keymap next to its code: text_view.zig, dired.zig, minibuffer.zig.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const kit = @import("kit");
 const c = kit.c;
 const theme = @import("theme.zig");
@@ -47,7 +48,11 @@ const graph_view_module = @import("graph_view.zig");
 const call_links_module = @import("call_links.zig");
 const CallLink = call_links_module.CallLink;
 const FoundCall = call_links_module.FoundCall;
+const CallLinks = call_links_module.CallLinks;
 const code_index = @import("code_index.zig");
+const settings_module = @import("settings.zig");
+const Settings = settings_module.Settings;
+const SettingList = @import("setting_list.zig").SettingList;
 const project_module = @import("project.zig");
 const Project = project_module.Project;
 const Projects = project_module.Projects;
@@ -88,22 +93,24 @@ pub const commands = struct {
     pub const previous_result = Command{ .name = "previous-error", .description = "Open the previous search result", .run = previousResult };
     pub const go_back = Command{ .name = "go-back", .description = "Go back to where M-. jumped from, or the view you came from (like search results)", .run = goBack_ };
     pub const go_to_definition = Command{ .name = "go-to-definition", .description = "Jump to where the name at the cursor is defined", .run = goToDefinition_ };
-    pub const visual_line_mode = Command{ .name = "visual-line-mode", .description = "Wrap long lines to fit, or don't", .run = toggleLineWrapping };
-    pub const display_line_numbers_mode = Command{ .name = "display-line-numbers-mode", .description = "Show or hide line numbers", .run = toggleLineNumbers };
+    pub const visual_line_mode = settings_module.toggleCommand("visual-line-mode", text_view_module.wrap_lines);
+    pub const display_line_numbers_mode = settings_module.toggleCommand("display-line-numbers-mode", text_view_module.line_numbers);
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
-    pub const auto_hide_scroll_bars_mode = Command{ .name = "auto-hide-scroll-bars-mode", .description = "Show scrollbars only while scrolling, or always", .run = toggleAutoHideScrollBars };
-    pub const focus_mode = Command{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .run = toggleFocusMode };
-    pub const indent_guides_mode = Command{ .name = "indent-guides-mode", .description = "Show or hide lines marking each indentation step", .run = toggleIndentGuides };
-    pub const whitespace_mode = Command{ .name = "whitespace-mode", .description = "Show spaces and tabs as faint marks", .run = toggleWhitespace };
-    pub const highlight_folded_lines_mode = Command{ .name = "highlight-folded-lines-mode", .description = "Tint folded lines, so you can see at a glance what's folded", .run = toggleHighlightFoldedLines };
+    pub const auto_hide_scroll_bars_mode = settings_module.toggleCommand("auto-hide-scroll-bars-mode", scrollbar_module.auto_hide_setting);
+    pub const focus_mode = settings_module.toggleCommand("focus-mode", text_view_module.focus_mode);
+    pub const indent_guides_mode = settings_module.toggleCommand("indent-guides-mode", text_view_module.indent_guides);
+    pub const whitespace_mode = settings_module.cycleCommand("whitespace-mode", text_view_module.whitespace);
+    pub const highlight_folded_lines_mode = settings_module.toggleCommand("highlight-folded-lines-mode", text_view_module.highlight_folded_lines);
     pub const profiler_mode = Command{ .name = "profiler-mode", .description = "Show or hide the profiler: frame times, the slowest functions, CPU, GPU and memory", .run = toggleProfiler };
-    pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
+    pub const minimap_mode = settings_module.toggleCommand("minimap-mode", minimap.shown_setting);
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
     pub const split_pane_below = Command{ .name = "split-pane-below", .description = "Split this pane in two, one above the other", .run = splitPaneBelow };
     pub const other_pane = Command{ .name = "other-pane", .description = "Select the next pane", .run = otherPane };
     pub const close_pane = Command{ .name = "close-pane", .description = "Close this pane", .run = closePane };
     pub const close_other_panes = Command{ .name = "close-other-panes", .description = "Close every pane but this one", .run = closeOtherPanes };
+    pub const reload_config = Command{ .name = "reload-config", .description = "Read config.zon again, for settings changed in it", .run = reloadConfig };
+    pub const set_setting = Command{ .name = "set-setting", .description = "Change a setting: pick it, then its value", .run = setSetting };
     pub const reload_editor = Command{ .name = "reload-editor", .description = "Build the editor again and restart it, keeping what's open", .run = reloadEditor };
     pub const execute_extended_command = Command{ .name = "execute-extended-command", .description = "Run any command by name", .run = executeExtendedCommand };
 
@@ -161,6 +168,19 @@ pub const commands = struct {
         const available, const keymaps = editor.commandsForMainView();
         const list = try CommandList.init(editor.allocator, available, keymaps, editor.command_history.items);
         try editor.openMinibuffer(.{ .command_list = list });
+    }
+
+    /// M-x reload-config: config.zon's settings again, over what's set now.
+    fn reloadConfig(context: *Context) !void {
+        context.editor.loadConfig();
+    }
+
+    /// M-x set-setting: every setting with its value. RET on one turns a bool on or off,
+    /// lists a choice's values, or asks for a number.
+    fn setSetting(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        try editor.openMinibuffer(.{ .setting_list = try SettingList.init(editor.allocator, &editor.settings, .all) });
     }
 
     /// M-x reload-editor: builds the editor (in the background), then restarts it with
@@ -285,32 +305,10 @@ pub const commands = struct {
         }
     }
 
-    /// M-x auto-hide-scroll-bars-mode: scrollbars show only while scrolling (on), or
-    /// whenever there's something to scroll.
-    fn toggleAutoHideScrollBars(_: *Context) !void {
-        scrollbar_module.auto_hide = !scrollbar_module.auto_hide;
-    }
 
-    /// M-x focus-mode: only the function the cursor's in keeps its colours.
-    fn toggleFocusMode(context: *Context) !void {
-        context.editor.focus_mode = !context.editor.focus_mode;
-    }
 
-    /// M-x indent-guides-mode: a faint line at each indentation step, brighter for the
-    /// block the cursor's in.
-    fn toggleIndentGuides(context: *Context) !void {
-        context.editor.show_indent_guides = !context.editor.show_indent_guides;
-    }
 
-    /// M-x whitespace-mode: a dot for each space, an arrow for each tab.
-    fn toggleWhitespace(context: *Context) !void {
-        context.editor.show_whitespace = !context.editor.show_whitespace;
-    }
 
-    /// M-x highlight-folded-lines-mode: folded lines get a faint tint across their row.
-    fn toggleHighlightFoldedLines(context: *Context) !void {
-        context.editor.highlight_folded_lines = !context.editor.highlight_folded_lines;
-    }
 
     /// C-c p: show or hide the profiler's charts. Only Debug builds record timings.
     fn toggleProfiler(context: *Context) !void {
@@ -318,22 +316,12 @@ pub const commands = struct {
             context.editor.showMessage("This build has no profiler (zig build -Dprofiling=true)", .{});
             return;
         }
-        context.editor.show_profiler = !context.editor.show_profiler;
+        const editor = context.editor;
+        editor.settings.set(profiler_overlay.shown_setting, !editor.settings.get(profiler_overlay.shown_setting));
     }
 
-    fn toggleMinimap(context: *Context) !void {
-        context.editor.show_minimap = !context.editor.show_minimap;
-    }
 
-    /// M-x visual-line-mode: long lines wrap onto more rows (on), or run off the edge.
-    fn toggleLineWrapping(context: *Context) !void {
-        context.editor.wrap_lines = !context.editor.wrap_lines;
-    }
 
-    /// M-x display-line-numbers-mode: line numbers down the left of files.
-    fn toggleLineNumbers(context: *Context) !void {
-        context.editor.show_line_numbers = !context.editor.show_line_numbers;
-    }
 
     /// C-x g: the status of the repository the current file or directory is in.
     fn gitStatus(context: *Context) !void {
@@ -529,43 +517,7 @@ const DefinitionJump = struct {
 };
 
 /// How many M-. jumps M-, can go back through.
-const max_definition_jumps = 50;
-
-/// A circle clicked (every call on its line) or a call Cmd-clicked (just the one at
-/// `position`), to open at the end of the frame.
-const CallOpen = struct { pane: *Pane, line: usize, position: ?usize };
-/// A box double-clicked (or RET) in a graph beside a file: its function, to open there.
-const GraphOpen = struct { graph_pane: *Pane, function: usize };
-/// After that: the function's calls, to link once its file's view has been drawn.
-const FunctionCalls = struct {
-    source: *Pane,
-    source_buffer: *OpenBuffer,
-    graph_pane: *Pane,
-    graph_buffer: *OpenBuffer,
-    first_line: usize,
-    last_line: usize,
-    frames_waited: u8 = 0,
-};
-/// A call dot under the mouse: which call, and where the dot is.
-const CallHover = struct { pane: *Pane, index: *code_index.Index, call: FoundCall, x: f32, y: f32 };
-/// Resting on a call dot: how long, and once it's long enough, the function's card. It's
-/// drawn by a graph of its own (never shown), so it's the very card a graph's popover
-/// shows; the graph holds the index while the card shows code from it.
-const CallPreview = struct {
-    pane: *Pane,
-    call_start: usize,
-    graph: GraphView,
-    function: usize,
-    dot_x: f32,
-    dot_y: f32,
-    seconds: f32 = 0,
-    size: ?[2]f32 = null,
-    rect: kit.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
-};
-/// The graph pane a file's calls open in.
-const LinkedGraph = struct { pane: *Pane, buffer: *OpenBuffer, is_new: bool };
-/// How many of a function's calls get boxes when it's opened from a graph.
-const max_linked_calls = 24;
+pub const max_definition_jumps = 50;
 
 pub const Editor = struct {
     allocator: std.mem.Allocator,
@@ -625,21 +577,8 @@ pub const Editor = struct {
     selected_text: ?text_view_module.SelectedText = null,
     /// C-x p i in a project whose index is still being built: the list opens when it's done.
     pending_project_symbols: ?*Project = null,
-    /// Calls joined to their boxes in a graph beside the file (see call_links.zig).
-    call_links: std.ArrayList(CallLink) = .empty,
-    /// Clicks on calls and on linked boxes, acted on at the end of the frame.
-    pending_call_open: ?CallOpen = null,
-    /// One that opened a new graph pane: its boxes go in next frame.
-    deferred_call_open: ?CallOpen = null,
-    pending_graph_open: ?GraphOpen = null,
-    pending_function_calls: ?FunctionCalls = null,
-    /// The call dot under the mouse this frame (set while drawing the panes), and the
-    /// preview of its function's code, shown once the mouse has rested there.
-    call_hover: ?CallHover = null,
-    call_preview: ?CallPreview = null,
-    /// Where the minimaps were drawn this frame, for drawing the lines over them.
-    minimap_areas: [16]kit.Rect = undefined,
-    minimap_area_count: usize = 0,
+    /// Calls linked to their boxes in a graph beside the file (see call_links.zig).
+    call_links: CallLinks = .{},
     /// Where M-. jumped from, most recent last, for M-, to go back to.
     definition_jumps: std.ArrayList(DefinitionJump) = .empty,
     /// Commands run from M-x, most recent first, no repeats: M-x lists these first.
@@ -651,20 +590,9 @@ pub const Editor = struct {
     message_buffer: [256]u8 = undefined,
     message_length: usize = 0,
 
-    /// The minimap on the right of files and diffs (M-x minimap-mode).
-    show_minimap: bool = true,
-    /// Whether long lines wrap (M-x visual-line-mode), and whether files show line numbers
-    /// (M-x display-line-numbers-mode), in every pane.
-    wrap_lines: bool = true,
-    show_line_numbers: bool = true,
-    /// Folded lines tinted (M-x highlight-folded-lines-mode).
-    highlight_folded_lines: bool = false,
-    show_indent_guides: bool = true,
-    show_whitespace: bool = false,
-    /// Only the function the cursor's in coloured (M-x focus-mode).
-    focus_mode: bool = false,
-    /// C-c p: the profiler's charts over everything (in builds that have the profiler).
-    show_profiler: bool = false,
+    /// Every setting's value (see settings.zig): wrapping, line numbers, the minimap,
+    /// indent guides, whitespace marks, focus mode, the profiler, ...
+    settings: Settings = .{},
     profiler_overlay: ProfilerOverlay = .{},
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
@@ -721,7 +649,27 @@ pub const Editor = struct {
         const first_buffer = try editor.createBuffer(view);
         editor.selected = try Pane.create(allocator, first_buffer, fonts.code);
         editor.layout = try panes.createLeaf(allocator, editor.selected);
+        // Tests keep to the defaults, whatever's in your config.
+        if (!builtin.is_test) editor.loadConfig();
         return editor;
+    }
+
+    /// Takes the settings ~/Library/Application Support/kit/config.zon sets, if there is
+    /// one. A problem in it (a name that isn't a setting, a value of the wrong type) is
+    /// shown, and whatever can still be read is taken.
+    pub fn loadConfig(self: *Editor) void {
+        if (self.home_path.len == 0) return;
+        const path = std.fmt.allocPrint(self.allocator, "{s}/Library/Application Support/kit/config.zon", .{self.home_path}) catch return;
+        defer self.allocator.free(path);
+        const source = session.readFile(self.allocator, path) catch return; // no config: the defaults
+        defer self.allocator.free(source);
+        var problem: std.Io.Writer.Allocating = .init(self.allocator);
+        defer problem.deinit();
+        if (settings_module.parseConfig(self.allocator, source, &problem.writer)) |config| self.settings.apply(config);
+        if (problem.written().len > 0) {
+            const first_line = std.mem.sliceTo(problem.written(), '\n');
+            self.showMessage("config.zon: {s}", .{first_line});
+        }
     }
 
     pub fn deinit(self: *Editor) void {
@@ -735,8 +683,7 @@ pub const Editor = struct {
         self.buffers.deinit(self.allocator);
         // After the buffers (graphs let go of the indexes they borrowed), and before the
         // grammars (a build reads code with one).
-        self.call_links.deinit(self.allocator);
-        self.closeCallPreview();
+        self.call_links.deinit(self);
         self.projects.deinit();
         // After the buffers: their syntax trees use the grammars.
         if (self.grammar_installation) |installation| installation.finish();
@@ -755,6 +702,7 @@ pub const Editor = struct {
     pub fn frame(self: *Editor, renderer: *kit.Renderer, app: *kit.App) bool {
         // Typing shows the cursor straight away and restarts the blinking.
         self.seconds_since_last_key_press += app.seconds_since_last_frame;
+        scrollbar_module.auto_hide = self.settings.get(scrollbar_module.auto_hide_setting);
         if (app.inputEvents().len > 0) self.seconds_since_last_key_press = 0;
         {
             const input = kit.profiler.section("input");
@@ -769,7 +717,7 @@ pub const Editor = struct {
         const mouse = app.mouse;
         const scroll_y = app.scroll_delta_y_in_points;
         const scroll_x = app.scroll_delta_x_in_points;
-        const overlay_has_mouse = self.show_profiler and self.profiler_overlay.hasMouse(overlay_area, overlay_fonts, mouse);
+        const overlay_has_mouse = self.settings.get(profiler_overlay.shown_setting) and self.profiler_overlay.hasMouse(overlay_area, overlay_fonts, mouse);
         if (overlay_has_mouse) {
             app.mouse = .{ .command_held = mouse.command_held };
             app.scroll_delta_y_in_points = 0;
@@ -783,7 +731,7 @@ pub const Editor = struct {
         app.mouse = mouse;
         app.scroll_delta_y_in_points = scroll_y;
         app.scroll_delta_x_in_points = scroll_x;
-        if (self.show_profiler) {
+        if (self.settings.get(profiler_overlay.shown_setting)) {
             const overlay = kit.profiler.section("overlay");
             defer overlay.end();
             self.profiler_overlay.draw(renderer, overlay_fonts, overlay_area, mouse, app.display_refresh_rate);
@@ -1015,7 +963,7 @@ pub const Editor = struct {
 
     /// Adds a buffer for `view` (most recent first), without showing it. Takes ownership
     /// of `view`, even on failure.
-    fn createBuffer(self: *Editor, view: MainView) !*OpenBuffer {
+    pub fn createBuffer(self: *Editor, view: MainView) !*OpenBuffer {
         var owned_view = view;
         errdefer owned_view.deinit();
         const open_buffer = try self.allocator.create(OpenBuffer);
@@ -1059,7 +1007,7 @@ pub const Editor = struct {
 
     /// Splits the selected pane in two; the new half shows the same buffer, at the same
     /// place. The selection stays where it was, like Emacs.
-    fn splitSelectedPane(self: *Editor, direction: panes.Direction) !void {
+    pub fn splitSelectedPane(self: *Editor, direction: panes.Direction) !void {
         if (self.minibuffer != null) return;
         // A file's new view starts where this one is.
         if (self.selected.text_view) |*text_view| {
@@ -1072,7 +1020,7 @@ pub const Editor = struct {
     }
 
     /// Every pane, in reading order. The caller frees the list.
-    fn allPanes(self: *const Editor) std.ArrayList(*Pane) {
+    pub fn allPanes(self: *const Editor) std.ArrayList(*Pane) {
         var list: std.ArrayList(*Pane) = .empty;
         panes.panesInOrder(self.layout, &list, self.allocator) catch {};
         return list;
@@ -1185,11 +1133,11 @@ pub const Editor = struct {
 
     /// The project's index for a Zig file being shown (asking for it to be built, if it
     /// isn't): null until it's ready.
-    fn projectIndexFor(self: *Editor, text_view: *TextView) ?*code_index.Index {
+    pub fn projectIndexFor(self: *Editor, text_view: *TextView) ?*code_index.Index {
         return self.projects.indexFor(text_view.path());
     }
 
-    fn isInLayout(self: *const Editor, pane: *const Pane) bool {
+    pub fn isInLayout(self: *const Editor, pane: *const Pane) bool {
         var list = self.allPanes();
         defer list.deinit(self.allocator);
         for (list.items) |each| {
@@ -1198,294 +1146,12 @@ pub const Editor = struct {
         return false;
     }
 
-    fn isOpenBuffer(self: *const Editor, open_buffer: *const OpenBuffer) bool {
+    pub fn isOpenBuffer(self: *const Editor, open_buffer: *const OpenBuffer) bool {
         for (self.buffers.items) |each| {
             if (each == open_buffer) return true;
         }
         return false;
     }
-
-    /// Drops the links whose file or graph has gone (a pane closed, or shows something
-    /// else) or whose box was taken out of the graph. Checked before anything's looked at
-    /// through them: their panes and buffers are pointers.
-    fn pruneCallLinks(self: *Editor) void {
-        if (self.call_links.items.len == 0) return;
-        var list = self.allPanes();
-        defer list.deinit(self.allocator);
-        var index = self.call_links.items.len;
-        while (index > 0) {
-            index -= 1;
-            if (!self.isLive(self.call_links.items[index], list.items)) self.dropCallLink(index);
-        }
-    }
-
-    fn isLive(self: *const Editor, link: CallLink, pane_list: []const *Pane) bool {
-        if (std.mem.indexOfScalar(*Pane, pane_list, link.source) == null) return false;
-        if (std.mem.indexOfScalar(*Pane, pane_list, link.graph) == null) return false;
-        if (!self.isOpenBuffer(link.source_buffer) or !self.isOpenBuffer(link.graph_buffer)) return false;
-        if (link.source.shows != link.source_buffer or link.source.text_view == null) return false;
-        if (link.graph.shows != link.graph_buffer or link.graph_buffer.view != .graph) return false;
-        return link.graph_buffer.view.graph.showsFunction(link.function);
-    }
-
-    fn dropCallLink(self: *Editor, index: usize) void {
-        const link = self.call_links.orderedRemove(index);
-        if (self.isOpenBuffer(link.source_buffer) and link.source_buffer.view == .text) link.source_buffer.view.text.buffer.removeMarker(link.anchor);
-    }
-
-    fn dropCallLinksTo(self: *Editor, graph_pane: *const Pane) void {
-        var index = self.call_links.items.len;
-        while (index > 0) {
-            index -= 1;
-            if (self.call_links.items[index].graph == graph_pane) self.dropCallLink(index);
-        }
-    }
-
-    /// The lines from calls to their boxes: the quiet ones (grey) before the panes, so
-    /// they're behind the text and the boxes; the active ones (a box selected, or a dot
-    /// under the mouse) after, over everything.
-    fn drawCallLinks(self: *Editor, renderer: *kit.Renderer, clip: kit.Rect, which: enum { quiet, active }) void {
-        if (self.call_links.items.len == 0) return;
-        renderer.setClip(clip);
-        defer renderer.setClip(null);
-        for (self.call_links.items) |link| {
-            const text_view = if (link.source.text_view) |*view| view else continue;
-            if (!text_view.hasBeenDrawn()) continue;
-            const graph_view = &link.graph_buffer.view.graph;
-            const position = text_view.file.buffer.markerPosition(link.anchor);
-            const is_hovered = if (self.call_hover) |hover| hover.pane == link.source and hover.call.start == position else false;
-            const is_active = is_hovered or graph_view.isFunctionSelected(link.function);
-            if (is_active != (which == .active)) continue;
-            const line = text_view.file.buffer.lineOf(position);
-            const from = call_links_module.dotPoint(text_view, line, self.slotOfCall(text_view, line, position));
-            const to = graph_view.linkPoint(link.function, self.code_font) orelse continue;
-            call_links_module.drawLink(renderer, from.x, from.y, to.x, to.y, is_active, from.is_visible and to.is_inside);
-        }
-    }
-
-    /// Which of its line's dots a call has (its place among the line's calls).
-    fn slotOfCall(self: *Editor, text_view: *TextView, line: usize, position: usize) usize {
-        const index = self.projectIndexFor(text_view) orelse return 0;
-        const file = index.fileAt(text_view.path()) orelse return 0;
-        var found: [call_links_module.max_calls_per_line]FoundCall = undefined;
-        for (call_links_module.callsOnLine(index, index.callSitesIn(file), text_view, line, &found), 0..) |call, slot| {
-            if (call.start == position) return slot;
-        }
-        return 0;
-    }
-
-    /// Resting the mouse on a call's dot for a moment shows the code of the function it
-    /// calls, under the dot. It stays while the mouse is on the dot or the preview.
-    fn updateCallPreview(self: *Editor, renderer: *kit.Renderer, panes_area: kit.Rect, mouse: kit.Mouse, seconds: f32) void {
-        if (self.call_preview) |*shown| {
-            const is_same = if (self.call_hover) |hover| hover.pane == shown.pane and hover.call.start == shown.call_start else false;
-            const over_preview = shown.size != null and mouse.isOver(shown.rect);
-            if (!is_same and !over_preview) self.closeCallPreview();
-        }
-        if (self.call_preview == null) if (self.call_hover) |hover| {
-            const targets = hover.index.calls.items[hover.call.site.call].targets;
-            if (targets.len > 0) if (GraphView.initLinked(self.allocator, hover.index)) |graph| {
-                self.call_preview = .{
-                    .pane = hover.pane,
-                    .call_start = hover.call.start,
-                    .graph = graph,
-                    .function = targets[0],
-                    .dot_x = hover.x,
-                    .dot_y = hover.y,
-                };
-            } else |_| {};
-        };
-        const shown = &(self.call_preview orelse return);
-        if (self.call_hover) |hover| {
-            shown.dot_x = hover.x;
-            shown.dot_y = hover.y;
-        }
-        shown.seconds += seconds;
-        if (shown.seconds < call_links_module.preview_delay_seconds) return;
-        if (shown.size == null) shown.size = shown.graph.cardSize(shown.function, self.code_font, self.title_font) catch return;
-        // Under the dot's row (or above it, if there's no room below), starting a little
-        // left of the dot; inside the panes.
-        const width, const height = shown.size.?;
-        const line_height = self.code_font.line_height_in_points;
-        const gap = 4;
-        const below = shown.dot_y + line_height / 2 + gap;
-        const above = shown.dot_y - line_height / 2 - gap - height;
-        const top = if (below + height <= panes_area.y + panes_area.height or above < panes_area.y) below else above;
-        const left = std.math.clamp(shown.dot_x - 24, panes_area.x + 4, @max(panes_area.x + 4, panes_area.x + panes_area.width - width - 4));
-        shown.rect = .{ .x = @round(left), .y = @round(top), .width = width, .height = height };
-        shown.graph.drawCard(renderer, shown.function, shown.rect, panes_area, self.code_font, self.title_font);
-    }
-
-    fn closeCallPreview(self: *Editor) void {
-        const shown = &(self.call_preview orelse return);
-        shown.graph.deinit();
-        self.call_preview = null;
-    }
-
-    /// The call into the project at `position` (on its name), if there is one.
-    fn callAt(index: *code_index.Index, text_view: *TextView, position: usize) ?FoundCall {
-        const file = index.fileAt(text_view.path()) orelse return null;
-        var found: [call_links_module.max_calls_per_line]FoundCall = undefined;
-        for (call_links_module.callsOnLine(index, index.callSitesIn(file), text_view, text_view.file.buffer.lineOf(position), &found)) |call| {
-            if (position >= call.start and position <= call.end) return call;
-        }
-        return null;
-    }
-
-    /// Opens the calls a click was for in the graph beside the file (making one, to the
-    /// right, if there isn't one): a box for each function called, joined to its call.
-    fn openCalls(self: *Editor, request: CallOpen) !void {
-        if (!self.isInLayout(request.pane)) return;
-        const text_view = if (request.pane.text_view) |*view| view else return;
-        const index = self.projectIndexFor(text_view) orelse return self.showMessage("Still reading the project's code", .{});
-        const file = index.fileAt(text_view.path()) orelse return;
-        var found_buffer: [call_links_module.max_calls_per_line]FoundCall = undefined;
-        var chosen: [call_links_module.max_calls_per_line]FoundCall = undefined;
-        var chosen_count: usize = 0;
-        for (call_links_module.callsOnLine(index, index.callSitesIn(file), text_view, request.line, &found_buffer)) |call| {
-            if (request.position) |position| if (position < call.start or position > call.end) continue;
-            chosen[chosen_count] = call;
-            chosen_count += 1;
-        }
-        if (chosen_count == 0) return self.showMessage("Nothing here the project's index can follow", .{});
-        const graph = try self.linkedGraphBeside(request.pane, index);
-        // A new pane narrows the file's, whose lines can wrap differently: the boxes go
-        // in next frame, once it's been drawn at its new width.
-        if (graph.is_new) {
-            self.deferred_call_open = request;
-            return;
-        }
-        for (chosen[0..chosen_count]) |call| _ = try self.linkCall(request.pane, text_view, index, call, graph, true);
-    }
-
-    /// The graph a file's calls open in: the one they already go to, a linked graph in
-    /// the pane to the right, or a new one in a new pane to the right.
-    fn linkedGraphBeside(self: *Editor, source: *Pane, index: *code_index.Index) !LinkedGraph {
-        for (self.call_links.items) |link| {
-            if (link.source == source) return .{ .pane = link.graph, .buffer = link.graph_buffer, .is_new = false };
-        }
-        if (panes.paneBeside(self.allocator, self.layout, source, .right)) |right| {
-            if (right.shows.view == .graph and right.shows.view.graph.is_linked) return .{ .pane = right, .buffer = right.shows, .is_new = false };
-        }
-        const graph_buffer = try self.createBuffer(.{ .graph = try GraphView.initLinked(self.allocator, index) });
-        self.selectPane(source);
-        try self.splitSelectedPane(.side_by_side);
-        const right = panes.paneBeside(self.allocator, self.layout, source, .right) orelse return error.NoRoomForTheGraph;
-        try right.show(graph_buffer, self.code_font);
-        // The file stays the selected pane, and its buffer the most recent.
-        self.selectPane(right);
-        self.selectPane(source);
-        return .{ .pane = right, .buffer = graph_buffer, .is_new = true };
-    }
-
-    /// Brings the functions `call` leads to into `graph`, each with its top level with
-    /// the call, and joins each to it. Returns how many.
-    fn linkCall(self: *Editor, source: *Pane, text_view: *TextView, index: *code_index.Index, call: FoundCall, graph: LinkedGraph, is_open: bool) !usize {
-        const graph_view = &graph.buffer.view.graph;
-        const graph_index = graph_view.index orelse return 0;
-        // A new pane hasn't been drawn yet, but it's beside the file: its top is the
-        // file's.
-        const area_top = if (graph.is_new) text_view.last_area.y else graph_view.last_area.y;
-        const header_middle = self.code_font.line_height_in_points / 2 + 4;
-        // Level with the call's dot, so the line from it leaves flat.
-        const call_line = text_view.file.buffer.lineOf(call.start);
-        const canvas_y = graph_view.canvasYAt(call_links_module.dotPoint(text_view, call_line, 0).y, area_top) - header_middle;
-        var count: usize = 0;
-        for (index.calls.items[call.site.call].targets) |target| {
-            // The graph may be reading an older index than the editor's latest.
-            const function = if (graph_index == index) target else sameFunctionIn(index, target, graph_index) orelse continue;
-            _ = try graph_view.showLinked(function, canvas_y, is_open);
-            count += 1;
-            if (self.hasCallLink(source, call.start, function)) continue;
-            const anchor = try text_view.file.buffer.addMarker(call.start);
-            errdefer text_view.file.buffer.removeMarker(anchor);
-            try self.call_links.append(self.allocator, .{
-                .source = source,
-                .source_buffer = source.shows,
-                .graph = graph.pane,
-                .graph_buffer = graph.buffer,
-                .anchor = anchor,
-                .function = function,
-            });
-        }
-        return count;
-    }
-
-    fn hasCallLink(self: *const Editor, source: *const Pane, position: usize, function: usize) bool {
-        for (self.call_links.items) |link| {
-            if (link.source != source or link.function != function) continue;
-            if (link.source_buffer.view.text.buffer.markerPosition(link.anchor) == position) return true;
-        }
-        return false;
-    }
-
-    fn sameFunctionIn(from: *const code_index.Index, function: usize, to: *const code_index.Index) ?usize {
-        const found = from.functions.items[function];
-        return to.findFunction(from.files.items[found.file].path, from.typeNameOf(function), found.name);
-    }
-
-    /// A box double-clicked in a graph beside a file: its function opens in the file's
-    /// pane (M-, comes back), and the graph starts over with that function's calls.
-    fn openFromGraph(self: *Editor, request: GraphOpen) !void {
-        if (!self.isInLayout(request.graph_pane) or request.graph_pane.shows.view != .graph) return;
-        const graph_buffer = request.graph_pane.shows;
-        const graph_view = &graph_buffer.view.graph;
-        const index = graph_view.index orelse return;
-        const source = for (self.call_links.items) |link| {
-            if (link.graph == request.graph_pane) break link.source;
-        } else panes.paneBeside(self.allocator, self.layout, request.graph_pane, .left) orelse return self.showMessage("No pane on the left to open it in", .{});
-        const function = index.functions.items[request.function];
-        const path = try index.pathOf(self.allocator, request.function);
-        defer self.allocator.free(path);
-        const from_buffer = source.shows;
-        const from_position = if (source.text_view) |*view| view.cursor() else 0;
-        const visible_height = if (source.text_view) |*view| view.visible_height_in_points else self.main_area_height;
-        self.selectPane(source);
-        try self.openPath(path, null);
-        const view = self.mainTextView() orelse return;
-        if (view.visible_height_in_points == 0) view.visible_height_in_points = visible_height;
-        const buffer = &view.file.buffer;
-        const line = @min(function.first_line, buffer.lineCount() - 1);
-        view.goToPosition(buffer.lineStart(line));
-        view.flashLine(line);
-        view.showLineNearTop(line);
-        if (self.definition_jumps.items.len == max_definition_jumps) _ = self.definition_jumps.orderedRemove(0);
-        try self.definition_jumps.append(self.allocator, .{ .from_pane = source, .from_buffer = from_buffer, .from_position = from_position, .to_pane = source, .to_buffer = source.shows });
-        self.dropCallLinksTo(request.graph_pane);
-        graph_view.clearLinked();
-        self.pending_function_calls = .{
-            .source = source,
-            .source_buffer = source.shows,
-            .graph_pane = request.graph_pane,
-            .graph_buffer = graph_buffer,
-            .first_line = function.first_line,
-            .last_line = function.last_line,
-        };
-    }
-
-    /// Links every call in a function (closed boxes, so more fit), once its file's view
-    /// has been drawn where it now is. False until then.
-    fn linkFunctionCalls(self: *Editor, request: FunctionCalls) !bool {
-        if (!self.isInLayout(request.source) or !self.isInLayout(request.graph_pane)) return true;
-        if (request.source.shows != request.source_buffer or request.graph_pane.shows != request.graph_buffer) return true;
-        const text_view = if (request.source.text_view) |*view| view else return true;
-        if (!text_view.hasBeenDrawn()) return false;
-        // Again, now its rows are known (wrapping lines changes them on the first draw).
-        text_view.showLineNearTop(request.first_line);
-        const index = self.projectIndexFor(text_view) orelse return true;
-        const file = index.fileAt(text_view.path()) orelse return true;
-        const sites = index.callSitesIn(file);
-        const graph: LinkedGraph = .{ .pane = request.graph_pane, .buffer = request.graph_buffer, .is_new = false };
-        var found: [call_links_module.max_calls_per_line]FoundCall = undefined;
-        var count: usize = 0;
-        var line = request.first_line;
-        while (line <= request.last_line and count < max_linked_calls) : (line += 1) {
-            for (call_links_module.callsOnLine(index, sites, text_view, line, &found)) |call| count += try self.linkCall(request.source, text_view, index, call, graph, false);
-        }
-        return true;
-    }
-
-    // ---- Go to definition (see definitions.zig) ----
 
     /// M-.: where the name at the cursor is defined. In this file, the cursor goes there; in
     /// another, it opens in the pane to the right. If it could be a few places, they're
@@ -1771,17 +1437,20 @@ pub const Editor = struct {
             .buffers = buffers.items,
             .panes = saved_panes.items,
             .selected_pane = std.mem.indexOfScalar(*Pane, pane_list.items, self.selected) orelse 0,
-            .wrap_lines = self.wrap_lines,
-            .show_line_numbers = self.show_line_numbers,
-            .show_minimap = self.show_minimap,
-            .highlight_folded_lines = self.highlight_folded_lines,
-            .show_indent_guides = self.show_indent_guides,
-            .show_whitespace = self.show_whitespace,
-            .focus_mode = self.focus_mode,
-            .show_profiler = self.show_profiler,
-            .auto_hide_scroll_bars = scrollbar_module.auto_hide,
+            .settings = try self.savedSettings(memory),
             .command_history = history.items,
         };
+    }
+
+    /// The settings that differ from their defaults, by name, for the session.
+    fn savedSettings(self: *const Editor, memory: std.mem.Allocator) ![]const session.SettingSession {
+        var list: std.ArrayList(session.SettingSession) = .empty;
+        for (0..settings_module.all.len) |index| {
+            if (self.settings.isDefault(index)) continue;
+            var buffer: [32]u8 = undefined;
+            try list.append(memory, .{ .name = settings_module.nameAt(index), .value = try memory.dupe(u8, self.settings.text(index, &buffer)) });
+        }
+        return list.items;
     }
 
     /// The pane tree, depth first (see `session.Session.panes`).
@@ -1844,15 +1513,12 @@ pub const Editor = struct {
             if (std.mem.indexOfScalar(*OpenBuffer, self.buffers.items, starting_buffer)) |index| self.closeBuffer(index);
         }
 
-        self.wrap_lines = saved.wrap_lines;
-        self.show_line_numbers = saved.show_line_numbers;
-        self.show_minimap = saved.show_minimap;
-        self.highlight_folded_lines = saved.highlight_folded_lines;
-        self.show_indent_guides = saved.show_indent_guides;
-        self.show_whitespace = saved.show_whitespace;
-        self.focus_mode = saved.focus_mode;
-        self.show_profiler = saved.show_profiler and kit.profiler.enabled;
-        scrollbar_module.auto_hide = saved.auto_hide_scroll_bars;
+        // Settings by name: one this build doesn't have, or a value it can't take, is skipped.
+        for (saved.settings) |saved_setting| {
+            const index = settings_module.indexOf(saved_setting.name) orelse continue;
+            self.settings.setText(index, saved_setting.value) catch {};
+        }
+        if (!kit.profiler.enabled) self.settings.set(profiler_overlay.shown_setting, false);
         self.command_history.clearRetainingCapacity();
         for (saved.command_history) |name| {
             const used = commandNamed(name) orelse continue;
@@ -2308,10 +1974,10 @@ pub const Editor = struct {
             self.pending_project_symbols = null;
             if (self.minibuffer == null) self.startInProject(project, .find_symbol) catch |err| self.showError(err);
         };
-        self.pruneCallLinks();
+        self.call_links.pruneCallLinks(self);
         // The quiet lines, behind the panes' text (with last frame's hover).
-        self.drawCallLinks(renderer, panes_area, .quiet);
-        self.minimap_area_count = 0;
+        self.call_links.drawCallLinks(self, renderer, panes_area, .quiet);
+        self.call_links.minimap_area_count = 0;
 
         // The line between two panes can be dragged to resize them. While it's under the
         // mouse or being dragged, it has the mouse, not the panes.
@@ -2356,7 +2022,7 @@ pub const Editor = struct {
             self.pane_pressed = null;
         }
         const pane_with_mouse = self.pane_pressed orelse pane_under_mouse;
-        self.call_hover = null;
+        self.call_links.hover = null;
         // What's selected in the selected pane: its copies light up in every pane.
         self.selected_text = if (self.mainTextView()) |text_view| text_view.selectedText() else null;
 
@@ -2377,9 +2043,10 @@ pub const Editor = struct {
         // code of the call the mouse is resting on.
         // The quiet lines again over each minimap, clipped to it: behind the text, but on
         // top of the minimap. The active ones go over everything.
-        for (self.minimap_areas[0..self.minimap_area_count]) |minimap_area| self.drawCallLinks(renderer, minimap_area, .quiet);
-        self.drawCallLinks(renderer, panes_area, .active);
-        self.updateCallPreview(renderer, panes_area, mouse, app.seconds_since_last_frame);
+        const links = &self.call_links;
+        for (links.minimap_areas[0..links.minimap_area_count]) |minimap_area| links.drawCallLinks(self, renderer, minimap_area, .quiet);
+        links.drawCallLinks(self, renderer, panes_area, .active);
+        links.updateCallPreview(self, renderer, panes_area, mouse, app.seconds_since_last_frame);
 
         // Drawn after the main view, so they cover anything scrolled behind them.
         self.drawTitleBar(renderer, window_width, title_bar_height, app.title_bar_buttons_right_edge_in_points);
@@ -2413,23 +2080,23 @@ pub const Editor = struct {
             self.pending_go_to_definition = false;
             self.runCommand(&commands.go_to_definition, null);
         }
-        if (self.deferred_call_open) |request| {
-            self.deferred_call_open = null;
-            self.openCalls(request) catch |err| self.showError(err);
+        if (self.call_links.deferred_open) |request| {
+            self.call_links.deferred_open = null;
+            self.call_links.openCalls(self, request) catch |err| self.showError(err);
         }
-        if (self.pending_call_open) |request| {
-            self.pending_call_open = null;
-            self.openCalls(request) catch |err| self.showError(err);
+        if (self.call_links.pending_open) |request| {
+            self.call_links.pending_open = null;
+            self.call_links.openCalls(self, request) catch |err| self.showError(err);
         }
-        if (self.pending_graph_open) |request| {
-            self.pending_graph_open = null;
+        if (self.call_links.pending_graph_open) |request| {
+            self.call_links.pending_graph_open = null;
             self.afterClick();
-            self.openFromGraph(request) catch |err| self.showError(err);
+            self.call_links.openFromGraph(self, request) catch |err| self.showError(err);
         }
-        if (self.pending_function_calls) |*request| {
-            const is_done = self.linkFunctionCalls(request.*) catch true;
+        if (self.call_links.pending_function_calls) |*request| {
+            const is_done = self.call_links.linkFunctionCalls(self, request.*) catch true;
             request.frames_waited += 1;
-            if (is_done or request.frames_waited > 10) self.pending_function_calls = null;
+            if (is_done or request.frames_waited > 10) self.call_links.pending_function_calls = null;
         }
     }
 
@@ -2452,15 +2119,10 @@ pub const Editor = struct {
             }
             // The minimap lies over the text's right edge, in place of the scrollbar,
             // when there's room for it. It gets the mouse before the text.
-            const shows_minimap = self.show_minimap and text_area.width > 6 * theme.minimap_width;
+            const shows_minimap = self.settings.get(minimap.shown_setting) and text_area.width > 6 * theme.minimap_width;
             const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
             text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
-            text_view.wraps_lines = self.wrap_lines;
-            text_view.shows_line_numbers = self.show_line_numbers;
-            text_view.highlights_folded_lines = self.highlight_folded_lines;
-            text_view.shows_indent_guides = self.show_indent_guides;
-            text_view.shows_whitespace = self.show_whitespace;
-            text_view.focus_mode = self.focus_mode;
+            text_view.settings = &self.settings;
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
                 if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |map_row| text_view.centerOnLine(column.fileLine(map_row));
@@ -2478,10 +2140,10 @@ pub const Editor = struct {
             var text_mouse = mouse;
             if (index) |code| if (mouse.left_button_was_pressed) {
                 var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
-                const dots = call_links_module.dotsFor(code, text_view, self.call_links.items, pane, &dots_buffer);
+                const dots = call_links_module.dotsFor(code, text_view, self.call_links.links.items, pane, &dots_buffer);
                 if (call_links_module.dotAt(dots, mouse)) |hit| {
                     const call = dots[hit].call;
-                    self.pending_call_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(call.start), .position = call.start };
+                    self.call_links.pending_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(call.start), .position = call.start };
                     text_mouse.left_button_was_pressed = false;
                     text_mouse.left_button_is_down = false;
                 }
@@ -2491,17 +2153,17 @@ pub const Editor = struct {
             renderer.setClip(null);
             if (index) |code| {
                 var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
-                const dots = call_links_module.dotsFor(code, text_view, self.call_links.items, pane, &dots_buffer);
+                const dots = call_links_module.dotsFor(code, text_view, self.call_links.links.items, pane, &dots_buffer);
                 const hovered = call_links_module.dotAt(dots, mouse);
                 // Resting on a dot shows its function's code (see `updateCallPreview`).
-                if (hovered) |hit| self.call_hover = .{ .pane = pane, .index = code, .call = dots[hit].call, .x = dots[hit].x, .y = dots[hit].y };
+                if (hovered) |hit| self.call_links.hover = .{ .pane = pane, .index = code, .call = dots[hit].call, .x = dots[hit].x, .y = dots[hit].y };
                 renderer.setClip(text_area);
                 call_links_module.drawDots(renderer, dots, hovered);
                 // Which call a dot is for: its name's underlined while the dot's hovered.
                 if (hovered) |hit| call_links_module.drawUnderline(renderer, text_view, dots[hit].call);
                 // Cmd over a call underlines it: Cmd-click opens it beside.
                 if (mouse.command_held and text_view.wantsTextPointer(mouse, text_area)) {
-                    if (callAt(code, text_view, text_view.positionUnderMouse(mouse, text_area))) |call| call_links_module.drawUnderline(renderer, text_view, call);
+                    if (CallLinks.callAt(code, text_view, text_view.positionUnderMouse(mouse, text_area))) |call| call_links_module.drawUnderline(renderer, text_view, call);
                 }
                 renderer.setClip(null);
             }
@@ -2509,9 +2171,9 @@ pub const Editor = struct {
             if (clicked and mouse.command_held and mouse.click_count <= 1) {
                 // Cmd-click on a call into the project: it opens beside, joined to the
                 // call. On anything else: go to the definition.
-                const call = if (index) |code| callAt(code, text_view, text_view.cursor()) else null;
+                const call = if (index) |code| CallLinks.callAt(code, text_view, text_view.cursor()) else null;
                 if (call) |found| {
-                    self.pending_call_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(found.start), .position = found.start };
+                    self.call_links.pending_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(found.start), .position = found.start };
                 } else {
                     self.pending_go_to_definition = true;
                 }
@@ -2520,9 +2182,10 @@ pub const Editor = struct {
                 const column = text_view.minimapColumn(self.minimap_font);
                 minimap.draw(renderer, minimap_area, &column, pane.minimap.isDragging());
                 // The lines go over it (see `draw`).
-                if (self.minimap_area_count < self.minimap_areas.len) {
-                    self.minimap_areas[self.minimap_area_count] = minimap_area;
-                    self.minimap_area_count += 1;
+                const links = &self.call_links;
+                if (links.minimap_area_count < links.minimap_areas.len) {
+                    links.minimap_areas[links.minimap_area_count] = minimap_area;
+                    links.minimap_area_count += 1;
                 }
             }
             if (panel_area) |panel| {
@@ -2552,7 +2215,7 @@ pub const Editor = struct {
             .graph => |*graph_view| {
                 const pointer = graph_view.draw(renderer, self.code_font, self.title_font, area, scroll_delta_x, scroll_delta, seconds, mouse);
                 if (owns_pointer) app.setPointer(pointer);
-                if (graph_view.takeOpenRequest()) |function| self.pending_graph_open = .{ .graph_pane = pane, .function = function };
+                if (graph_view.takeOpenRequest()) |function| self.call_links.pending_graph_open = .{ .graph_pane = pane, .function = function };
             },
             .directory => |*dired| {
                 const outcome = dired.draw(renderer, self.code_font, self.code_bold_font, area, self.home_path, scroll_delta, seconds, mouse, now_in_seconds);
@@ -2693,7 +2356,7 @@ pub const Editor = struct {
 };
 
 test "every Editor field is saved in a session, or deliberately left out" {
-    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "show_minimap", "wrap_lines", "show_line_numbers", "highlight_folded_lines", "show_indent_guides", "show_whitespace", "focus_mode", "show_profiler" }, &.{
+    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "settings" }, &.{
         // Set up again when it starts.
         "allocator",
         "io",
@@ -2720,14 +2383,6 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "pending_open_from_results",
         "pending_open_from_dired",
         "pending_go_to_definition",
-        "pending_call_open",
-        "deferred_call_open",
-        "pending_graph_open",
-        "pending_function_calls",
-        "call_hover",
-        "call_preview",
-        "minimap_areas",
-        "minimap_area_count",
         // Built again in the background; links point at panes and buffers by address.
         "projects",
         "pending_project_symbols",

@@ -17,6 +17,9 @@ const directory = @import("directory.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const buffer_module = @import("buffer.zig");
 const Buffer = buffer_module.Buffer;
+const settings_module = @import("settings.zig");
+const Setting = settings_module.Setting;
+const Settings = settings_module.Settings;
 const Marker = buffer_module.Marker;
 const command = @import("command.zig");
 const Command = command.Command;
@@ -68,21 +71,9 @@ pub const TextView = struct {
     /// Where it was last drawn (zero until it has been): for working out where its text
     /// is on screen between draws (the lines from calls to a graph beside it).
     last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
-    /// Long lines wrap onto more rows, to fit the view's width (Emacs's visual-line-mode).
-    /// Like `overlay_width`, set by the editor before each draw.
-    wraps_lines: bool = false,
-    /// Line numbers down the left edge (Emacs's display-line-numbers-mode).
-    shows_line_numbers: bool = false,
-    /// Folded lines tinted across their row (M-x highlight-folded-lines-mode). Set by the
-    /// editor before each draw, like `shows_line_numbers`.
-    highlights_folded_lines: bool = false,
-    /// Indent guides (M-x indent-guides-mode) and whitespace marks (M-x whitespace-mode).
-    /// Set by the editor before each draw, like the others.
-    shows_indent_guides: bool = false,
-    shows_whitespace: bool = false,
-    /// Focus mode (M-x focus-mode): only the function the cursor's in is at full strength,
-    /// the rest is muted. Set by the editor before each draw, like the others.
-    focus_mode: bool = false,
+    /// The settings it's drawn with (line numbers, wrapping, guides, ...). Set by the
+    /// editor before each draw; the defaults until then.
+    settings: *const Settings = &settings_module.defaults,
     focus: Focus = .{},
     /// The screen rows the lines are drawn as (see "Rows" below).
     rows: Rows = .{},
@@ -452,7 +443,7 @@ pub const TextView = struct {
         for (self.sticky_lines[0..self.sticky_line_count], 0..) |line, index| {
             const y = area.y + @as(f32, @floatFromInt(index)) * line_height;
             const line_start = self.file.buffer.lineStart(line);
-            if (self.shows_line_numbers) self.drawLineNumber(renderer, line_start, cursor_line, self.textLeft(area), y);
+            if (self.settings.get(line_numbers)) self.drawLineNumber(renderer, line_start, cursor_line, self.textLeft(area), y);
             renderer.setClip(self.textRegion(area));
             const layout = self.layoutRow(self.rowOfPosition(line_start)) catch continue;
             const kinds = if (self.file.syntax_tree) |*tree| tree.highlight(&self.file.buffer, layout.start, layout.start + layout.text.len) else &[_]syntax.TokenKind{};
@@ -550,7 +541,7 @@ pub const TextView = struct {
     /// around it lights the whole file. A change fades over `Focus.fade_seconds`.
     fn updateFocus(self: *TextView, seconds: f32) void {
         const focus = &self.focus;
-        if (!self.focus_mode or self.file.syntax_tree == null) {
+        if (!self.settings.get(focus_mode) or self.file.syntax_tree == null) {
             focus.* = .{ .functions = focus.functions, .containers = focus.containers, .edit_count = focus.edit_count };
             return;
         }
@@ -839,7 +830,7 @@ pub const TextView = struct {
     /// last time. While wrapping is off with nothing folded (or before the first draw),
     /// rows are just lines.
     fn updateRows(self: *TextView) void {
-        const width: f32 = if (self.wraps_lines and self.wrap_width > 0) self.wrap_width else 0;
+        const width: f32 = if (self.settings.get(wrap_lines) and self.wrap_width > 0) self.wrap_width else 0;
         if (width == 0 and self.folds.items.len == 0) {
             self.rows.wraps = false;
             return;
@@ -1181,15 +1172,15 @@ pub const TextView = struct {
             if (flash.seconds_left <= 0) self.flash = null;
         }
         // Line numbers take a column on the left; rows wrap at the scrollbar (or minimap).
-        self.gutter_width = if (self.shows_line_numbers) self.lineNumberColumnWidth() else 0;
+        self.gutter_width = if (self.settings.get(line_numbers)) self.lineNumberColumnWidth() else 0;
         const right_edge_width = if (self.overlay_width > 0) self.overlay_width else theme.scrollbar_width;
         self.wrap_width = @max(self.font.measureLineWidth("m"), area.x + area.width - right_edge_width - theme.side_padding - self.textLeft(area));
         const content_height = self.contentHeight();
         // Sideways: only without wrapping, as far as the widest row (or the cursor) needs.
         const character_width = self.font.measureLineWidth("m");
         const text_width = self.wrap_width;
-        const cursor_x = if (self.wraps_lines) 0 else self.xOfPosition(self.cursor());
-        const content_width = if (self.wraps_lines) 0 else @max(self.widest_row, cursor_x) + 2 * character_width;
+        const cursor_x = if (self.settings.get(wrap_lines)) 0 else self.xOfPosition(self.cursor());
+        const content_width = if (self.settings.get(wrap_lines)) 0 else @max(self.widest_row, cursor_x) + 2 * character_width;
         self.scrolls_sideways = content_width > text_width;
         const text_region = self.textRegion(area);
 
@@ -1217,7 +1208,7 @@ pub const TextView = struct {
             // Not under the lines pinned along the top, either.
             const sticky_height = @as(f32, @floatFromInt(self.sticky_line_count)) * self.lineHeight();
             self.scroll.keepInView(self.rowTop(row) - self.rowHeight(row) - sticky_height, 3 * self.rowHeight(row) + sticky_height, area.height);
-            if (!self.wraps_lines) self.horizontal_scroll.keepInView(self.xOfPosition(self.cursor()) - 2 * character_width, 4 * character_width, text_width);
+            if (!self.settings.get(wrap_lines)) self.horizontal_scroll.keepInView(self.xOfPosition(self.cursor()) - 2 * character_width, 4 * character_width, text_width);
             self.cursor_moved = false;
         }
         self.scroll.update(scroll_delta_in_points, @max(0, content_height - area.height), seconds_since_last_frame);
@@ -1233,7 +1224,7 @@ pub const TextView = struct {
         const text_left = self.contentLeft(area);
         const cursor_line = self.file.buffer.lineOf(self.cursor());
         // The line numbers stay put; the text scrolls sideways under its own clip.
-        if (self.shows_line_numbers) for (first_row..last_row + 1) |row| {
+        if (self.settings.get(line_numbers)) for (first_row..last_row + 1) |row| {
             if (!self.isFirstRowOfLine(row)) continue;
             self.drawLineNumber(renderer, self.rowRange(row).start, cursor_line, self.textLeft(area), area.y + self.rowTop(row) - offset);
         };
@@ -1256,7 +1247,7 @@ pub const TextView = struct {
         else &.{} else &.{};
         // The indent guides of the rows on screen, worked out before any are drawn.
         var guide_rows_buffer: [max_guide_rows]IndentGuides.RowGuides = undefined;
-        const guides: IndentGuides = if (self.shows_indent_guides) self.indentGuides(first_row, last_row, &guide_rows_buffer) else .{ .first_row = first_row, .rows = &.{} };
+        const guides: IndentGuides = if (self.settings.get(indent_guides)) self.indentGuides(first_row, last_row, &guide_rows_buffer) else .{ .first_row = first_row, .rows = &.{} };
         const space_width = self.font.measureLineWidth(" ");
         for (first_row..last_row + 1) |row| {
             const layout = self.layoutRow(row) catch continue;
@@ -1268,7 +1259,7 @@ pub const TextView = struct {
                 color[3] *= flash.seconds_left / flash_seconds;
                 renderer.drawRect(.{ .x = area.x, .y = row_y, .width = area.width, .height = row_height }, .{ .fill_color = color });
             };
-            if (self.highlights_folded_lines and self.rows.wraps) self.drawFoldedLineTint(renderer, row, area, row_y);
+            if (self.settings.get(highlight_folded_lines) and self.rows.wraps) self.drawFoldedLineTint(renderer, row, area, row_y);
             // With the tree panel open: the node the cursor is in, faintly.
             if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
                 drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.hover_background);
@@ -1282,7 +1273,12 @@ pub const TextView = struct {
             }
             const has_kinds = visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len;
             self.drawRow(renderer, layout, if (has_kinds) visible_kinds[layout.start - kinds_start ..][0..layout.text.len] else null, text_left, row_y);
-            if (self.shows_whitespace) self.drawWhitespace(renderer, layout, region, text_left, row_y, row_height);
+            switch (self.settings.get(whitespace)) {
+                .off => {},
+                .all => self.drawWhitespace(renderer, layout, .{ .start = layout.start, .end = layout.start + layout.text.len }, region, text_left, row_y, row_height),
+                .trailing => self.drawWhitespace(renderer, layout, self.trailingWhitespace(layout.start), region, text_left, row_y, row_height),
+                .selection => if (region) |range| self.drawWhitespace(renderer, layout, range, region, text_left, row_y, row_height),
+            }
             if (self.rows.wraps) self.drawFoldMarker(renderer, row, layout, text_left, row_y);
         }
         renderer.setClip(area);
@@ -1527,13 +1523,15 @@ pub const TextView = struct {
     }
 
     /// whitespace-mode's marks on a row: a dot for each space and an arrow across each
-    /// tab. Brighter inside the region, to show over its background.
-    fn drawWhitespace(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, region: ?Range, text_left: f32, y: f32, row_height: f32) void {
+    /// tab, for those in `only` (the whole row, the line's trailing whitespace, or the
+    /// selection). Brighter inside the region, to show over its background.
+    fn drawWhitespace(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, only: Range, region: ?Range, text_left: f32, y: f32, row_height: f32) void {
         const middle = @round(y + row_height / 2);
         const opacity = self.fadeAt(layout.start);
         for (layout.text, 0..) |character, index| {
             if (character != ' ' and character != '\t') continue;
             const position = layout.start + index;
+            if (position < only.start or position >= only.end) continue;
             const color = fadeTowardsBackground(markColor(region, position), opacity);
             const left = text_left + layout.x_offsets[index];
             const right = text_left + layout.x_offsets[index + 1];
@@ -1544,6 +1542,17 @@ pub const TextView = struct {
                 drawTabArrow(renderer, (left + right) / 2, middle, color);
             }
         }
+    }
+
+    /// Where the whitespace at the end of the line `position` is on starts and ends (all
+    /// of a blank line's).
+    fn trailingWhitespace(self: *TextView, position: usize) Range {
+        const buffer = &self.file.buffer;
+        const line = buffer.lineOf(position);
+        const start = buffer.lineStart(line);
+        const end = buffer.lineEnd(line);
+        const text = buffer.read(start, end) catch return .{ .start = end, .end = end };
+        return .{ .start = start + std.mem.trimEnd(u8, text, " \t\r").len, .end = end };
     }
 
     /// How strongly marks at `position` show: fainter outside focus mode's function.
@@ -2776,6 +2785,27 @@ fn matchesAt(text: []const u8, query: []const u8, position: usize, case_sensitiv
 }
 
 /// The first match starting at or after `from`.
+// ---- Settings (see settings.zig) ----
+
+pub const wrap_lines: Setting(bool) = .{ .name = "wrap-lines", .description = "Wrap long lines onto more rows, to fit the view", .default = true };
+pub const line_numbers: Setting(bool) = .{ .name = "line-numbers", .description = "Line numbers down the left edge", .default = true };
+pub const indent_guides: Setting(bool) = .{ .name = "indent-guides", .description = "A faint line at each indentation step", .default = true };
+pub const highlight_folded_lines: Setting(bool) = .{ .name = "highlight-folded-lines", .description = "Tint folded lines, so you can see at a glance what's folded", .default = false };
+pub const focus_mode: Setting(bool) = .{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .default = false };
+
+pub const WhitespaceMarks = enum { off, all, trailing, selection };
+pub const whitespace: Setting(WhitespaceMarks) = .{
+    .name = "whitespace",
+    .description = "Which spaces and tabs get a faint mark",
+    .default = .off,
+    .choices = .{
+        .off = "No marks",
+        .all = "Every space and tab",
+        .trailing = "Only at the ends of lines",
+        .selection = "Only inside the selection",
+    },
+};
+
 /// Indent guides: one every this many columns (a tab counts as `kit.Font.spaces_per_tab`).
 const indent_columns = 4;
 /// The most rows given guides in one frame, how far a blank line looks for a non-blank
@@ -3086,12 +3116,7 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "font",
         "overlay_width",
         "last_area",
-        "wraps_lines",
-        "shows_line_numbers",
-        "highlights_folded_lines",
-        "shows_indent_guides",
-        "shows_whitespace",
-        "focus_mode",
+        "settings",
         "focus",
         // Worked out again as it's drawn.
         "layout_text",

@@ -11,6 +11,9 @@
 //! and its rows, the box over the view, the bands and clicks all count those.
 
 const std = @import("std");
+const Setting = @import("settings.zig").Setting;
+
+pub const shown_setting: Setting(bool) = .{ .name = "minimap", .description = "A minimap of the file down the right edge", .default = true };
 const kit = @import("kit");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");

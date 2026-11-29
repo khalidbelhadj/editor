@@ -13,6 +13,9 @@ const theme = @import("theme.zig");
 
 /// Whether scrollbars hide until they're needed (for every scrollbar).
 pub var auto_hide = true;
+
+/// The setting `auto_hide` follows (the editor copies it over each frame).
+pub const auto_hide_setting: @import("settings.zig").Setting(bool) = .{ .name = "auto-hide-scroll-bars", .description = "Show scrollbars only while scrolling", .default = true };
 /// How long the last frame took, for fading. The editor sets it each frame.
 pub var seconds_since_last_frame: f32 = 0;
 
