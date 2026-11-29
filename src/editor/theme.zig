@@ -25,6 +25,10 @@ pub const line_number_current = hex(0x9a9a9a);
 pub const graph_node_background = hex(0x1f1f1f);
 pub const graph_node_border = hex(0x333333);
 pub const graph_edge = hex(0x404040);
+/// Calls linked to a graph beside the file (call_links.zig): the circle beside a line
+/// with calls, and, once a call is linked, its circle and the line to its box.
+pub const call_circle = hex(0x555555);
+pub const call_link = hex(0xd9a35b);
 pub const graph_edge_lit = hex(0x8a8a8a);
 /// An arrow to one of a few functions sharing the called name (the index can't tell which).
 pub const graph_edge_uncertain = hex(0x2c2c2c);

@@ -43,6 +43,11 @@ const results_view_module = @import("results_view.zig");
 const ResultsView = results_view_module.ResultsView;
 const Prompt = @import("prompt.zig").Prompt;
 const graph_view_module = @import("graph_view.zig");
+const call_links_module = @import("call_links.zig");
+const CallLink = call_links_module.CallLink;
+const FoundCall = call_links_module.FoundCall;
+const code_index = @import("code_index.zig");
+const ProjectIndex = @import("project_index.zig").ProjectIndex;
 const GraphView = graph_view_module.GraphView;
 const buffer_list = @import("buffer_list.zig");
 const grammars = @import("grammars.zig");
@@ -463,6 +468,26 @@ const DefinitionJump = struct {
 /// How many M-. jumps M-, can go back through.
 const max_definition_jumps = 50;
 
+/// A circle clicked (every call on its line) or a call Cmd-clicked (just the one at
+/// `position`), to open at the end of the frame.
+const CallOpen = struct { pane: *Pane, line: usize, position: ?usize };
+/// A box double-clicked (or RET) in a graph beside a file: its function, to open there.
+const GraphOpen = struct { graph_pane: *Pane, function: usize };
+/// After that: the function's calls, to link once its file's view has been drawn.
+const FunctionCalls = struct {
+    source: *Pane,
+    source_buffer: *OpenBuffer,
+    graph_pane: *Pane,
+    graph_buffer: *OpenBuffer,
+    first_line: usize,
+    last_line: usize,
+    frames_waited: u8 = 0,
+};
+/// The graph pane a file's calls open in.
+const LinkedGraph = struct { pane: *Pane, buffer: *OpenBuffer, is_new: bool };
+/// How many of a function's calls get boxes when it's opened from a graph.
+const max_linked_calls = 24;
+
 pub const Editor = struct {
     allocator: std.mem.Allocator,
     /// For running programs (git).
@@ -513,6 +538,14 @@ pub const Editor = struct {
     /// A Cmd+click in a file, asking for the definition of the name clicked on, once the
     /// frame's drawn (the click has moved the cursor there).
     pending_go_to_definition: bool = false,
+    /// The project's code, indexed in the background, for the circles beside calls.
+    project_index: ProjectIndex,
+    /// Calls joined to their boxes in a graph beside the file (see call_links.zig).
+    call_links: std.ArrayList(CallLink) = .empty,
+    /// Clicks on calls and on linked boxes, acted on at the end of the frame.
+    pending_call_open: ?CallOpen = null,
+    pending_graph_open: ?GraphOpen = null,
+    pending_function_calls: ?FunctionCalls = null,
     /// Where M-. jumped from, most recent last, for M-, to go back to.
     definition_jumps: std.ArrayList(DefinitionJump) = .empty,
     /// Commands run from M-x, most recent first, no repeats: M-x lists these first.
@@ -586,6 +619,7 @@ pub const Editor = struct {
             .home_path = if (c.getenv("HOME")) |home| std.mem.span(home) else "",
             .minibuffer_height_in_points = fonts.code.line_height_in_points,
             .kill_ring = .{ .allocator = allocator },
+            .project_index = ProjectIndex.init(allocator),
         };
         grammars.active = grammar_registry;
         const first_buffer = try editor.createBuffer(view);
@@ -603,6 +637,10 @@ pub const Editor = struct {
             self.allocator.destroy(open_buffer);
         }
         self.buffers.deinit(self.allocator);
+        // After the buffers (graphs let go of the indexes they borrowed), and before the
+        // grammars (a build reads code with one).
+        self.call_links.deinit(self.allocator);
+        self.project_index.deinit();
         // After the buffers: their syntax trees use the grammars.
         if (self.grammar_installation) |installation| installation.finish();
         grammars.active = null;
@@ -1042,6 +1080,235 @@ pub const Editor = struct {
         _ = self.buffers.orderedRemove(index);
         self.buffers.append(self.allocator, shown) catch unreachable; // it had room
         self.showBuffer(0);
+    }
+
+    // ---- Calls opened in a graph beside the file (see call_links.zig) ----
+
+    /// The project's index for a Zig file being shown (asking for it to be built, if it
+    /// isn't): null until it's ready.
+    fn projectIndexFor(self: *Editor, text_view: *TextView) ?*code_index.Index {
+        self.project_index.want(text_view.path());
+        return self.project_index.current();
+    }
+
+    fn isInLayout(self: *const Editor, pane: *const Pane) bool {
+        var list = self.allPanes();
+        defer list.deinit(self.allocator);
+        for (list.items) |each| {
+            if (each == pane) return true;
+        }
+        return false;
+    }
+
+    fn isOpenBuffer(self: *const Editor, open_buffer: *const OpenBuffer) bool {
+        for (self.buffers.items) |each| {
+            if (each == open_buffer) return true;
+        }
+        return false;
+    }
+
+    /// Drops the links whose file or graph has gone (a pane closed, or shows something
+    /// else) or whose box was taken out of the graph. Checked before anything's looked at
+    /// through them: their panes and buffers are pointers.
+    fn pruneCallLinks(self: *Editor) void {
+        if (self.call_links.items.len == 0) return;
+        var list = self.allPanes();
+        defer list.deinit(self.allocator);
+        var index = self.call_links.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!self.isLive(self.call_links.items[index], list.items)) self.dropCallLink(index);
+        }
+    }
+
+    fn isLive(self: *const Editor, link: CallLink, pane_list: []const *Pane) bool {
+        if (std.mem.indexOfScalar(*Pane, pane_list, link.source) == null) return false;
+        if (std.mem.indexOfScalar(*Pane, pane_list, link.graph) == null) return false;
+        if (!self.isOpenBuffer(link.source_buffer) or !self.isOpenBuffer(link.graph_buffer)) return false;
+        if (link.source.shows != link.source_buffer or link.source.text_view == null) return false;
+        if (link.graph.shows != link.graph_buffer or link.graph_buffer.view != .graph) return false;
+        return link.graph_buffer.view.graph.showsFunction(link.function);
+    }
+
+    fn dropCallLink(self: *Editor, index: usize) void {
+        const link = self.call_links.orderedRemove(index);
+        if (self.isOpenBuffer(link.source_buffer) and link.source_buffer.view == .text) link.source_buffer.view.text.buffer.removeMarker(link.anchor);
+    }
+
+    fn dropCallLinksTo(self: *Editor, graph_pane: *const Pane) void {
+        var index = self.call_links.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (self.call_links.items[index].graph == graph_pane) self.dropCallLink(index);
+        }
+    }
+
+    fn drawCallLinks(self: *Editor, renderer: *kit.Renderer, panes_area: kit.Rect) void {
+        if (self.call_links.items.len == 0) return;
+        renderer.setClip(panes_area);
+        defer renderer.setClip(null);
+        for (self.call_links.items) |link| {
+            const text_view = if (link.source.text_view) |*view| view else continue;
+            if (!text_view.hasBeenDrawn()) continue;
+            const from = text_view.rowMiddleY(text_view.file.buffer.markerPosition(link.anchor));
+            const to = link.graph_buffer.view.graph.linkPoint(link.function, self.code_font) orelse continue;
+            call_links_module.drawLink(renderer, text_view.textRightEdge() - call_links_module.circle_inset, from.y, to.x, to.y, from.is_visible and to.is_inside);
+        }
+    }
+
+    /// The call into the project at `position` (on its name), if there is one.
+    fn callAt(index: *code_index.Index, text_view: *TextView, position: usize) ?FoundCall {
+        const file = index.fileAt(text_view.path()) orelse return null;
+        var found: [call_links_module.max_calls_per_line]FoundCall = undefined;
+        for (call_links_module.callsOnLine(index, index.callSitesIn(file), text_view, text_view.file.buffer.lineOf(position), &found)) |call| {
+            if (position >= call.start and position <= call.end) return call;
+        }
+        return null;
+    }
+
+    /// Opens the calls a click was for in the graph beside the file (making one, to the
+    /// right, if there isn't one): a box for each function called, joined to its call.
+    fn openCalls(self: *Editor, request: CallOpen) !void {
+        if (!self.isInLayout(request.pane)) return;
+        const text_view = if (request.pane.text_view) |*view| view else return;
+        const index = self.project_index.current() orelse return self.showMessage("Still reading the project's code", .{});
+        const file = index.fileAt(text_view.path()) orelse return;
+        var found_buffer: [call_links_module.max_calls_per_line]FoundCall = undefined;
+        var chosen: [call_links_module.max_calls_per_line]FoundCall = undefined;
+        var chosen_count: usize = 0;
+        for (call_links_module.callsOnLine(index, index.callSitesIn(file), text_view, request.line, &found_buffer)) |call| {
+            if (request.position) |position| if (position < call.start or position > call.end) continue;
+            chosen[chosen_count] = call;
+            chosen_count += 1;
+        }
+        if (chosen_count == 0) return self.showMessage("Nothing here the project's index can follow", .{});
+        const graph = try self.linkedGraphBeside(request.pane, index);
+        for (chosen[0..chosen_count]) |call| _ = try self.linkCall(request.pane, text_view, index, call, graph, true);
+    }
+
+    /// The graph a file's calls open in: the one they already go to, a linked graph in
+    /// the pane to the right, or a new one in a new pane to the right.
+    fn linkedGraphBeside(self: *Editor, source: *Pane, index: *code_index.Index) !LinkedGraph {
+        for (self.call_links.items) |link| {
+            if (link.source == source) return .{ .pane = link.graph, .buffer = link.graph_buffer, .is_new = false };
+        }
+        if (panes.paneBeside(self.allocator, self.layout, source, .right)) |right| {
+            if (right.shows.view == .graph and right.shows.view.graph.is_linked) return .{ .pane = right, .buffer = right.shows, .is_new = false };
+        }
+        const graph_buffer = try self.createBuffer(.{ .graph = try GraphView.initLinked(self.allocator, index) });
+        self.selectPane(source);
+        try self.splitSelectedPane(.side_by_side);
+        const right = panes.paneBeside(self.allocator, self.layout, source, .right) orelse return error.NoRoomForTheGraph;
+        try right.show(graph_buffer, self.code_font);
+        // The file stays the selected pane, and its buffer the most recent.
+        self.selectPane(right);
+        self.selectPane(source);
+        return .{ .pane = right, .buffer = graph_buffer, .is_new = true };
+    }
+
+    /// Brings the functions `call` leads to into `graph`, each with its top level with
+    /// the call, and joins each to it. Returns how many.
+    fn linkCall(self: *Editor, source: *Pane, text_view: *TextView, index: *code_index.Index, call: FoundCall, graph: LinkedGraph, is_open: bool) !usize {
+        const graph_view = &graph.buffer.view.graph;
+        const graph_index = graph_view.index orelse return 0;
+        // A new pane hasn't been drawn yet, but it's beside the file: its top is the
+        // file's.
+        const area_top = if (graph.is_new) text_view.last_area.y else graph_view.last_area.y;
+        const header_middle = self.code_font.line_height_in_points / 2 + 4;
+        const canvas_y = graph_view.canvasYAt(text_view.rowMiddleY(call.start).y, area_top) - header_middle;
+        var count: usize = 0;
+        for (index.calls.items[call.site.call].targets) |target| {
+            // The graph may be reading an older index than the editor's latest.
+            const function = if (graph_index == index) target else sameFunctionIn(index, target, graph_index) orelse continue;
+            _ = try graph_view.showLinked(function, canvas_y, is_open);
+            count += 1;
+            if (self.hasCallLink(source, call.start, function)) continue;
+            const anchor = try text_view.file.buffer.addMarker(call.start);
+            errdefer text_view.file.buffer.removeMarker(anchor);
+            try self.call_links.append(self.allocator, .{
+                .source = source,
+                .source_buffer = source.shows,
+                .graph = graph.pane,
+                .graph_buffer = graph.buffer,
+                .anchor = anchor,
+                .function = function,
+            });
+        }
+        return count;
+    }
+
+    fn hasCallLink(self: *const Editor, source: *const Pane, position: usize, function: usize) bool {
+        for (self.call_links.items) |link| {
+            if (link.source != source or link.function != function) continue;
+            if (link.source_buffer.view.text.buffer.markerPosition(link.anchor) == position) return true;
+        }
+        return false;
+    }
+
+    fn sameFunctionIn(from: *const code_index.Index, function: usize, to: *const code_index.Index) ?usize {
+        const found = from.functions.items[function];
+        return to.findFunction(from.files.items[found.file].path, from.typeNameOf(function), found.name);
+    }
+
+    /// A box double-clicked in a graph beside a file: its function opens in the file's
+    /// pane (M-, comes back), and the graph starts over with that function's calls.
+    fn openFromGraph(self: *Editor, request: GraphOpen) !void {
+        if (!self.isInLayout(request.graph_pane) or request.graph_pane.shows.view != .graph) return;
+        const graph_buffer = request.graph_pane.shows;
+        const graph_view = &graph_buffer.view.graph;
+        const index = graph_view.index orelse return;
+        const source = for (self.call_links.items) |link| {
+            if (link.graph == request.graph_pane) break link.source;
+        } else panes.paneBeside(self.allocator, self.layout, request.graph_pane, .left) orelse return self.showMessage("No pane on the left to open it in", .{});
+        const function = index.functions.items[request.function];
+        const path = try index.pathOf(self.allocator, request.function);
+        defer self.allocator.free(path);
+        const from_buffer = source.shows;
+        const from_position = if (source.text_view) |*view| view.cursor() else 0;
+        const visible_height = if (source.text_view) |*view| view.visible_height_in_points else self.main_area_height;
+        self.selectPane(source);
+        try self.openPath(path, null);
+        const view = self.mainTextView() orelse return;
+        if (view.visible_height_in_points == 0) view.visible_height_in_points = visible_height;
+        const buffer = &view.file.buffer;
+        const line = @min(function.first_line, buffer.lineCount() - 1);
+        view.goToPosition(buffer.lineStart(line));
+        view.flashLine(line);
+        view.showLineNearTop(line);
+        if (self.definition_jumps.items.len == max_definition_jumps) _ = self.definition_jumps.orderedRemove(0);
+        try self.definition_jumps.append(self.allocator, .{ .from_pane = source, .from_buffer = from_buffer, .from_position = from_position, .to_pane = source, .to_buffer = source.shows });
+        self.dropCallLinksTo(request.graph_pane);
+        graph_view.clearLinked();
+        self.pending_function_calls = .{
+            .source = source,
+            .source_buffer = source.shows,
+            .graph_pane = request.graph_pane,
+            .graph_buffer = graph_buffer,
+            .first_line = function.first_line,
+            .last_line = function.last_line,
+        };
+    }
+
+    /// Links every call in a function (closed boxes, so more fit), once its file's view
+    /// has been drawn where it now is. False until then.
+    fn linkFunctionCalls(self: *Editor, request: FunctionCalls) !bool {
+        if (!self.isInLayout(request.source) or !self.isInLayout(request.graph_pane)) return true;
+        if (request.source.shows != request.source_buffer or request.graph_pane.shows != request.graph_buffer) return true;
+        const text_view = if (request.source.text_view) |*view| view else return true;
+        if (!text_view.hasBeenDrawn()) return false;
+        // Again, now its rows are known (wrapping lines changes them on the first draw).
+        text_view.showLineNearTop(request.first_line);
+        const index = self.project_index.current() orelse return true;
+        const file = index.fileAt(text_view.path()) orelse return true;
+        const sites = index.callSitesIn(file);
+        const graph: LinkedGraph = .{ .pane = request.graph_pane, .buffer = request.graph_buffer, .is_new = false };
+        var found: [call_links_module.max_calls_per_line]FoundCall = undefined;
+        var count: usize = 0;
+        var line = request.first_line;
+        while (line <= request.last_line and count < max_linked_calls) : (line += 1) {
+            for (call_links_module.callsOnLine(index, sites, text_view, line, &found)) |call| count += try self.linkCall(request.source, text_view, index, call, graph, false);
+        }
+        return true;
     }
 
     // ---- Go to definition (see definitions.zig) ----
@@ -1794,6 +2061,8 @@ pub const Editor = struct {
         defer dividers.deinit(self.allocator);
         panes.place(self.layout, panes_area, &placed, &dividers, self.allocator) catch {};
         const mouse = app.mouse;
+        _ = self.project_index.poll();
+        self.pruneCallLinks();
 
         // The line between two panes can be dragged to resize them. While it's under the
         // mouse or being dragged, it has the mouse, not the panes.
@@ -1852,6 +2121,8 @@ pub const Editor = struct {
             renderer.drawRect(divider.rect, .{ .fill_color = if (is_active) theme.pane_divider_active else theme.pane_divider });
         }
         if (pane_with_mouse == null and active_divider == null) app.setPointer(.arrow);
+        // Over the panes and the line between them: from calls to their boxes.
+        self.drawCallLinks(renderer, panes_area);
 
         // Drawn after the main view, so they cover anything scrolled behind them.
         self.drawTitleBar(renderer, window_width, title_bar_height, app.title_bar_buttons_right_edge_in_points);
@@ -1884,6 +2155,20 @@ pub const Editor = struct {
         if (self.pending_go_to_definition) {
             self.pending_go_to_definition = false;
             self.runCommand(&commands.go_to_definition, null);
+        }
+        if (self.pending_call_open) |request| {
+            self.pending_call_open = null;
+            self.openCalls(request) catch |err| self.showError(err);
+        }
+        if (self.pending_graph_open) |request| {
+            self.pending_graph_open = null;
+            self.afterClick();
+            self.openFromGraph(request) catch |err| self.showError(err);
+        }
+        if (self.pending_function_calls) |*request| {
+            const is_done = self.linkFunctionCalls(request.*) catch true;
+            request.frames_waited += 1;
+            if (is_done or request.frames_waited > 10) self.pending_function_calls = null;
         }
     }
 
@@ -1923,11 +2208,45 @@ pub const Editor = struct {
             const text_scroll = if (over_panel) 0 else scroll_delta;
             const text_scroll_x = if (over_panel) 0 else scroll_delta_x;
             const look: CursorLook = if (!is_selected or self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused);
+            // In a Zig project, lines making calls into it have a circle at the right
+            // edge: clicking one opens what they call in a graph beside the file (and
+            // isn't a click in the text).
+            const index = if (text_view.file.language == .zig) self.projectIndexFor(text_view) else null;
+            var text_mouse = mouse;
+            if (index) |code| if (mouse.left_button_was_pressed) {
+                var circles_buffer: [call_links_module.max_circles]call_links_module.Circle = undefined;
+                const circles = call_links_module.circlesFor(code, text_view, self.call_links.items, pane, &circles_buffer);
+                if (call_links_module.circleAt(circles, text_view, mouse)) |hit| {
+                    self.pending_call_open = .{ .pane = pane, .line = circles[hit].line, .position = null };
+                    text_mouse.left_button_was_pressed = false;
+                    text_mouse.left_button_is_down = false;
+                }
+            };
             renderer.setClip(text_area);
-            const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, mouse, look);
+            const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, text_mouse, look);
             renderer.setClip(null);
+            if (index) |code| {
+                var circles_buffer: [call_links_module.max_circles]call_links_module.Circle = undefined;
+                const circles = call_links_module.circlesFor(code, text_view, self.call_links.items, pane, &circles_buffer);
+                renderer.setClip(text_area);
+                call_links_module.drawCircles(renderer, circles, text_view, call_links_module.circleAt(circles, text_view, mouse));
+                // Cmd over a call underlines it: Cmd-click opens it beside.
+                if (mouse.command_held and text_view.wantsTextPointer(mouse, text_area)) {
+                    if (callAt(code, text_view, text_view.positionUnderMouse(mouse, text_area))) |call| call_links_module.drawUnderline(renderer, text_view, call);
+                }
+                renderer.setClip(null);
+            }
             if (clicked) self.afterClick();
-            if (clicked and mouse.command_held and mouse.click_count <= 1) self.pending_go_to_definition = true;
+            if (clicked and mouse.command_held and mouse.click_count <= 1) {
+                // Cmd-click on a call into the project: it opens beside, joined to the
+                // call. On anything else: go to the definition.
+                const call = if (index) |code| callAt(code, text_view, text_view.cursor()) else null;
+                if (call) |found| {
+                    self.pending_call_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(found.start), .position = found.start };
+                } else {
+                    self.pending_go_to_definition = true;
+                }
+            }
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
                 minimap.draw(renderer, minimap_area, &column, pane.minimap.isDragging());
@@ -1959,6 +2278,7 @@ pub const Editor = struct {
             .graph => |*graph_view| {
                 const pointer = graph_view.draw(renderer, self.code_font, self.title_font, area, scroll_delta_x, scroll_delta, seconds, mouse);
                 if (owns_pointer) app.setPointer(pointer);
+                if (graph_view.takeOpenRequest()) |function| self.pending_graph_open = .{ .graph_pane = pane, .function = function };
             },
             .directory => |*dired| {
                 const outcome = dired.draw(renderer, self.code_font, self.code_bold_font, area, self.home_path, scroll_delta, seconds, mouse, now_in_seconds);
@@ -2126,6 +2446,12 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "pending_open_from_results",
         "pending_open_from_dired",
         "pending_go_to_definition",
+        "pending_call_open",
+        "pending_graph_open",
+        "pending_function_calls",
+        // Built again in the background; links point at panes and buffers by address.
+        "project_index",
+        "call_links",
         // Points at panes and buffers by address, which a new session doesn't have.
         "definition_jumps",
         "minibuffer",

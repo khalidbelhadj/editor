@@ -65,6 +65,9 @@ pub const TextView = struct {
     /// How wide an overlay over the right edge is (the minimap), which takes the
     /// scrollbar's place and its clicks. 0: none, so the scrollbar shows.
     overlay_width: f32 = 0,
+    /// Where it was last drawn (zero until it has been): for working out where its text
+    /// is on screen between draws (the lines from calls to a graph beside it).
+    last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
     /// Long lines wrap onto more rows, to fit the view's width (Emacs's visual-line-mode).
     /// Like `overlay_width`, set by the editor before each draw.
     wraps_lines: bool = false,
@@ -999,6 +1002,66 @@ pub const TextView = struct {
         return position;
     }
 
+    // ---- Where text is on screen, as last drawn (for things drawn over it) ----
+
+    /// Whether it's been drawn yet (so the functions below mean something).
+    pub fn hasBeenDrawn(self: *const TextView) bool {
+        return self.last_area.width > 0;
+    }
+
+    /// The first and last lines with a row on screen.
+    pub fn visibleLines(self: *TextView) struct { first: usize, last: usize } {
+        const offset = self.scroll.offset_in_points;
+        const first_row = self.rowAt(offset);
+        const last_row = self.rowAt(offset + self.last_area.height);
+        const buffer = &self.file.buffer;
+        return .{ .first = buffer.lineOf(self.rowRange(first_row).start), .last = buffer.lineOf(self.rowRange(last_row).start) };
+    }
+
+    /// The middle of the row `position` is drawn on, top to bottom, kept between the
+    /// lines pinned along the top and the bottom edge (with whether it had to be: it's
+    /// scrolled away, or folded out of sight).
+    pub fn rowMiddleY(self: *TextView, position: usize) struct { y: f32, is_visible: bool } {
+        const area = self.last_area;
+        const line_height = self.lineHeight();
+        const row = self.rowOfPosition(position);
+        const buffer = &self.file.buffer;
+        const is_folded_away = buffer.lineOf(self.rowRange(row).start) != buffer.lineOf(position);
+        const y = area.y + self.rowTop(row) - self.scroll.offset_in_points + line_height / 2;
+        const top = area.y + @as(f32, @floatFromInt(self.sticky_line_count)) * line_height + line_height / 2;
+        const bottom = area.y + area.height - line_height / 2;
+        const clamped = std.math.clamp(y, top, @max(top, bottom));
+        return .{ .y = clamped, .is_visible = clamped == y and !is_folded_away };
+    }
+
+    /// How far across the screen `position` is drawn (scrolled sideways, it can be off
+    /// the left edge).
+    pub fn screenXOf(self: *TextView, position: usize) f32 {
+        return self.contentLeft(self.last_area) + self.xOfPosition(position);
+    }
+
+    /// The right edge of the text, left of the scrollbar or minimap.
+    pub fn textRightEdge(self: *const TextView) f32 {
+        const right_edge_width = if (self.overlay_width > 0) self.overlay_width else theme.scrollbar_width;
+        return self.last_area.x + self.last_area.width - right_edge_width;
+    }
+
+    /// Jumps the view straight to where it's gliding (so what's drawn next is where
+    /// things will stay).
+    pub fn finishScrolling(self: *TextView) void {
+        self.scroll.offset_in_points = self.scroll.target_offset_in_points;
+    }
+
+    /// Scrolls straight (no glide) to show `line` near the top, with a couple of lines
+    /// above it, so what follows it is in view.
+    pub fn showLineNearTop(self: *TextView, line: usize) void {
+        const row = self.rowOfPosition(self.file.buffer.lineStart(line));
+        const top = @max(0, self.rowTop(row) - 3 * self.lineHeight() - theme.top_padding);
+        const bottom_most = @max(0, self.contentHeight() - self.visible_height_in_points);
+        self.scroll.target_offset_in_points = @min(top, bottom_most);
+        self.finishScrolling();
+    }
+
     fn moveRows(self: *TextView, row_delta: isize) void {
         const row: isize = @intCast(self.rowOfPosition(self.cursor()));
         const last_row: isize = @intCast(self.rowCount() - 1);
@@ -1099,6 +1162,7 @@ pub const TextView = struct {
         const section = kit.profiler.section("text");
         defer section.end();
         self.visible_height_in_points = area.height;
+        self.last_area = area;
         if (self.flash) |*flash| {
             flash.seconds_left -= seconds_since_last_frame;
             if (flash.seconds_left <= 0) self.flash = null;
@@ -1329,7 +1393,7 @@ pub const TextView = struct {
     /// The text position under the mouse: find the row from the height, then the character
     /// in that row from the row's layout. Outside the text, it clamps to the nearest row
     /// and the row's ends.
-    fn positionUnderMouse(self: *TextView, mouse: kit.Mouse, area: kit.Rect) usize {
+    pub fn positionUnderMouse(self: *TextView, mouse: kit.Mouse, area: kit.Rect) usize {
         const row = self.rowAt(mouse.y_in_points - area.y + self.scroll.offset_in_points);
         return self.positionAtX(row, mouse.x_in_points - self.contentLeft(area));
     }
@@ -2065,6 +2129,7 @@ pub const commands = struct {
         const text_view = view(context) orelse return;
         if (!text_view.file.buffer.is_modified) return context.editor.showMessage("(No changes need to be saved)", .{});
         try text_view.file.buffer.save();
+        context.editor.project_index.fileSaved(text_view.path());
         var path_buffer: [1024]u8 = undefined;
         const shown_path = directory.formatPathForDisplay(&path_buffer, text_view.path(), context.editor.home_path, false);
         context.editor.showMessage("Wrote {s}", .{shown_path});
@@ -2628,6 +2693,7 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "file",
         "font",
         "overlay_width",
+        "last_area",
         "wraps_lines",
         "shows_line_numbers",
         "highlights_folded_lines",

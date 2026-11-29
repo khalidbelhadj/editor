@@ -102,6 +102,14 @@ pub const Call = struct {
     resolution: Resolution,
 };
 
+/// A call on a line of a file, that leads to a function in the project: the call (in
+/// `calls`) and the function it's in.
+pub const CallSite = struct {
+    line: usize,
+    call: usize,
+    function: usize,
+};
+
 pub const Stats = struct {
     files: usize = 0,
     functions: usize = 0,
@@ -127,6 +135,13 @@ pub const Index = struct {
     stats: Stats = .{},
     /// While building: each function's node (its tree lives until the build's done).
     function_nodes: std.ArrayList(c.TSNode) = .empty,
+    /// How many hold it: whoever built it, plus each graph that's borrowed it (`hold`).
+    /// The last to `release` it frees it, so a graph's boxes (slices of its files) stay
+    /// good after the editor has moved on to a newer index.
+    holders: usize = 1,
+    /// Each file's calls by line, worked out the first time they're asked for (see
+    /// `callSitesIn`). Only used on the main thread, once the index is built.
+    call_sites: std.AutoHashMapUnmanaged(usize, []const CallSite) = .empty,
 
     /// Reads and indexes every .zig file under `root` (skipping what git ignores).
     pub fn build(allocator: std.mem.Allocator, root: []const u8, grammar: *const grammars.Grammar) !*Index {
@@ -187,6 +202,75 @@ pub const Index = struct {
     pub fn destroy(self: *Index, allocator: std.mem.Allocator) void {
         self.arena.deinit();
         allocator.destroy(self);
+    }
+
+    /// Another holder: it isn't freed until they `release` it too.
+    pub fn hold(self: *Index) *Index {
+        self.holders += 1;
+        return self;
+    }
+
+    /// Lets go of it; the last holder to let go frees it.
+    pub fn release(self: *Index, allocator: std.mem.Allocator) void {
+        self.holders -= 1;
+        if (self.holders == 0) self.destroy(allocator);
+    }
+
+    /// The file at `full_path` (an absolute path), if it's one of the project's.
+    pub fn fileAt(self: *const Index, full_path: []const u8) ?usize {
+        if (!std.mem.startsWith(u8, full_path, self.root) or full_path.len <= self.root.len + 1 or full_path[self.root.len] != '/') return null;
+        const relative = full_path[self.root.len + 1 ..];
+        for (self.files.items, 0..) |file, index| {
+            if (std.mem.eql(u8, file.path, relative)) return index;
+        }
+        return null;
+    }
+
+    /// The calls in a file that lead somewhere in the project, in line order (several
+    /// can share a line). Worked out once per file, into the index's own memory.
+    pub fn callSitesIn(self: *Index, file: usize) []const CallSite {
+        if (self.call_sites.get(file)) |sites| return sites;
+        const memory = self.arena.allocator();
+        var sites: std.ArrayList(CallSite) = .empty;
+        for (self.functions.items, 0..) |function, function_index| {
+            if (function.file != file) continue;
+            for (self.callsOf(function_index), function.first_call..) |call, call_index| {
+                if (call.targets.len == 0) continue;
+                sites.append(memory, .{ .line = call.line, .call = call_index, .function = function_index }) catch return &.{};
+            }
+        }
+        std.mem.sort(CallSite, sites.items, {}, struct {
+            fn byLine(_: void, left: CallSite, right: CallSite) bool {
+                return left.line < right.line or (left.line == right.line and left.call < right.call);
+            }
+        }.byLine);
+        self.call_sites.put(memory, file, sites.items) catch return &.{};
+        return sites.items;
+    }
+
+    /// The call sites on one line, out of a file's (`callSitesIn`).
+    pub fn callSitesOnLine(sites: []const CallSite, line: usize) []const CallSite {
+        var first: usize = 0;
+        var last: usize = sites.len;
+        while (first < last) {
+            const middle = (first + last) / 2;
+            if (sites[middle].line < line) first = middle + 1 else last = middle;
+        }
+        var end = first;
+        while (end < sites.len and sites[end].line == line) end += 1;
+        return sites[first..end];
+    }
+
+    /// The name a call ends with, as it's written: "self.file.buffer.replace" is
+    /// "replace". It's what's looked for on the line, and what's underlined.
+    pub fn calledName(call: Call) []const u8 {
+        const dot = std.mem.lastIndexOfScalar(u8, call.text, '.') orelse return call.text;
+        return call.text[dot + 1 ..];
+    }
+
+    /// The full path of a function's file.
+    pub fn pathOf(self: *const Index, allocator: std.mem.Allocator, function: usize) ![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.root, self.files.items[self.functions.items[function].file].path });
     }
 
     pub fn callsOf(self: *const Index, function: usize) []const Call {
@@ -869,6 +953,23 @@ test "indexing this project resolves its calls" {
     try std.testing.expectEqualStrings("replace", index.functions.items[replace].name);
     try std.testing.expect(index.findFunction("src/editor/buffer.zig", null, "adjustForEdit") != null);
     try std.testing.expect(index.findFunction("src/editor/buffer.zig", null, "replace") == null);
+
+    // A file's calls by line (the circles beside calls): Buffer.replace's call to
+    // self.text.insert is on its line, found by the name it calls.
+    const buffer_file = index.fileAt("./src/editor/buffer.zig").?;
+    try std.testing.expect(index.fileAt("./src/editor/nothing.zig") == null);
+    const sites = index.callSitesIn(buffer_file);
+    try std.testing.expect(sites.len > 10);
+    for (sites[1..], sites[0 .. sites.len - 1]) |site, before| try std.testing.expect(site.line >= before.line);
+    try std.testing.expectEqual(sites.ptr, index.callSitesIn(buffer_file).ptr); // worked out once
+    const insert_call = for (index.callsOf(replace)) |call| {
+        if (std.mem.eql(u8, call.text, "self.text.insert")) break call;
+    } else return error.CallNotFound;
+    try std.testing.expectEqualStrings("insert", Index.calledName(insert_call));
+    const on_line = Index.callSitesOnLine(sites, insert_call.line);
+    try std.testing.expect(on_line.len >= 1);
+    for (on_line) |site| try std.testing.expectEqual(insert_call.line, site.line);
+    try std.testing.expectEqual(@as(usize, 0), Index.callSitesOnLine(sites, 0).len);
 
     // Who calls a function: commands.insert calls Buffer.replace, in file order.
     const callers = try index.callersOf(allocator, replace);

@@ -669,6 +669,15 @@ pub const GraphView = struct {
     pending_tray_placement: ?usize = null,
     /// What was drawn into last frame: + puts things in the middle of it.
     last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 },
+    /// Beside a file, showing the functions its calls lead to (see `initLinked`): boxes
+    /// come in level with the call they're for, and double-clicking one (or RET) asks
+    /// the editor to open it in the file's pane.
+    is_linked: bool = false,
+    /// Boxes for calls, waiting to be moved clear of the others once they're sized.
+    pending_link_placements: std.ArrayList(usize) = .empty,
+    /// A box double-clicked (or RET) in a linked graph: its function, for the editor to
+    /// open. Taken by `takeOpenRequest`.
+    open_request: ?usize = null,
 
     /// Where to start a project's graph: the function at a line of a file, if there's one.
     pub const StartAt = struct { path: []const u8, line: usize };
@@ -685,6 +694,104 @@ pub const GraphView = struct {
         self.nodes.items[0].is_root = true;
         self.nodes.items[0].is_visible = true;
         return self;
+    }
+
+    /// A graph beside a file, for following its calls: it starts empty, sharing `index`
+    /// (it holds it until it's closed), and boxes come in as `showLinked` asks.
+    pub fn initLinked(allocator: std.mem.Allocator, index: *code_index.Index) !GraphView {
+        return .{
+            .allocator = allocator,
+            .directory_path = try allocator.dupe(u8, index.root),
+            .index = index.hold(),
+            .is_linked = true,
+            .has_placed_view = true,
+            .pan_x = -view_margin,
+            .is_laid_out = true,
+        };
+    }
+
+    /// Brings `function_id` (one of the graph's index's functions) in as an open box,
+    /// with its top level with `canvas_y` (it's moved down clear of the others once
+    /// it's sized), or just selects its box if it's already there. Returns its box.
+    pub fn showLinked(self: *GraphView, function_id: usize, canvas_y: f32, is_open: bool) !usize {
+        const node_index = try self.nodeForFunction(function_id);
+        const node = &self.nodes.items[node_index];
+        if (node.is_visible) return node_index;
+        node.is_visible = true;
+        node.is_root = true;
+        node.is_open = is_open;
+        node.x = 0;
+        node.y = @round(canvas_y);
+        try self.addCallsOf(node_index);
+        try self.pending_link_placements.append(self.allocator, node_index);
+        self.is_laid_out = false;
+        return node_index;
+    }
+
+    /// Takes every box out (the graph starts over, for another function's calls).
+    pub fn clearLinked(self: *GraphView) void {
+        for (self.nodes.items) |*node| {
+            node.is_visible = false;
+            node.is_root = false;
+            node.is_selected = false;
+        }
+        for (self.edges.items) |*edge| edge.is_followed = false;
+        self.pending_link_placements.clearRetainingCapacity();
+        self.popover = null;
+        self.popover_pending = null;
+        if (self.caller_ring) |*ring| ring.deinit(self.allocator);
+        self.caller_ring = null;
+        self.press = null;
+        self.pan_x = -view_margin;
+        self.pan_y = 0;
+        self.pan_goal = null;
+        self.is_laid_out = false;
+    }
+
+    /// Where the canvas point at height `screen_y` is, for a graph drawn with its top at
+    /// `area_top`.
+    pub fn canvasYAt(self: *const GraphView, screen_y: f32, area_top: f32) f32 {
+        return self.pan_y + (screen_y - area_top) / self.zoom;
+    }
+
+    /// Whether `function_id`'s box is in the graph.
+    pub fn showsFunction(self: *const GraphView, function_id: usize) bool {
+        const node = self.node_of_function.get(function_id) orelse return false;
+        return self.nodes.items[node].is_visible;
+    }
+
+    /// Where a line from outside the graph meets `function_id`'s box, on screen as it was
+    /// last drawn: the middle of its header's left edge, kept inside the graph (with
+    /// whether it had to be). Null if the box isn't in the graph.
+    pub fn linkPoint(self: *const GraphView, function_id: usize, code_font: *const kit.Font) ?struct { x: f32, y: f32, is_inside: bool } {
+        const node_index = self.node_of_function.get(function_id) orelse return null;
+        const node = &self.nodes.items[node_index];
+        if (!node.is_visible) return null;
+        const view = View.of(self, self.last_area);
+        const x = view.x(node.x);
+        const y = view.y(node.y + headerHeight(code_font) / 2);
+        const area = self.last_area;
+        const clamped_x = std.math.clamp(x, area.x, area.x + area.width);
+        const clamped_y = std.math.clamp(y, area.y, area.y + area.height);
+        return .{ .x = clamped_x, .y = clamped_y, .is_inside = clamped_x == x and clamped_y == y };
+    }
+
+    /// The function a box was double-clicked for (or RET), once.
+    pub fn takeOpenRequest(self: *GraphView) ?usize {
+        defer self.open_request = null;
+        return self.open_request;
+    }
+
+    /// RET in a linked graph: open the selected box's function beside it.
+    pub fn requestOpenSelected(self: *GraphView) bool {
+        if (!self.is_linked) return false;
+        for (self.nodes.items) |node| {
+            if (node.is_visible and node.is_selected) {
+                self.open_request = node.function_id;
+                return node.function_id != null;
+            }
+        }
+        return false;
     }
 
     /// How much of the project's code the graph knows (null for the sample).
@@ -848,7 +955,9 @@ pub const GraphView = struct {
         });
         const node = self.nodes.items.len - 1;
         self.nodes.items[node].function_id = function_id;
-        if (index.containers.items[function.container].parent != null) self.nodes.items[node].container = function.container;
+        // Beside a file, boxes stay level with their calls, so methods don't gather
+        // in their struct's tray.
+        if (!self.is_linked and index.containers.items[function.container].parent != null) self.nodes.items[node].container = function.container;
         try self.node_of_function.put(self.allocator, function_id, node);
         return node;
     }
@@ -918,7 +1027,8 @@ pub const GraphView = struct {
         self.waypoints.deinit(self.allocator);
         self.node_of_function.deinit(self.allocator);
         // After the boxes: their code points into the index's files.
-        if (self.index) |index| index.destroy(self.allocator);
+        if (self.index) |index| index.release(self.allocator);
+        self.pending_link_placements.deinit(self.allocator);
         self.allocator.free(self.directory_path);
     }
 
@@ -1801,6 +1911,20 @@ pub const GraphView = struct {
             const top = if (node.container) |container| node.y - tray_padding - self.trayTopHeight(code_font, container) else node.y;
             self.pan_goal = .{ node.x + node.width / 2 - area.width / 2 / self.zoom, top - 40 / self.zoom };
         };
+        // Boxes for calls, now they're sized: moved down clear of the others, staying
+        // as near their call as they can.
+        if (self.is_laid_out and self.pending_link_placements.items.len > 0) {
+            // In the order they came (their calls' order): each fits round the boxes
+            // already placed, not the ones still waiting, so they stay in that order.
+            for (self.pending_link_placements.items) |node_index| self.nodes.items[node_index].is_visible = false;
+            for (self.pending_link_placements.items) |node_index| {
+                const node = &self.nodes.items[node_index];
+                node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(node_index))) * line_height, line_height);
+                node.y = @round(self.firstClearY(.{ .x = node.x, .y = node.y, .width = node.width, .height = node.height }, null));
+                node.is_visible = true;
+            }
+            self.pending_link_placements.clearRetainingCapacity();
+        }
         self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_x, scroll_delta_y, mouse);
         if (!self.is_laid_out) return .arrow; // a box opened or closed: drawn next frame
         if (self.pan_goal) |goal| {
@@ -2290,6 +2414,12 @@ pub const GraphView = struct {
             return;
         };
         const node = &self.nodes.items[index];
+        // Beside a file, a double-click on a box opens its function there.
+        if (self.is_linked and mouse.click_count == 2 and !mouse.shift_held) {
+            self.open_request = node.function_id;
+            self.press = null;
+            return;
+        }
         if (mouse.shift_held) {
             node.is_selected = !node.is_selected;
         } else if (!node.is_selected) {
@@ -3438,9 +3568,14 @@ fn drawArrow(renderer: *kit.Renderer, view: View, start_x: f32, start_y: f32, to
 /// cubic Bézier, drawn as short straight pieces. Going backwards (right to left), it loops
 /// out further, so it still leaves and arrives the right way.
 fn drawCurve(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: kit.Color) void {
+    drawCurveOfThickness(renderer, start_x, start_y, end_x, end_y, edge_thickness, color);
+}
+
+/// `drawCurve`, as thick as asked (the lines from a file to a graph beside it).
+pub fn drawCurveOfThickness(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, thickness: f32, color: kit.Color) void {
     const zone = kit.profiler.zone(@src());
     defer zone.end();
-    if (start_y == end_y and end_x >= start_x) return renderer.drawLine(start_x, start_y, end_x, end_y, edge_thickness, color);
+    if (start_y == end_y and end_x >= start_x) return renderer.drawLine(start_x, start_y, end_x, end_y, thickness, color);
     const pull = @max(@abs(end_x - start_x) / 2, 20);
     const start = [2]f32{ start_x, start_y };
     const end = [2]f32{ end_x, end_y };
@@ -3454,7 +3589,7 @@ fn drawCurve(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, en
     for (1..segments + 1) |segment| {
         const t = @as(f32, @floatFromInt(segment)) / @as(f32, @floatFromInt(segments));
         const point = cubicBezier(start, control_1, control_2, end, t);
-        renderer.drawLine(previous[0], previous[1], point[0], point[1], edge_thickness, color);
+        renderer.drawLine(previous[0], previous[1], point[0], point[1], thickness, color);
         previous = point;
     }
 }
@@ -3493,6 +3628,12 @@ pub const commands = struct {
     pub const remove_selected = Command{ .name = "graph-remove-selected", .description = "Take the selected boxes out of the graph", .run = removeSelected_ };
     pub const arrange = Command{ .name = "graph-arrange", .description = "Lay the boxes out in columns again", .run = arrange_ };
     pub const back = Command{ .name = "graph-back", .description = "Go back to the buffer you came from", .run = goBack };
+    pub const open_function = Command{ .name = "graph-open-function", .description = "Beside a file: open the selected box's function in the file's pane", .run = openFunction };
+
+    fn openFunction(context: *Context) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        if (!graph.requestOpenSelected()) context.editor.showMessage("Select a box first (this works in a graph opened from a call)", .{});
+    }
     pub const layout_grid = Command{ .name = "graph-layout-grid", .description = "Put the selected boxes (or all of them) in a grid", .run = layoutGrid };
     pub const layout_force = Command{ .name = "graph-layout-force", .description = "Lay the selected boxes (or all of them) out in layers left to right, each level with what it's linked to", .run = layoutForce };
     pub const layout_hierarchy = Command{ .name = "graph-layout-hierarchy", .description = "Put the selected boxes (or all of them) in columns by call depth", .run = layoutHierarchy };
@@ -3553,10 +3694,11 @@ pub const keymap = [_]command.Binding{
     bind("DEL", &commands.remove_selected),
     bind("<delete>", &commands.remove_selected),
     bind("q", &commands.back),
+    bind("RET", &commands.open_function),
 };
 
 /// The Zig project `start` is in: the nearest directory at or above it with a build.zig.
-fn findProjectRoot(start: []const u8) ?[]const u8 {
+pub fn findProjectRoot(start: []const u8) ?[]const u8 {
     var candidate = start;
     while (true) {
         var path_buffer: [1024]u8 = undefined;
@@ -3770,6 +3912,11 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "pending_placement",
         "pending_tray_placement",
         "last_area",
+        // A graph beside a file comes back as an ordinary graph (the file's calls it
+        // was for aren't kept).
+        "is_linked",
+        "pending_link_placements",
+        "open_request",
     });
     session.expectEveryFieldDecided(Node, &.{ "function_id", "is_open", "is_visible", "is_root", "custom_width", "custom_line_count", "x", "y", "code_scroll", "code_scroll_x" }, &.{
         // From the function, in the index.
