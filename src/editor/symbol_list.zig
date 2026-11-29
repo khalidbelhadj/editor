@@ -1,7 +1,8 @@
-//! A minibuffer source listing the project's functions and types (from the code index),
-//! for adding one to the graph (+ in the graph view). Each row says what it is, then its
-//! name and (for a function) the rest of its signature, in their syntax colours. Typing
-//! fuzzy-filters by name.
+//! A minibuffer source listing functions and types, to go to one or add it to a graph.
+//! The project's come from its code index: C-x p i goes to one, + in the graph view adds
+//! one. A file's come from its syntax tree (any language with a definitions query): M-g i
+//! goes to one. Each row says what it is, then its name and (for a function) the rest of
+//! its signature, in their syntax colours. Typing fuzzy-filters by name.
 //!
 //!   method     Editor.goToDefinition(self: *Editor) !void          editor.zig:1043
 //!   struct     TextView                                             text_view.zig:28
@@ -15,14 +16,27 @@ const Minibuffer = minibuffer.Minibuffer;
 const code_index = @import("code_index.zig");
 const syntax = @import("syntax.zig");
 const highlightText = @import("syntax_tree.zig").highlightText;
+const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
+const Buffer = @import("buffer.zig").Buffer;
 const theme = @import("theme.zig");
 const colorFor = @import("text_view.zig").colorFor;
+const definitions = @import("definitions.zig");
 
 /// What a row adds to the graph.
 pub const Target = union(enum) {
     function: usize,
     container: usize,
 };
+
+/// Where a symbol is: its file, line (from 0), and where its name starts on the line.
+pub const Location = struct {
+    path: []const u8,
+    line: usize,
+    column: usize,
+};
+
+/// What Return does with the symbol picked.
+pub const Purpose = enum { go_to, add_to_graph };
 
 pub const Entry = struct {
     /// What it is: "function", "method", "struct", "enum", ...
@@ -36,6 +50,7 @@ pub const Entry = struct {
     /// Where it is: "editor.zig:1043".
     detail: []const u8,
     target: Target,
+    location: Location,
 };
 
 /// The widest kind ("function"), plus a gap: the names start after it.
@@ -44,8 +59,26 @@ pub const kind_columns = 11;
 pub const SymbolList = struct {
     arena: std.heap.ArenaAllocator,
     entries: []const Entry,
+    purpose: Purpose = .add_to_graph,
+    /// The index the names point into, held while the list is open.
+    index: ?*code_index.Index = null,
+    /// The prompt: "Find symbol in kit: ".
+    label: []const u8 = "Add to graph: ",
+    /// The entry to start on (the one the cursor's in), if any.
+    preferred: ?usize = null,
 
-    pub fn init(allocator: std.mem.Allocator, index: *const code_index.Index) !SymbolList {
+    /// The project's functions and types.
+    pub fn init(allocator: std.mem.Allocator, index: *code_index.Index, purpose: Purpose) !SymbolList {
+        var self = try initFromIndex(allocator, index);
+        self.index = index.hold();
+        self.purpose = purpose;
+        if (purpose == .go_to) {
+            self.label = try std.fmt.allocPrint(self.arena.allocator(), "Find symbol in {s}: ", .{baseName(index.root)});
+        }
+        return self;
+    }
+
+    fn initFromIndex(allocator: std.mem.Allocator, index: *const code_index.Index) !SymbolList {
         var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const memory = arena.allocator();
@@ -65,6 +98,7 @@ pub const SymbolList = struct {
                 .tail_kinds = null,
                 .detail = try std.fmt.allocPrint(memory, "{s}:{d}", .{ baseName(file.path), container.line + 1 }),
                 .target = .{ .container = container_id },
+                .location = try locationIn(memory, index, file, container.line, container.name),
             });
             try tail_starts.append(memory, 0);
         }
@@ -93,6 +127,7 @@ pub const SymbolList = struct {
                 .tail_kinds = null,
                 .detail = try std.fmt.allocPrint(memory, "{s}:{d}", .{ baseName(file.path), function.first_line + 1 }),
                 .target = .{ .function = function_id },
+                .location = try locationIn(memory, index, file, function.first_line, function.name),
             });
         }
         if (highlightText(memory, .zig, snippet.items)) |all| {
@@ -103,8 +138,85 @@ pub const SymbolList = struct {
         return .{ .arena = arena, .entries = entries.items };
     }
 
+    /// The definitions in a file shown in `text_view`: its functions, types and
+    /// constants (not its locals, fields or imports), in the file's order, starting on
+    /// the one the cursor's in. Empty without a grammar that can find them.
+    pub fn initForFile(allocator: std.mem.Allocator, tree: *SyntaxTree, buffer: *Buffer, path: []const u8, cursor: usize) !SymbolList {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const memory = arena.allocator();
+        tree.update(buffer);
+        const root = tree.root() orelse return .{ .arena = arena, .entries = &.{}, .purpose = .go_to, .label = "Find symbol: " };
+        const text = buffer.contiguousText();
+        const found = try definitions.collect(memory, tree.grammar, text, root);
+        var entries: std.ArrayList(Entry) = .empty;
+        var preferred: ?usize = null;
+        var preferred_size: usize = std.math.maxInt(usize);
+        const owned_path = try memory.dupe(u8, path);
+        for (found) |definition| {
+            if (definition.is_local or definition.import != null) continue;
+            const kind: []const u8 = switch (definition.kind) {
+                .function => if (definition.container != null) "method" else "function",
+                .type => "type",
+                .variable, .constant => if (isTypeValue(text[@min(definition.name_start + definition.name.len, text.len)..definition.end])) "type" else "constant",
+                .macro => "macro",
+                .namespace => "namespace",
+                else => continue,
+            };
+            const line = buffer.lineOf(definition.name_start);
+            const line_start = buffer.lineStart(line);
+            const line_end = buffer.lineEnd(line);
+            // The line's colours (none if they couldn't be worked out).
+            const highlighted = tree.highlight(buffer, line_start, line_end);
+            const line_kinds: ?[]const syntax.TokenKind = if (highlighted.len == line_end - line_start) try memory.dupe(syntax.TokenKind, highlighted) else null;
+            const name_offset = definition.name_start - line_start;
+            // "Editor.draw" for a method: its type's name, then its own.
+            const owner = if (definition.container) |container| if (std.mem.eql(u8, container, definition.name)) null else container else null;
+            const qualified_name = if (owner) |name_of_owner| try std.fmt.allocPrint(memory, "{s}.{s}", .{ name_of_owner, definition.name }) else try memory.dupe(u8, definition.name);
+            const own_name_start = if (owner) |name_of_owner| name_of_owner.len + 1 else 0;
+            const name_kinds = try memory.alloc(syntax.TokenKind, qualified_name.len);
+            const plain_kind: syntax.TokenKind = switch (definition.kind) {
+                .function => .function_name,
+                .type => .type,
+                else => .plain,
+            };
+            for (name_kinds, 0..) |*each, at| {
+                if (at + 1 < own_name_start) {
+                    each.* = .type;
+                } else if (at + 1 == own_name_start) {
+                    each.* = .plain;
+                } else {
+                    const in_line = name_offset + at - own_name_start;
+                    each.* = if (line_kinds) |all| (if (in_line < all.len) all[in_line] else plain_kind) else plain_kind;
+                }
+            }
+            // A function's signature: the rest of its line, less what opens its body.
+            const line_text = text[line_start..line_end];
+            const tail_start = @min(name_offset + definition.name.len, line_text.len);
+            const tail = if (definition.kind == .function) std.mem.trimEnd(u8, line_text[tail_start..], " \t\r{:") else "";
+            try entries.append(memory, .{
+                .kind = kind,
+                .name = qualified_name,
+                .name_kinds = name_kinds,
+                .tail = try memory.dupe(u8, tail),
+                .tail_kinds = if (line_kinds) |all| all[tail_start..][0..tail.len] else null,
+                .detail = try std.fmt.allocPrint(memory, "{d}", .{line + 1}),
+                .target = .{ .function = 0 },
+                .location = .{ .path = owned_path, .line = line, .column = name_offset },
+            });
+            // The innermost one around the cursor.
+            if (definition.start <= cursor and cursor <= definition.end and definition.end - definition.start < preferred_size) {
+                preferred = entries.items.len - 1;
+                preferred_size = definition.end - definition.start;
+            }
+        }
+        return .{ .arena = arena, .entries = entries.items, .purpose = .go_to, .label = "Find symbol: ", .preferred = preferred };
+    }
+
     pub fn deinit(self: *SymbolList) void {
+        const allocator = self.arena.child_allocator;
         self.arena.deinit();
+        if (self.index) |index| index.release(allocator);
     }
 
     pub fn count(self: *const SymbolList) usize {
@@ -127,7 +239,10 @@ pub const SymbolList = struct {
 
     pub fn accept(self: *const SymbolList, list: *const Minibuffer) minibuffer.Action {
         const index = list.selectedIndex() orelse return .no_match;
-        return .{ .add_to_graph = self.entries[index].target };
+        return switch (self.purpose) {
+            .add_to_graph => .{ .add_to_graph = self.entries[index].target },
+            .go_to => .{ .go_to_symbol = self.entries[index].location },
+        };
     }
 
     /// One row: its kind (faint), its name in its colours with what's typed marked, the
@@ -178,6 +293,38 @@ fn lineText(file: code_index.File, line: usize) []const u8 {
     const start = file.line_starts[line];
     const end = if (line + 1 < file.line_starts.len) file.line_starts[line + 1] - 1 else file.text.len;
     return file.text[start..@max(start, end)];
+}
+
+/// Whether what a constant is set to is a type: Zig's `= struct {`, `= enum(u8) {`, ...
+fn isTypeValue(after_name: []const u8) bool {
+    var rest = std.mem.trimStart(u8, after_name, " \t");
+    if (!std.mem.startsWith(u8, rest, "=")) return false;
+    rest = std.mem.trimStart(u8, rest[1..], " \t");
+    for ([_][]const u8{ "packed ", "extern " }) |prefix| {
+        if (std.mem.startsWith(u8, rest, prefix)) rest = rest[prefix.len..];
+    }
+    for ([_][]const u8{ "struct", "enum", "union", "opaque", "error{", "error {" }) |keyword| {
+        if (std.mem.startsWith(u8, rest, keyword)) return true;
+    }
+    return false;
+}
+
+test "a constant set to a struct, enum or union is a type" {
+    try std.testing.expect(isTypeValue(" = struct {"));
+    try std.testing.expect(isTypeValue(" = packed struct(u8) {"));
+    try std.testing.expect(isTypeValue(" = union(enum) {"));
+    try std.testing.expect(!isTypeValue(" = 11;"));
+    try std.testing.expect(!isTypeValue(": usize = 0;"));
+}
+
+/// Where a symbol of the index is: its file's full path, its line, and its name's place
+/// on the line (or the line's start, if the name isn't on it).
+fn locationIn(memory: std.mem.Allocator, index: *const code_index.Index, file: code_index.File, line: usize, name_text: []const u8) !Location {
+    return .{
+        .path = try std.fmt.allocPrint(memory, "{s}/{s}", .{ index.root, file.path }),
+        .line = line,
+        .column = std.mem.indexOf(u8, lineText(file, line), name_text) orelse 0,
+    };
 }
 
 fn baseName(path: []const u8) []const u8 {

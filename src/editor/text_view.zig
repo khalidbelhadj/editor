@@ -2135,7 +2135,7 @@ pub const commands = struct {
         const text_view = view(context) orelse return;
         if (!text_view.file.buffer.is_modified) return context.editor.showMessage("(No changes need to be saved)", .{});
         try text_view.file.buffer.save();
-        context.editor.project_index.fileSaved(text_view.path());
+        context.editor.projects.fileSaved(text_view.path());
         var path_buffer: [1024]u8 = undefined;
         const shown_path = directory.formatPathForDisplay(&path_buffer, text_view.path(), context.editor.home_path, false);
         context.editor.showMessage("Wrote {s}", .{shown_path});

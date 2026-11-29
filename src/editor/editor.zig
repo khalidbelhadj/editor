@@ -42,12 +42,18 @@ const CommitView = commit_view_module.CommitView;
 const results_view_module = @import("results_view.zig");
 const ResultsView = results_view_module.ResultsView;
 const Prompt = @import("prompt.zig").Prompt;
+const FileList = @import("file_list.zig").FileList;
 const graph_view_module = @import("graph_view.zig");
 const call_links_module = @import("call_links.zig");
 const CallLink = call_links_module.CallLink;
 const FoundCall = call_links_module.FoundCall;
 const code_index = @import("code_index.zig");
-const ProjectIndex = @import("project_index.zig").ProjectIndex;
+const project_module = @import("project.zig");
+const Project = project_module.Project;
+const Projects = project_module.Projects;
+const project_list = @import("project_list.zig");
+const ProjectList = project_list.ProjectList;
+const SymbolList = @import("symbol_list.zig").SymbolList;
 const GraphView = graph_view_module.GraphView;
 const buffer_list = @import("buffer_list.zig");
 const grammars = @import("grammars.zig");
@@ -68,6 +74,10 @@ const Pane = panes.Pane;
 pub const commands = struct {
     pub const find_file = Command{ .name = "find-file", .description = "Open a file or directory", .run = findFile };
     pub const find_file_in_directory = Command{ .name = "find-file-in-directory", .description = "Pick a directory, then fuzzy-find any file under it", .run = findFileInDirectory };
+    pub const project_find_file = Command{ .name = "project-find-file", .description = "Fuzzy-find any file in the project", .run = projectFindFile };
+    pub const switch_project = Command{ .name = "project-switch-project", .description = "Pick a project, then find a file in it", .run = switchProject };
+    pub const project_find_symbol = Command{ .name = "project-find-symbol", .description = "Go to a function or type anywhere in the project", .run = projectFindSymbol };
+    pub const find_symbol = Command{ .name = "find-symbol", .description = "Go to a function or type in this file", .run = findSymbol };
     pub const keyboard_quit = Command{ .name = "keyboard-quit", .description = "Cancel what's in progress", .run = keyboardQuit };
     pub const quit = Command{ .name = "save-buffers-kill-terminal", .description = "Quit the editor", .run = quit_ };
     pub const install_grammar = Command{ .name = "install-grammar", .description = "Download and build a language's tree-sitter grammar", .run = installGrammar_ };
@@ -189,13 +199,50 @@ pub const commands = struct {
         editor.closeBuffer(editor.shownIndex());
     }
 
-    /// C-x p s: asks what to search for, in the project around the current directory
-    /// (the nearest folder with .git, like C-x p f).
+    /// C-x p s: asks what to search for, in the project you're in (or, outside any,
+    /// the one you pick).
     fn projectSearch(context: *Context) !void {
+        try context.editor.workInProject(.search);
+    }
+
+    /// C-x p f: every file in the project you're in (or, outside any, the one you pick).
+    fn projectFindFile(context: *Context) !void {
+        try context.editor.workInProject(.find_file);
+    }
+
+    /// C-x p i: the project's functions and types, to go to one.
+    fn projectFindSymbol(context: *Context) !void {
+        try context.editor.workInProject(.find_symbol);
+    }
+
+    /// C-x p p: pick a project, then a file in it.
+    fn switchProject(context: *Context) !void {
         const editor = context.editor;
         if (editor.minibuffer != null) return;
-        const directory_to_search = files_under.suggestSearchDirectory(editor.currentDirectory());
-        try editor.openMinibuffer(.{ .prompt = try Prompt.initProjectSearch(editor.allocator, directory_to_search, editor.home_path) });
+        if (editor.projects.list.items.len == 0) return editor.showMessage("No projects yet: open a file in one", .{});
+        try editor.openMinibuffer(.{ .project_list = try ProjectList.init(editor.allocator, editor.projects.list.items, editor.home_path, .find_file) });
+    }
+
+    /// M-g i: this file's functions and types, to go to one, starting on the one the
+    /// cursor's in.
+    fn findSymbol(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        const text_view = editor.focusedTextView() orelse return;
+        const file = text_view.file;
+        const tree = if (file.syntax_tree) |*tree| tree else {
+            const name = grammars.grammarNameFor(file.language) orelse return editor.showMessage("Can't find symbols in this file", .{});
+            return editor.showMessage("No {s} grammar installed: M-x install-grammar", .{name});
+        };
+        if (tree.grammar.definitions == null) return editor.showMessage("Can't find symbols in {s} files", .{file.language.displayName() orelse "these"});
+        var list = try SymbolList.initForFile(editor.allocator, tree, &file.buffer, text_view.path(), text_view.cursor());
+        if (list.count() == 0) {
+            list.deinit();
+            return editor.showMessage("No functions or types in this file", .{});
+        }
+        const preferred = list.preferred;
+        try editor.openMinibuffer(.{ .symbol_list = list });
+        if (preferred) |entry| if (editor.minibuffer) |*open| open.selectEntry(entry);
     }
 
     fn nextResult(context: *Context) !void {
@@ -325,7 +372,10 @@ pub const commands = struct {
 
 pub const global_keymap = [_]command.Binding{
     bind("C-x C-f", &commands.find_file),
-    bind("C-x p f", &commands.find_file_in_directory),
+    bind("C-x p f", &commands.project_find_file),
+    bind("C-x p p", &commands.switch_project),
+    bind("C-x p i", &commands.project_find_symbol),
+    bind("M-g i", &commands.find_symbol),
     bind("C-x g", &commands.git_status),
     bind("C-x b", &commands.switch_to_buffer),
     bind("C-x k", &commands.kill_buffer),
@@ -554,8 +604,11 @@ pub const Editor = struct {
     /// A Cmd+click in a file, asking for the definition of the name clicked on, once the
     /// frame's drawn (the click has moved the cursor there).
     pending_go_to_definition: bool = false,
-    /// The project's code, indexed in the background, for the circles beside calls.
-    project_index: ProjectIndex,
+    /// The projects you work in, each with its code indexed in the background (for the
+    /// dots beside calls, and C-x p i).
+    projects: Projects,
+    /// C-x p i in a project whose index is still being built: the list opens when it's done.
+    pending_project_symbols: ?*Project = null,
     /// Calls joined to their boxes in a graph beside the file (see call_links.zig).
     call_links: std.ArrayList(CallLink) = .empty,
     /// Clicks on calls and on linked boxes, acted on at the end of the frame.
@@ -644,7 +697,7 @@ pub const Editor = struct {
             .home_path = if (c.getenv("HOME")) |home| std.mem.span(home) else "",
             .minibuffer_height_in_points = fonts.code.line_height_in_points,
             .kill_ring = .{ .allocator = allocator },
-            .project_index = ProjectIndex.init(allocator),
+            .projects = Projects.init(allocator, home_path),
         };
         grammars.active = grammar_registry;
         const first_buffer = try editor.createBuffer(view);
@@ -666,7 +719,7 @@ pub const Editor = struct {
         // grammars (a build reads code with one).
         self.call_links.deinit(self.allocator);
         self.closeCallPreview();
-        self.project_index.deinit();
+        self.projects.deinit();
         // After the buffers: their syntax trees use the grammars.
         if (self.grammar_installation) |installation| installation.finish();
         grammars.active = null;
@@ -1075,6 +1128,8 @@ pub const Editor = struct {
     /// Shows a file or directory: its buffer if it's open, otherwise a new one. `path`
     /// may point into a buffer: a new one is opened before anything else changes.
     pub fn openPath(self: *Editor, path: []const u8, name_to_select: ?[]const u8) !void {
+        // Its project is the one used last now.
+        if (self.projects.forPath(if (directory.isDirectory(path)) path else directory.parentPath(path))) |project| self.projects.use(project);
         if (directory.isDirectory(path)) {
             if (self.showExisting(path, isDirectoryAt)) {
                 if (name_to_select) |name| self.shownView().directory.selectName(name);
@@ -1113,8 +1168,7 @@ pub const Editor = struct {
     /// The project's index for a Zig file being shown (asking for it to be built, if it
     /// isn't): null until it's ready.
     fn projectIndexFor(self: *Editor, text_view: *TextView) ?*code_index.Index {
-        self.project_index.want(text_view.path());
-        return self.project_index.current();
+        return self.projects.indexFor(text_view.path());
     }
 
     fn isInLayout(self: *const Editor, pane: *const Pane) bool {
@@ -1193,7 +1247,7 @@ pub const Editor = struct {
 
     /// Which of its line's dots a call has (its place among the line's calls).
     fn slotOfCall(self: *Editor, text_view: *TextView, line: usize, position: usize) usize {
-        const index = self.project_index.current() orelse return 0;
+        const index = self.projectIndexFor(text_view) orelse return 0;
         const file = index.fileAt(text_view.path()) orelse return 0;
         var found: [call_links_module.max_calls_per_line]FoundCall = undefined;
         for (call_links_module.callsOnLine(index, index.callSitesIn(file), text_view, line, &found), 0..) |call, slot| {
@@ -1265,7 +1319,7 @@ pub const Editor = struct {
     fn openCalls(self: *Editor, request: CallOpen) !void {
         if (!self.isInLayout(request.pane)) return;
         const text_view = if (request.pane.text_view) |*view| view else return;
-        const index = self.project_index.current() orelse return self.showMessage("Still reading the project's code", .{});
+        const index = self.projectIndexFor(text_view) orelse return self.showMessage("Still reading the project's code", .{});
         const file = index.fileAt(text_view.path()) orelse return;
         var found_buffer: [call_links_module.max_calls_per_line]FoundCall = undefined;
         var chosen: [call_links_module.max_calls_per_line]FoundCall = undefined;
@@ -1400,7 +1454,7 @@ pub const Editor = struct {
         if (!text_view.hasBeenDrawn()) return false;
         // Again, now its rows are known (wrapping lines changes them on the first draw).
         text_view.showLineNearTop(request.first_line);
-        const index = self.project_index.current() orelse return true;
+        const index = self.projectIndexFor(text_view) orelse return true;
         const file = index.fileAt(text_view.path()) orelse return true;
         const sites = index.callSitesIn(file);
         const graph: LinkedGraph = .{ .pane = request.graph_pane, .buffer = request.graph_buffer, .is_new = false };
@@ -1456,6 +1510,71 @@ pub const Editor = struct {
             .found => |location| try self.jumpToDefinition(location.path, location.position),
             .several => |locations| try self.openMinibuffer(.{ .definition_list = try DefinitionList.init(self.allocator, nameAtCursor(text_view), locations, project_root) }),
         }
+    }
+
+    // ---- Projects (see project.zig) ----
+
+    /// C-x p f, s or i: in the project you're in; outside any, asks which (the one used
+    /// last first). With no projects yet, C-x p f and s fall back to a directory.
+    pub fn workInProject(self: *Editor, then: project_list.Then) !void {
+        if (self.minibuffer != null) return;
+        if (self.projects.forPath(self.currentDirectory())) |project| return self.startInProject(project, then);
+        if (self.projects.list.items.len > 0) {
+            return self.openMinibuffer(.{ .project_list = try ProjectList.init(self.allocator, self.projects.list.items, self.home_path, then) });
+        }
+        switch (then) {
+            .find_file => try self.openMinibuffer(.{ .file_browser = try FileBrowser.init(self.allocator, self.currentDirectory(), .pick_directory) }),
+            .search => try self.openMinibuffer(.{ .prompt = try Prompt.initProjectSearch(self.allocator, self.currentDirectory(), self.home_path, null) }),
+            .find_symbol => self.showMessage("Not in a project", .{}),
+        }
+    }
+
+    /// Carries on in `project`: its files, a search of it, or its symbols. In the
+    /// minibuffer if it's open (after picking the project), so it doesn't slide.
+    pub fn startInProject(self: *Editor, project: *Project, then: project_list.Then) !void {
+        self.projects.use(project);
+        const source: minibuffer_module.Source = switch (then) {
+            .find_file => .{ .file_list = try FileList.init(self.allocator, project.root) },
+            .search => .{ .prompt = try Prompt.initProjectSearch(self.allocator, project.root, self.home_path, project.name()) },
+            .find_symbol => source: {
+                project.index.want();
+                const index = project.index.current() orelse {
+                    if (self.minibuffer != null) self.closeMinibuffer();
+                    if (!project.index.isBuilding()) return self.showMessage("Can't read {s}'s code: only Zig projects, with the Zig grammar installed", .{project.name()});
+                    self.pending_project_symbols = project;
+                    return self.showMessage("Reading {s}'s code...", .{project.name()});
+                };
+                if (index.functions.items.len == 0) {
+                    if (self.minibuffer != null) self.closeMinibuffer();
+                    return self.showMessage("No Zig functions or types in {s}", .{project.name()});
+                }
+                break :source .{ .symbol_list = try SymbolList.init(self.allocator, index, .go_to) };
+            },
+        };
+        if (self.minibuffer != null) try self.replaceMinibuffer(source) else try self.openMinibuffer(source);
+    }
+
+    /// Goes to a symbol picked from M-g i or C-x p i: its name on `line` (from 0), in
+    /// this pane. M-, comes back.
+    pub fn goToSymbol(self: *Editor, path: []const u8, line: usize, column: usize) !void {
+        const from_view = self.focusedTextView();
+        const from_buffer = self.selected.shows;
+        const from_position = if (from_view) |view| view.cursor() else 0;
+        if (from_view == null or !std.mem.eql(u8, path, from_view.?.path())) try self.openPath(path, null);
+        const view = self.mainTextView() orelse return;
+        const buffer = &view.file.buffer;
+        const target_line = @min(line, buffer.lineCount() -| 1);
+        view.goToPosition(@min(buffer.lineStart(target_line) + column, buffer.lineEnd(target_line)));
+        view.flashLine(target_line);
+        if (from_view == null) return;
+        if (self.definition_jumps.items.len == max_definition_jumps) _ = self.definition_jumps.orderedRemove(0);
+        try self.definition_jumps.append(self.allocator, .{
+            .from_pane = self.selected,
+            .from_buffer = from_buffer,
+            .from_position = from_position,
+            .to_pane = self.selected,
+            .to_buffer = self.selected.shows,
+        });
     }
 
     /// The word at the cursor, for the list's prompt.
@@ -2163,7 +2282,10 @@ pub const Editor = struct {
         defer dividers.deinit(self.allocator);
         panes.place(self.layout, panes_area, &placed, &dividers, self.allocator) catch {};
         const mouse = app.mouse;
-        _ = self.project_index.poll();
+        if (self.projects.poll()) |project| if (self.pending_project_symbols == project) {
+            self.pending_project_symbols = null;
+            if (self.minibuffer == null) self.startInProject(project, .find_symbol) catch |err| self.showError(err);
+        };
         self.pruneCallLinks();
         // The quiet lines, behind the panes' text (with last frame's hover).
         self.drawCallLinks(renderer, panes_area, .quiet);
@@ -2581,7 +2703,8 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "minimap_areas",
         "minimap_area_count",
         // Built again in the background; links point at panes and buffers by address.
-        "project_index",
+        "projects",
+        "pending_project_symbols",
         "call_links",
         // Points at panes and buffers by address, which a new session doesn't have.
         "definition_jumps",

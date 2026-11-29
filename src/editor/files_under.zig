@@ -23,9 +23,14 @@ const build_file_names = [_][]const u8{
 /// or above `path` that contains .git; failing that, the nearest with a build file; failing
 /// that, `path` itself. The result is always `path` or a prefix of it.
 pub fn suggestSearchDirectory(path: []const u8) []const u8 {
+    return projectRootFor(path) orelse path;
+}
+
+/// The project `path` is in: the nearest folder at or above it that contains .git;
+/// failing that, the nearest with a build file. Null if there's neither.
+pub fn projectRootFor(path: []const u8) ?[]const u8 {
     if (nearestFolderContaining(path, &.{".git"})) |folder| return folder;
-    if (nearestFolderContaining(path, &build_file_names)) |folder| return folder;
-    return path;
+    return nearestFolderContaining(path, &build_file_names);
 }
 
 fn nearestFolderContaining(path: []const u8, marker_names: []const []const u8) ?[]const u8 {

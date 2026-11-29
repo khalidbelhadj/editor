@@ -3690,7 +3690,7 @@ pub const commands = struct {
         const editor = context.editor;
         const graph = editor.focusedGraph() orelse return;
         const index = graph.index orelse return editor.showMessage("This graph isn't of a Zig project", .{});
-        try editor.openMinibuffer(.{ .symbol_list = try symbol_list.SymbolList.init(editor.allocator, index) });
+        try editor.openMinibuffer(.{ .symbol_list = try symbol_list.SymbolList.init(editor.allocator, index, .add_to_graph) });
     }
 
     fn toggleAll(context: *Context) !void {

@@ -13,8 +13,9 @@
 //!   - `BufferList` (buffer_list.zig): the open buffers, for C-x b.
 //!   - `DefinitionList` (definition_list.zig): where a name might be defined, for M-.
 //!     when it can't tell which.
-//!   - `SymbolList` (symbol_list.zig): the project's functions and types, to add one to
-//!     the graph (+ in the graph view).
+//!   - `SymbolList` (symbol_list.zig): functions and types, of a file or the project, to
+//!     go to one (M-g i, C-x p i) or add it to the graph (+ in the graph view).
+//!   - `ProjectList` (project_list.zig): the projects, to pick one to work in (C-x p p).
 //!
 //! Later sources: open buffers (C-x b).
 
@@ -37,7 +38,10 @@ const BufferList = @import("buffer_list.zig").BufferList;
 const DefinitionList = @import("definition_list.zig").DefinitionList;
 const symbol_list_module = @import("symbol_list.zig");
 const SymbolList = symbol_list_module.SymbolList;
+const project_list_module = @import("project_list.zig");
+const ProjectList = project_list_module.ProjectList;
 const pattern_module = @import("pattern.zig");
+const Project = @import("project.zig").Project;
 const code_line = @import("code_line.zig");
 const command = @import("command.zig");
 const Command = command.Command;
@@ -63,6 +67,7 @@ pub const Source = union(enum) {
     buffer_list: BufferList,
     definition_list: DefinitionList,
     symbol_list: SymbolList,
+    project_list: ProjectList,
 
     pub fn deinit(self: *Source) void {
         switch (self.*) {
@@ -81,6 +86,7 @@ pub const Source = union(enum) {
             .buffer_list => |*list| list.count(),
             .definition_list => |*list| list.count(),
             .symbol_list => |*list| list.count(),
+            .project_list => |*list| list.count(),
         };
     }
 
@@ -95,6 +101,7 @@ pub const Source = union(enum) {
             .buffer_list => |*list| list.name(index),
             .definition_list => |*list| list.name(index),
             .symbol_list => |*list| list.name(index),
+            .project_list => |*list| list.name(index),
         };
     }
 
@@ -103,7 +110,7 @@ pub const Source = union(enum) {
         return switch (self.*) {
             .file_browser => |*browser| browser.listing.entries[index],
             .file_list => |*list| list.listing.entries[index],
-            .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list => null,
+            .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list => null,
         };
     }
 };
@@ -134,6 +141,10 @@ pub const Action = union(enum) {
     go_to_definition: struct { path: []const u8, position: usize },
     /// Add a function or type to the graph being shown.
     add_to_graph: symbol_list_module.Target,
+    /// Go to a function or type (M-g i, C-x p i). The path points into the minibuffer.
+    go_to_symbol: symbol_list_module.Location,
+    /// Work in this project (C-x p p, or C-x p f, s or i from outside any project).
+    pick_project: struct { project: *Project, then: project_list_module.Then },
 };
 
 pub const Minibuffer = struct {
@@ -223,7 +234,7 @@ pub const Minibuffer = struct {
     pub fn promptIsSelectable(self: *const Minibuffer) bool {
         return switch (self.source) {
             .file_browser => |*browser| browser.inputNamesSomething(self.input()),
-            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list => false,
+            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list => false,
         };
     }
 
@@ -234,7 +245,7 @@ pub const Minibuffer = struct {
     pub fn typeCharacter(self: *Minibuffer, character: u8, home_path: []const u8) !void {
         const handled = switch (self.source) {
             .file_browser => |*browser| try browser.handleCharacter(self, character, home_path),
-            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list => false,
+            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list => false,
         };
         if (handled or self.input_length == max_input_length) return;
         try self.input_view.insertAtCursor(&.{character});
@@ -247,7 +258,7 @@ pub const Minibuffer = struct {
         if (self.input_length > 0) return false;
         switch (self.source) {
             .file_browser => |*browser| try browser.goUpDirectory(self),
-            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list => {},
+            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list => {},
         }
         return true;
     }
@@ -257,7 +268,7 @@ pub const Minibuffer = struct {
         switch (self.source) {
             .file_browser => |*browser| try browser.complete(self),
             .file_list, .command_list => if (self.selectedIndex()) |index| try self.setInput(self.source.name(index)),
-            .prompt, .line_search, .buffer_list, .definition_list, .symbol_list => {},
+            .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list => {},
         }
     }
 
@@ -272,6 +283,7 @@ pub const Minibuffer = struct {
             .buffer_list => |*list| list.accept(self),
             .definition_list => |*list| list.accept(self),
             .symbol_list => |*list| list.accept(self),
+            .project_list => |*list| list.accept(self),
         };
     }
 
@@ -306,6 +318,7 @@ pub const Minibuffer = struct {
                 .buffer_list => |*list| list.score(entry_index, self.input()),
                 .definition_list => |*list| list.score(entry_index, self.input()),
                 .symbol_list => |*list| list.score(entry_index, self.input()),
+                .project_list => |*list| list.score(entry_index, self.input()),
             };
             if (score) |value| try scored.append(self.allocator, .{ .entry_index = entry_index, .score = value });
         }
@@ -354,6 +367,12 @@ pub const Minibuffer = struct {
         } else if (self.promptIsSelectable()) {
             self.selected_match = null;
         }
+    }
+
+    /// Selects the candidate at `entry_index` in the source, if it's in the list.
+    pub fn selectEntry(self: *Minibuffer, entry_index: usize) void {
+        const match_index = std.mem.indexOfScalar(usize, self.matching_entry_indices.items, entry_index) orelse return;
+        self.selectMatch(match_index);
     }
 
     /// Selects a candidate and scrolls the list just enough to show it.
@@ -414,7 +433,8 @@ pub const Minibuffer = struct {
             .line_search => |*search| search.label(),
             .buffer_list => "Switch to buffer: ",
             .definition_list => |*list| list.promptLabel(&label_buffer),
-            .symbol_list => "Add to graph: ",
+            .symbol_list => |*list| list.label,
+            .project_list => |*list| list.then.label(),
         };
         const label_x = if (self.showsCandidates()) left + 8 * character_width else left;
         renderer.drawText(font, label, label_x, area.y, theme.prompt);
@@ -423,7 +443,7 @@ pub const Minibuffer = struct {
         var path_buffer: [1024]u8 = undefined;
         const full_path_text = switch (self.source) {
             .file_browser => |*browser| directory.formatPathForDisplay(&path_buffer, browser.directory_path, home_path, true),
-            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list => "",
+            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list => "",
         };
         const path_x = label_x + font.measureLineWidth(label);
         // The path gets what's left after what you've typed (plus some room to keep typing),
@@ -532,6 +552,7 @@ pub const Minibuffer = struct {
                 .command_list => CommandList.markMatches(name, self.input(), &matched),
                 .buffer_list => BufferList.markMatches(name, self.input(), &matched),
                 .definition_list => DefinitionList.markMatches(name, self.input(), &matched),
+                .project_list => ProjectList.markMatches(name, self.input(), &matched),
                 .prompt, .line_search, .symbol_list => unreachable, // drawn above
             }
             // In C-x b, buffers that aren't files are fainter, so the files stand out.
@@ -554,6 +575,11 @@ pub const Minibuffer = struct {
                 .prompt, .line_search, .symbol_list => unreachable,
                 .buffer_list => |*list| {
                     // Where it is, shortened to fit (folders abbreviated first).
+                    var detail_buffer: [1024]u8 = undefined;
+                    const room = @max(0, area.x + area.width - theme.side_padding - details_x);
+                    renderer.drawText(font, kit.fitPath(&detail_buffer, list.entries[index].detail, font, room), details_x, row_y, theme.annotation);
+                },
+                .project_list => |*list| {
                     var detail_buffer: [1024]u8 = undefined;
                     const room = @max(0, area.x + area.width - theme.side_padding - details_x);
                     renderer.drawText(font, kit.fitPath(&detail_buffer, list.entries[index].detail, font, room), details_x, row_y, theme.annotation);
@@ -604,6 +630,7 @@ pub const Minibuffer = struct {
                 .line_search => {},
                 .buffer_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len),
                 .definition_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len),
+                .project_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len),
                 .symbol_list => |*list| {
                     length = list.columns(index);
                     longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len);
@@ -615,7 +642,7 @@ pub const Minibuffer = struct {
         const details_columns: usize = switch (self.source) {
             .file_browser, .file_list => 40, // permissions, size, and how long ago
             .command_list => 30, // the start of the description, at least
-            .buffer_list, .definition_list, .symbol_list => @min(longest_detail_length, 40), // where it is (shortened beyond that)
+            .buffer_list, .definition_list, .symbol_list, .project_list => @min(longest_detail_length, 40), // where it is (shortened beyond that)
             .prompt, .line_search => 0,
         };
         const most_name_columns = @max(min_name_column_count, available_columns -| details_columns);
@@ -784,6 +811,15 @@ pub const commands = struct {
                 editor.closeMinibuffer();
                 if (editor.focusedGraph()) |graph| graph.addSymbol(target) catch |err| editor.showMessage("Couldn't add it: {s}", .{@errorName(err)});
             },
+            .go_to_symbol => |location| {
+                // Copied: closing frees the list.
+                var path_buffer: [4096]u8 = undefined;
+                const path = path_buffer[0..@min(location.path.len, path_buffer.len)];
+                @memcpy(path, location.path[0..path.len]);
+                editor.closeMinibuffer();
+                try editor.goToSymbol(path, location.line, location.column);
+            },
+            .pick_project => |picked| try editor.startInProject(picked.project, picked.then),
             .go_to_definition => |chosen| {
                 // Copied: closing frees the list. Closed first, so the jump starts from the
                 // file M-. was pressed in.

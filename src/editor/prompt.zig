@@ -18,12 +18,16 @@ pub const Prompt = struct {
 
     pub const Question = enum { goto_line, project_search, install_grammar };
 
-    /// C-x p s's question: what to search `directory` for.
-    pub fn initProjectSearch(allocator: std.mem.Allocator, directory: []const u8, home_path: []const u8) !Prompt {
+    /// C-x p s's question: what to search `directory` for. It's called by its project's
+    /// name, if it has one ("Search kit: "), otherwise by its path.
+    pub fn initProjectSearch(allocator: std.mem.Allocator, directory: []const u8, home_path: []const u8, project_name: ?[]const u8) !Prompt {
         var self: Prompt = .{ .question = .project_search, .allocator = allocator, .directory = try allocator.dupe(u8, directory) };
         var path_buffer: [512]u8 = undefined;
         const shown_path = directory_module.formatPathForDisplay(&path_buffer, directory, home_path, true);
-        const label_text = std.fmt.bufPrint(&self.label_buffer, "Search in {s}: ", .{shown_path}) catch "Search: ";
+        const label_text = if (project_name) |name|
+            std.fmt.bufPrint(&self.label_buffer, "Search {s}: ", .{name}) catch "Search: "
+        else
+            std.fmt.bufPrint(&self.label_buffer, "Search in {s}: ", .{shown_path}) catch "Search: ";
         if (label_text.ptr != &self.label_buffer) {
             @memcpy(self.label_buffer[0..label_text.len], label_text);
         }
