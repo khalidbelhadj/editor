@@ -94,7 +94,7 @@ pub const commands = struct {
     pub const auto_hide_scroll_bars_mode = Command{ .name = "auto-hide-scroll-bars-mode", .description = "Show scrollbars only while scrolling, or always", .run = toggleAutoHideScrollBars };
     pub const focus_mode = Command{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .run = toggleFocusMode };
     pub const indent_guides_mode = Command{ .name = "indent-guides-mode", .description = "Show or hide lines marking each indentation step", .run = toggleIndentGuides };
-    pub const whitespace_mode = Command{ .name = "whitespace-mode", .description = "Show spaces, tabs and line ends as faint marks", .run = toggleWhitespace };
+    pub const whitespace_mode = Command{ .name = "whitespace-mode", .description = "Show spaces and tabs as faint marks", .run = toggleWhitespace };
     pub const highlight_folded_lines_mode = Command{ .name = "highlight-folded-lines-mode", .description = "Tint folded lines, so you can see at a glance what's folded", .run = toggleHighlightFoldedLines };
     pub const profiler_mode = Command{ .name = "profiler-mode", .description = "Show or hide the profiler: frame times, the slowest functions, CPU, GPU and memory", .run = toggleProfiler };
     pub const minimap_mode = Command{ .name = "minimap-mode", .description = "Show or hide the minimap next to files", .run = toggleMinimap };
@@ -302,7 +302,7 @@ pub const commands = struct {
         context.editor.show_indent_guides = !context.editor.show_indent_guides;
     }
 
-    /// M-x whitespace-mode: a dot for each space, an arrow for each tab, a mark at each line end.
+    /// M-x whitespace-mode: a dot for each space, an arrow for each tab.
     fn toggleWhitespace(context: *Context) !void {
         context.editor.show_whitespace = !context.editor.show_whitespace;
     }

@@ -1282,7 +1282,7 @@ pub const TextView = struct {
             }
             const has_kinds = visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len;
             self.drawRow(renderer, layout, if (has_kinds) visible_kinds[layout.start - kinds_start ..][0..layout.text.len] else null, text_left, row_y);
-            if (self.shows_whitespace) self.drawWhitespace(renderer, layout, self.rowEndsLine(row), region, text_left, row_y, row_height);
+            if (self.shows_whitespace) self.drawWhitespace(renderer, layout, region, text_left, row_y, row_height);
             if (self.rows.wraps) self.drawFoldMarker(renderer, row, layout, text_left, row_y);
         }
         renderer.setClip(area);
@@ -1512,20 +1512,23 @@ pub const TextView = struct {
 
     /// A row's guides: a 1-point solid rect at each indent step, one row tall, so the
     /// rows' pieces meet in one unbroken line.
-    fn drawIndentGuides(self: *const TextView, renderer: *kit.Renderer, guides: IndentGuides.RowGuides, row_start: usize, space_width: f32, text_left: f32, y: f32, row_height: f32) void {
+    fn drawIndentGuides(self: *const TextView, renderer: *kit.Renderer, row: IndentGuides.Neighbours, row_start: usize, space_width: f32, text_left: f32, y: f32, row_height: f32) void {
         const opacity = self.fadeAt(row_start);
-        for (1..@as(usize, guides.count) + 1) |step| {
+        for (1..@as(usize, row.guides.count) + 1) |step| {
             const x = @round(text_left + @as(f32, @floatFromInt(indent_columns * (step - 1))) * space_width);
-            const is_active = if (guides.active) |active| active == step else false;
+            const is_active = if (row.guides.active) |active| active == step else false;
             const color = if (is_active) theme.indent_guide_active else theme.indent_guide;
-            renderer.drawRect(.{ .x = x, .y = y, .width = 1, .height = row_height }, .{ .fill_color = fadeTowardsBackground(color, opacity) });
+            // Where a guide starts or ends, it stops short, clear of the characters on the
+            // line above or below (the block's first line and its closing bracket).
+            const top = if (row.above < step) y + guide_end_gap else y;
+            const bottom = if (row.below < step) y + row_height - guide_end_gap else y + row_height;
+            renderer.drawRect(.{ .x = x, .y = top, .width = 1, .height = bottom - top }, .{ .fill_color = fadeTowardsBackground(color, opacity) });
         }
     }
 
-    /// whitespace-mode's marks on a row: a dot for each space, an arrow across each tab,
-    /// and a return mark after the line's last character (on its last row). Brighter
-    /// inside the region, to show over its background.
-    fn drawWhitespace(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, ends_line: bool, region: ?Range, text_left: f32, y: f32, row_height: f32) void {
+    /// whitespace-mode's marks on a row: a dot for each space and an arrow across each
+    /// tab. Brighter inside the region, to show over its background.
+    fn drawWhitespace(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, region: ?Range, text_left: f32, y: f32, row_height: f32) void {
         const middle = @round(y + row_height / 2);
         const opacity = self.fadeAt(layout.start);
         for (layout.text, 0..) |character, index| {
@@ -1538,13 +1541,8 @@ pub const TextView = struct {
                 const center = @round((left + right) / 2);
                 renderer.drawRect(.{ .x = center - 1, .y = middle - 1, .width = 2, .height = 2 }, .{ .fill_color = color, .corner_radii = @splat(1) });
             } else {
-                drawTabArrow(renderer, left + 2, right - 3, middle, color);
+                drawTabArrow(renderer, (left + right) / 2, middle, color);
             }
-        }
-        if (ends_line) {
-            const position = layout.start + layout.text.len;
-            const color = fadeTowardsBackground(markColor(region, position), opacity);
-            drawReturnMark(renderer, text_left + layout.x_offsets[layout.text.len] + 3, middle, color);
         }
     }
 
@@ -1552,14 +1550,6 @@ pub const TextView = struct {
     fn fadeAt(self: *const TextView, position: usize) f32 {
         if (!self.focus.isDimming()) return 1;
         return theme.focus_dimmed_opacity + (1 - theme.focus_dimmed_opacity) * self.focus.brightness(position);
-    }
-
-    /// Whether `row` is the last row of a line that has a line break after it.
-    fn rowEndsLine(self: *TextView, row: usize) bool {
-        const buffer = &self.file.buffer;
-        const range = self.rowRange(row);
-        const line = buffer.lineOf(range.start);
-        return line + 1 < buffer.lineCount() and range.end >= buffer.lineEnd(line);
     }
 
     /// Every match of the search on this row gets a background; the current one stands out.
@@ -2791,6 +2781,10 @@ const indent_columns = 4;
 /// The most rows given guides in one frame, how far a blank line looks for a non-blank
 /// one, and how far the cursor's block is followed each way.
 const max_guide_rows = 1024;
+/// How long a tab's arrow is in whitespace-mode (a tab is 4 spaces wide).
+const tab_arrow_length = 10;
+/// How far short of its row's top or bottom a guide stops, where it starts or ends.
+const guide_end_gap = 4;
 const max_blank_scan = 200;
 const max_block_scan = 5000;
 
@@ -2806,10 +2800,21 @@ const IndentGuides = struct {
     /// them is the bright one, if any.
     const RowGuides = struct { count: u16, active: ?u16 };
 
-    fn forRow(self: IndentGuides, row: usize) ?RowGuides {
+    /// A row's guides, and how many the rows above and below it have: a guide the next
+    /// row doesn't have ends on this one. Off the top or bottom of the screen, guides
+    /// carry on.
+    const Neighbours = struct { guides: RowGuides, above: u16, below: u16 };
+
+    fn forRow(self: IndentGuides, row: usize) ?Neighbours {
         if (row < self.first_row or row - self.first_row >= self.rows.len) return null;
-        const guides = self.rows[row - self.first_row];
-        return if (guides.count == 0) null else guides;
+        const at = row - self.first_row;
+        const guides = self.rows[at];
+        if (guides.count == 0) return null;
+        return .{
+            .guides = guides,
+            .above = if (at > 0) self.rows[at - 1].count else std.math.maxInt(u16),
+            .below = if (at + 1 < self.rows.len) self.rows[at + 1].count else std.math.maxInt(u16),
+        };
     }
 };
 
@@ -2838,20 +2843,13 @@ fn markColor(region: ?Range, position: usize) kit.Color {
     return if (position >= range.start and position < range.end) theme.whitespace_mark_selected else theme.whitespace_mark;
 }
 
-/// A tab's arrow: a line across its width, with a head at the right.
-fn drawTabArrow(renderer: *kit.Renderer, left: f32, right: f32, y: f32, color: kit.Color) void {
-    if (right - left < 4) return;
+/// A tab's arrow: short, centred in the tab, with a head at the right.
+fn drawTabArrow(renderer: *kit.Renderer, center: f32, y: f32, color: kit.Color) void {
+    const left = @round(center - tab_arrow_length / 2);
+    const right = left + tab_arrow_length;
     renderer.drawLine(left, y, right, y, 1, color);
     renderer.drawLine(right - 3, y - 3, right, y, 1, color);
     renderer.drawLine(right - 3, y + 3, right, y, 1, color);
-}
-
-/// A line end's return mark, like a small ↵ just after the line's last character.
-fn drawReturnMark(renderer: *kit.Renderer, x: f32, y: f32, color: kit.Color) void {
-    renderer.drawLine(x + 6, y - 4, x + 6, y + 2, 1, color);
-    renderer.drawLine(x + 6, y + 2, x, y + 2, 1, color);
-    renderer.drawLine(x + 3, y - 1, x, y + 2, 1, color);
-    renderer.drawLine(x + 3, y + 5, x, y + 2, 1, color);
 }
 
 test "a line's indent level counts columns in steps of 4, a tab as 4" {
