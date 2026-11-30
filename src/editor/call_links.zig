@@ -10,6 +10,10 @@
 //!   │     self.text.delete(start, end); ○   │       ╰─│ fn updateLineStarts(…)  ││
 //!   │     try self.text.insert(…); ○        │         └─────────────────────────┘│
 //!
+//! It's all off unless the `call-links` setting is on (M-x call-links-mode): then
+//! Cmd-click and M-. on a call open it here instead of jumping to it. Turning it off
+//! drops every link and closes the graphs they opened.
+//!
 //! A line is grey and behind the text, unless its box is selected or its dot is under
 //! the mouse. Double-clicking a box (or RET on it) opens its function in the file's pane,
 //! and the graph starts over with that function's calls. This file has the pieces that
@@ -29,6 +33,12 @@ const Editor = editor_module.Editor;
 const OpenBuffer = editor_module.OpenBuffer;
 const GraphView = @import("graph_view.zig").GraphView;
 const drawCurveOfThickness = @import("graph_view.zig").drawCurveOfThickness;
+
+pub const enabled: @import("settings.zig").Setting(bool) = .{
+    .name = "call-links",
+    .description = "Calls open their definition in a graph beside the file (dots beside calls, Cmd-click, M-.)",
+    .default = false,
+};
 
 /// A call in a file, joined to its function's box in a graph pane.
 pub const CallLink = struct {
@@ -269,6 +279,30 @@ pub const CallLinks = struct {
     /// Where the minimaps were drawn this frame, for drawing the lines over them.
     minimap_areas: [16]kit.Rect = undefined,
     minimap_area_count: usize = 0,
+
+    /// Whether call links were on last frame, to notice them being turned off (by M-x,
+    /// set-setting or the config file alike).
+    was_enabled: bool = false,
+
+    /// Once a frame: if call links have just been turned off, everything to do with them goes.
+    pub fn followSetting(self: *CallLinks, editor: *Editor) void {
+        const is_enabled = editor.settings.get(enabled);
+        if (self.was_enabled and !is_enabled) self.shutDown(editor);
+        self.was_enabled = is_enabled;
+    }
+
+    /// Drops every link, the preview and anything waiting, and closes the graphs links
+    /// opened (their panes, then their buffers).
+    pub fn shutDown(self: *CallLinks, editor: *Editor) void {
+        self.links.clearRetainingCapacity();
+        self.closeCallPreview();
+        self.hover = null;
+        self.pending_open = null;
+        self.deferred_open = null;
+        self.pending_graph_open = null;
+        self.pending_function_calls = null;
+        editor.closeLinkedGraphs();
+    }
 
     pub fn deinit(self: *CallLinks, editor: *Editor) void {
         self.links.deinit(editor.allocator);

@@ -95,6 +95,7 @@ pub const commands = struct {
     pub const visual_line_mode = settings_module.toggleCommand("visual-line-mode", text_view_module.wrap_lines);
     pub const display_line_numbers_mode = settings_module.toggleCommand("display-line-numbers-mode", text_view_module.line_numbers);
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
+    pub const call_links_mode = settings_module.toggleCommand("call-links-mode", call_links_module.enabled);
     pub const auto_hide_scroll_bars_mode = settings_module.toggleCommand("auto-hide-scroll-bars-mode", scrollbar_module.auto_hide_setting);
     pub const focus_mode = settings_module.toggleCommand("focus-mode", text_view_module.focus_mode);
     pub const indent_guides_mode = settings_module.toggleCommand("indent-guides-mode", text_view_module.indent_guides);
@@ -713,6 +714,8 @@ pub const Editor = struct {
         // Typing shows the cursor straight away and restarts the blinking.
         self.seconds_since_last_key_press += app.seconds_since_last_frame;
         scrollbar_module.auto_hide = self.settings.get(scrollbar_module.auto_hide_setting);
+        // Call links just turned off: their graphs close now, before anything's laid out.
+        self.call_links.followSetting(self);
         // Back to the front: files may have been staged (or committed) meanwhile.
         if (app.window_is_focused and !self.window_was_focused) self.refetchStagedCopies();
         self.window_was_focused = app.window_is_focused;
@@ -929,6 +932,35 @@ pub const Editor = struct {
     pub fn focusedTextView(self: *Editor) ?*TextView {
         if (self.minibuffer) |*open_minibuffer| return &open_minibuffer.input_view;
         return self.mainTextView();
+    }
+
+    /// Closes every graph call links opened: its pane (unless it's the only one), then its
+    /// buffer.
+    pub fn closeLinkedGraphs(self: *Editor) void {
+        var list = self.allPanes();
+        defer list.deinit(self.allocator);
+        for (list.items) |pane| {
+            if (pane.shows.view != .graph or !pane.shows.view.graph.is_linked) continue;
+            if (self.layout.* == .pane) break;
+            if (pane == self.selected) {
+                // Keys go to another pane: the first that isn't one of these graphs. With
+                // none, this pane stays (its buffer's closed below, so it shows another).
+                const moved = for (list.items) |other| {
+                    if (other != pane and !(other.shows.view == .graph and other.shows.view.graph.is_linked)) {
+                        self.selectPane(other);
+                        break true;
+                    }
+                } else false;
+                if (!moved) continue;
+            }
+            _ = panes.remove(self.allocator, self.layout, pane);
+        }
+        var index = self.buffers.items.len;
+        while (index > 0) {
+            index -= 1;
+            const open_buffer = self.buffers.items[index];
+            if (open_buffer.view == .graph and open_buffer.view.graph.is_linked) self.closeBuffer(index);
+        }
     }
 
     /// The file in the main view, if it's showing one (even while the minibuffer is open).
@@ -1179,6 +1211,15 @@ pub const Editor = struct {
     pub fn goToDefinition(self: *Editor) !void {
         if (self.minibuffer != null) return;
         const text_view = self.focusedTextView() orelse return;
+        // With call links on, a call into the project opens in the graph beside instead.
+        if (self.settings.get(call_links_module.enabled) and text_view.file.language == .zig) {
+            if (self.selected.text_view) |*pane_view| if (pane_view == text_view) if (self.projectIndexFor(text_view)) |index| {
+                if (CallLinks.callAt(index, text_view, text_view.cursor())) |call| {
+                    self.call_links.pending_open = .{ .pane = self.selected, .line = text_view.file.buffer.lineOf(call.start), .position = call.start };
+                    return;
+                }
+            };
+        }
         const file = text_view.file;
         const grammar = self.grammar_registry.forLanguage(file.language) orelse {
             const name = grammars.grammarNameFor(file.language) orelse return self.showMessage("Can't find definitions in this file", .{});
@@ -2184,7 +2225,8 @@ pub const Editor = struct {
             // In a Zig project, lines making calls into it have a circle at the right
             // edge: clicking one opens what they call in a graph beside the file (and
             // isn't a click in the text).
-            const index = if (text_view.file.language == .zig) self.projectIndexFor(text_view) else null;
+            // Only with call links on (and only then is the project indexed for them).
+            const index = if (self.settings.get(call_links_module.enabled) and text_view.file.language == .zig) self.projectIndexFor(text_view) else null;
             var text_mouse = mouse;
             if (index) |code| if (mouse.left_button_was_pressed) {
                 var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;

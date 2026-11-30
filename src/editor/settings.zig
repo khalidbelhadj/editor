@@ -21,6 +21,7 @@ const text_view = @import("text_view.zig");
 const minimap = @import("minimap.zig");
 const scrollbar = @import("scrollbar.zig");
 const profiler_overlay = @import("profiler_overlay.zig");
+const call_links = @import("call_links.zig");
 
 /// A setting holding a `T`: `bool`, an integer, or an enum (a choice of named values).
 pub fn Setting(comptime T: type) type {
@@ -51,6 +52,7 @@ pub const all = .{
     &text_view.focus_mode,
     &scrollbar.auto_hide_setting,
     &profiler_overlay.shown_setting,
+    &call_links.enabled,
 };
 
 pub const Kind = enum { boolean, integer, choice };
