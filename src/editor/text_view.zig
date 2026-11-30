@@ -2820,7 +2820,6 @@ fn matchesAt(text: []const u8, query: []const u8, position: usize, case_sensitiv
     return if (case_sensitive) std.mem.eql(u8, candidate, query) else std.ascii.eqlIgnoreCase(candidate, query);
 }
 
-/// The first match starting at or after `from`.
 // ---- Settings (see settings.zig) ----
 
 pub const wrap_lines: Setting(bool) = .{ .name = "wrap-lines", .description = "Wrap long lines onto more rows, to fit the view", .default = true };
@@ -3043,6 +3042,7 @@ test "the selection's copies are found, but not the selection itself" {
     try std.testing.expectEqual(null, view.selectedText());
 }
 
+/// The first match starting at or after `from`.
 fn findForward(text: []const u8, query: []const u8, from: usize) ?usize {
     const case_sensitive = caseSensitive(query);
     var position = from;
