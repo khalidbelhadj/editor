@@ -76,33 +76,34 @@ const Pane = panes.Pane;
 
 /// Commands that work wherever you are.
 pub const commands = struct {
-    pub const find_file = Command{ .name = "find-file", .description = "Open a file or directory", .run = findFile };
-    pub const find_file_in_directory = Command{ .name = "find-file-in-directory", .description = "Pick a directory, then fuzzy-find any file under it", .run = findFileInDirectory };
+    pub const find_file = Command{ .name = "open-file", .description = "Open a file or directory", .run = findFile };
+    pub const find_file_in_directory = Command{ .name = "open-file-in-directory", .description = "Pick a directory, then fuzzy-find any file under it", .run = findFileInDirectory };
     pub const project_find_file = Command{ .name = "project-find-file", .description = "Fuzzy-find any file in the project", .run = projectFindFile };
-    pub const switch_project = Command{ .name = "project-switch-project", .description = "Pick a project, then find a file in it", .run = switchProject };
+    pub const switch_project = Command{ .name = "switch-project", .description = "Pick a project, then find a file in it", .run = switchProject };
     pub const project_find_symbol = Command{ .name = "project-find-symbol", .description = "Go to a function or type anywhere in the project", .run = projectFindSymbol };
     pub const find_symbol = Command{ .name = "find-symbol", .description = "Go to a function or type in this file", .run = findSymbol };
-    pub const keyboard_quit = Command{ .name = "keyboard-quit", .description = "Cancel what's in progress", .run = keyboardQuit };
-    pub const quit = Command{ .name = "save-buffers-kill-terminal", .description = "Quit the editor", .run = quit_ };
+    pub const keyboard_quit = Command{ .name = "cancel", .description = "Cancel what's in progress", .run = keyboardQuit };
+    pub const quit = Command{ .name = "quit", .description = "Quit the editor", .run = quit_ };
     pub const install_grammar = Command{ .name = "install-grammar", .description = "Download and build a language's tree-sitter grammar", .run = installGrammar_ };
-    pub const switch_to_buffer = Command{ .name = "switch-to-buffer", .description = "Show another open buffer", .run = switchToBuffer_ };
-    pub const kill_buffer = Command{ .name = "kill-buffer", .description = "Close this buffer", .run = killBuffer };
+    pub const switch_to_buffer = Command{ .name = "switch-buffer", .description = "Show another open buffer", .run = switchToBuffer_ };
+    pub const kill_buffer = Command{ .name = "close-buffer", .description = "Close this buffer", .run = killBuffer };
     pub const project_search = Command{ .name = "project-search", .description = "Search every file in the project for a regex", .run = projectSearch };
-    pub const next_result = Command{ .name = "next-error", .description = "Open the next search result", .run = nextResult };
-    pub const previous_result = Command{ .name = "previous-error", .description = "Open the previous search result", .run = previousResult };
+    pub const next_result = Command{ .name = "next-result", .description = "Open the next search result", .run = nextResult };
+    pub const previous_result = Command{ .name = "previous-result", .description = "Open the previous search result", .run = previousResult };
     pub const go_back = Command{ .name = "go-back", .description = "Go back to where M-. jumped from, or the view you came from (like search results)", .run = goBack_ };
     pub const go_to_definition = Command{ .name = "go-to-definition", .description = "Jump to where the name at the cursor is defined", .run = goToDefinition_ };
-    pub const visual_line_mode = settings_module.toggleCommand("visual-line-mode", text_view_module.wrap_lines);
-    pub const display_line_numbers_mode = settings_module.toggleCommand("display-line-numbers-mode", text_view_module.line_numbers);
+    pub const visual_line_mode = settings_module.toggleCommand("toggle-wrap-lines", text_view_module.wrap_lines);
+    pub const display_line_numbers_mode = settings_module.toggleCommand("toggle-line-numbers", text_view_module.line_numbers);
+    pub const graph_file = Command{ .name = "graph-file", .description = "Show every function in this file in the graph", .run = graphFile };
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
-    pub const call_links_mode = settings_module.toggleCommand("call-links-mode", call_links_module.enabled);
-    pub const auto_hide_scroll_bars_mode = settings_module.toggleCommand("auto-hide-scroll-bars-mode", scrollbar_module.auto_hide_setting);
-    pub const focus_mode = settings_module.toggleCommand("focus-mode", text_view_module.focus_mode);
-    pub const indent_guides_mode = settings_module.toggleCommand("indent-guides-mode", text_view_module.indent_guides);
-    pub const whitespace_mode = settings_module.cycleCommand("whitespace-mode", text_view_module.whitespace);
-    pub const highlight_folded_lines_mode = settings_module.toggleCommand("highlight-folded-lines-mode", text_view_module.highlight_folded_lines);
-    pub const profiler_mode = Command{ .name = "profiler-mode", .description = "Show or hide the profiler: frame times, the slowest functions, CPU, GPU and memory", .run = toggleProfiler };
-    pub const minimap_mode = settings_module.toggleCommand("minimap-mode", minimap.shown_setting);
+    pub const call_links_mode = settings_module.toggleCommand("toggle-call-links", call_links_module.enabled);
+    pub const auto_hide_scroll_bars_mode = settings_module.toggleCommand("toggle-auto-hide-scroll-bars", scrollbar_module.auto_hide_setting);
+    pub const focus_mode = settings_module.toggleCommand("toggle-focus-mode", text_view_module.focus_mode);
+    pub const indent_guides_mode = settings_module.toggleCommand("toggle-indent-guides", text_view_module.indent_guides);
+    pub const whitespace_mode = settings_module.cycleCommand("cycle-whitespace", text_view_module.whitespace);
+    pub const highlight_folded_lines_mode = settings_module.toggleCommand("toggle-highlight-folded-lines", text_view_module.highlight_folded_lines);
+    pub const profiler_mode = Command{ .name = "toggle-profiler", .description = "Show or hide the profiler: frame times, the slowest functions, CPU, GPU and memory", .run = toggleProfiler };
+    pub const minimap_mode = settings_module.toggleCommand("toggle-minimap", minimap.shown_setting);
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
     pub const split_pane_below = Command{ .name = "split-pane-below", .description = "Split this pane in two, one above the other", .run = splitPaneBelow };
@@ -112,7 +113,7 @@ pub const commands = struct {
     pub const reload_config = Command{ .name = "reload-config", .description = "Read config.zon again, for settings changed in it", .run = reloadConfig };
     pub const set_setting = Command{ .name = "set-setting", .description = "Change a setting: pick it, then its value", .run = setSetting };
     pub const reload_editor = Command{ .name = "reload-editor", .description = "Build the editor again and restart it, keeping what's open", .run = reloadEditor };
-    pub const execute_extended_command = Command{ .name = "execute-extended-command", .description = "Run any command by name", .run = executeExtendedCommand };
+    pub const execute_extended_command = Command{ .name = "run-command", .description = "Run any command by name", .run = executeExtendedCommand };
 
     /// C-x 3: splits the selected pane, with a copy of it on the right.
     fn splitPaneRight(context: *Context) !void {
@@ -292,6 +293,35 @@ pub const commands = struct {
 
     /// M-x graph-view: the project's code as a graph (see graph_view.zig), in a buffer
     /// of its own.
+    /// C-c g: every function in this file, in the graph: the project's graph if one's
+    /// open (they're added to it), otherwise a new one.
+    fn graphFile(context: *Context) !void {
+        const editor = context.editor;
+        if (editor.minibuffer != null) return;
+        const text_view = editor.mainTextView() orelse return editor.showMessage("Not a file", .{});
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = copyInto(&path_buffer, text_view.path());
+        const line = text_view.file.buffer.lineOf(text_view.cursor());
+        // A graph of this project that's open already (not one beside a file).
+        const existing = for (editor.buffers.items, 0..) |open_buffer, index| {
+            if (open_buffer.view != .graph) continue;
+            const graph = &open_buffer.view.graph;
+            if (graph.is_linked) continue;
+            const graph_index = graph.index orelse continue;
+            if (graph_index.fileAt(path) != null) break index;
+        } else null;
+        if (existing) |index| {
+            editor.showBuffer(index);
+        } else {
+            try editor.addBuffer(.{ .graph = try GraphView.init(editor.allocator, directory.parentPath(path), .{ .path = path, .line = line }) });
+        }
+        const graph = editor.focusedGraph() orelse return;
+        const index = graph.index orelse return editor.showMessage("This file isn't in a Zig project", .{});
+        const file = index.fileAt(path) orelse return editor.showMessage("This file isn't in the project's code", .{});
+        const count = try graph.addFile(file);
+        editor.showMessage("{d} function{s} from {s}", .{ count, if (count == 1) "" else "s", directory.lastPathComponent(path) });
+    }
+
     fn openGraph(context: *Context) !void {
         const editor = context.editor;
         if (editor.minibuffer != null) return;
@@ -390,6 +420,7 @@ pub const global_keymap = [_]command.Binding{
     bind("C-x 0", &commands.close_pane),
     bind("C-x 1", &commands.close_other_panes),
     bind("C-x p s", &commands.project_search),
+    bind("C-c g", &commands.graph_file),
     bind("M-,", &commands.go_back),
     bind("M-.", &commands.go_to_definition),
     bind("M-g n", &commands.next_result),
@@ -2426,7 +2457,7 @@ pub const Editor = struct {
     }
 
     /// The minibuffer's one line while closed: a half-typed key sequence ("C-x-"), the
-    /// search being typed ("I-search: foo"), or the last message.
+    /// search being typed ("Search: foo"), or the last message.
     fn drawEchoArea(self: *Editor, renderer: *kit.Renderer, area: kit.Rect) void {
         if (self.pending_key_count > 0) {
             var echo_buffer: [160]u8 = undefined;

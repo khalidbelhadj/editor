@@ -5,7 +5,7 @@
 //!
 //! By default it only shows while it's needed, like macOS's: it appears when the content
 //! moves, or the mouse is over it, and fades away a moment after
-//! (M-x auto-hide-scroll-bars-mode turns that off, to always show it).
+//! (M-x toggle-auto-hide-scroll-bars turns that off, to always show it).
 
 const std = @import("std");
 const kit = @import("kit");

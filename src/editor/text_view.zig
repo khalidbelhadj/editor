@@ -1131,12 +1131,12 @@ pub const TextView = struct {
         }
     }
 
-    /// For the echo area: "I-search: foo", "Failing I-search backward: foo".
+    /// For the echo area: "Search: foo", "No match backward: foo".
     pub fn searchPromptLabel(self: *const TextView) ?[]const u8 {
         const search = self.search orelse return null;
         return switch (search.direction) {
-            .forward => if (search.failing) "Failing I-search: " else "I-search: ",
-            .backward => if (search.failing) "Failing I-search backward: " else "I-search backward: ",
+            .forward => if (search.failing) "No match: " else "Search: ",
+            .backward => if (search.failing) "No match backward: " else "Search backward: ",
         };
     }
 
@@ -1875,65 +1875,65 @@ pub const Search = struct {
 // ---- Commands ----
 
 pub const commands = struct {
-    pub const read_only_mode = Command{ .name = "read-only-mode", .description = "Make the file read-only (look, don't touch), or editable again", .run = readOnlyMode };
-    pub const self_insert = Command{ .name = "self-insert-command", .description = "Insert the typed character", .run = selfInsert, .in_m_x = false };
+    pub const read_only_mode = Command{ .name = "toggle-read-only", .description = "Make the file read-only (look, don't touch), or editable again", .run = readOnlyMode };
+    pub const self_insert = Command{ .name = "type-character", .description = "Insert the typed character", .run = selfInsert, .in_m_x = false };
     pub const newline = Command{ .name = "newline", .description = "Insert a line break", .run = newlineCommand };
-    pub const indent = Command{ .name = "indent-for-tab-command", .description = "Insert 4 spaces", .run = indentCommand };
-    pub const delete_backward_char = Command{ .name = "delete-backward-char", .description = "Delete the character before the cursor", .run = deleteBackwardChar };
-    pub const delete_char = Command{ .name = "delete-char", .description = "Delete the character at the cursor", .run = deleteChar };
-    pub const forward_char = Command{ .name = "forward-char", .description = "Move right one character", .run = forwardChar };
-    pub const backward_char = Command{ .name = "backward-char", .description = "Move left one character", .run = backwardChar };
-    pub const kill_line = Command{ .name = "kill-line", .description = "Cut to the end of the line (or the line break)", .run = killLine };
-    pub const kill_word = Command{ .name = "kill-word", .description = "Cut to the end of the word", .run = killWord };
-    pub const backward_kill_word = Command{ .name = "backward-kill-word", .description = "Cut back to the start of the word", .run = backwardKillWord };
-    pub const forward_paragraph = Command{ .name = "forward-paragraph", .description = "Move to the blank line after this paragraph", .run = forwardParagraph };
-    pub const backward_paragraph = Command{ .name = "backward-paragraph", .description = "Move to the blank line before this paragraph", .run = backwardParagraph };
-    pub const back_to_indentation = Command{ .name = "back-to-indentation", .description = "Move to the first non-space character on the line", .run = backToIndentation };
-    pub const beginning_of_buffer = Command{ .name = "beginning-of-buffer", .description = "Move to the start of the file (setting the mark)", .run = beginningOfBuffer };
-    pub const end_of_buffer = Command{ .name = "end-of-buffer", .description = "Move to the end of the file (setting the mark)", .run = endOfBuffer };
-    pub const recenter_top_bottom = Command{ .name = "recenter-top-bottom", .description = "Scroll the cursor's line to the middle, then top, then bottom", .run = recenterTopBottom };
-    pub const goto_line = Command{ .name = "goto-line", .description = "Jump to a line number", .run = gotoLine };
+    pub const indent = Command{ .name = "indent", .description = "Insert 4 spaces", .run = indentCommand };
+    pub const delete_backward_char = Command{ .name = "delete-left", .description = "Delete the character before the cursor", .run = deleteBackwardChar };
+    pub const delete_char = Command{ .name = "delete-right", .description = "Delete the character at the cursor", .run = deleteChar };
+    pub const forward_char = Command{ .name = "move-right", .description = "Move right one character", .run = forwardChar };
+    pub const backward_char = Command{ .name = "move-left", .description = "Move left one character", .run = backwardChar };
+    pub const kill_line = Command{ .name = "cut-to-line-end", .description = "Cut to the end of the line (or the line break)", .run = killLine };
+    pub const kill_word = Command{ .name = "cut-word-right", .description = "Cut to the end of the word", .run = killWord };
+    pub const backward_kill_word = Command{ .name = "cut-word-left", .description = "Cut back to the start of the word", .run = backwardKillWord };
+    pub const forward_paragraph = Command{ .name = "move-paragraph-down", .description = "Move to the blank line after this paragraph", .run = forwardParagraph };
+    pub const backward_paragraph = Command{ .name = "move-paragraph-up", .description = "Move to the blank line before this paragraph", .run = backwardParagraph };
+    pub const back_to_indentation = Command{ .name = "move-to-first-character", .description = "Move to the first non-space character on the line", .run = backToIndentation };
+    pub const beginning_of_buffer = Command{ .name = "move-to-start", .description = "Move to the start of the file (setting the mark)", .run = beginningOfBuffer };
+    pub const end_of_buffer = Command{ .name = "move-to-end", .description = "Move to the end of the file (setting the mark)", .run = endOfBuffer };
+    pub const recenter_top_bottom = Command{ .name = "center-on-cursor", .description = "Scroll the cursor's line to the middle, then top, then bottom", .run = recenterTopBottom };
+    pub const goto_line = Command{ .name = "go-to-line", .description = "Jump to a line number", .run = gotoLine };
     pub const newline_and_indent = Command{ .name = "newline-and-indent", .description = "Start a new line, keeping the indentation", .run = newlineAndIndent };
     pub const comment_line = Command{ .name = "comment-line", .description = "Comment or uncomment the line (or the region's lines)", .run = commentLine };
-    pub const mark_whole_buffer = Command{ .name = "mark-whole-buffer", .description = "Select everything", .run = markWholeBuffer };
-    pub const yank_pop = Command{ .name = "yank-pop", .description = "Right after a paste: swap it for the previous kill", .run = yankPop };
-    pub const forward_word = Command{ .name = "forward-word", .description = "Move to the end of the next word", .run = forwardWord };
-    pub const backward_word = Command{ .name = "backward-word", .description = "Move to the start of the previous word", .run = backwardWord };
-    pub const next_line = Command{ .name = "next-line", .description = "Move down a line", .run = nextLine };
-    pub const previous_line = Command{ .name = "previous-line", .description = "Move up a line", .run = previousLine };
-    pub const move_beginning_of_line = Command{ .name = "move-beginning-of-line", .description = "Move to the start of the line", .run = moveBeginningOfLine };
-    pub const move_end_of_line = Command{ .name = "move-end-of-line", .description = "Move to the end of the line", .run = moveEndOfLine };
-    pub const scroll_up = Command{ .name = "scroll-up-command", .description = "Move down a screenful", .run = scrollUp };
-    pub const scroll_down = Command{ .name = "scroll-down-command", .description = "Move up a screenful", .run = scrollDown };
-    pub const set_mark = Command{ .name = "set-mark-command", .description = "Start a region here (twice: just set the mark)", .run = setMarkCommand };
-    pub const exchange_point_and_mark = Command{ .name = "exchange-point-and-mark", .description = "Swap the cursor and the mark, showing the region", .run = exchangePointAndMark };
-    pub const kill_region = Command{ .name = "kill-region", .description = "Cut the region", .run = killRegion };
-    pub const kill_ring_save = Command{ .name = "kill-ring-save", .description = "Copy the region", .run = killRingSave };
-    pub const yank = Command{ .name = "yank", .description = "Paste the last cut or copy", .run = yankCommand };
-    pub const save_buffer = Command{ .name = "save-buffer", .description = "Save the file", .run = saveBuffer };
+    pub const mark_whole_buffer = Command{ .name = "select-all", .description = "Select everything", .run = markWholeBuffer };
+    pub const yank_pop = Command{ .name = "paste-previous", .description = "Right after a paste: swap it for the previous kill", .run = yankPop };
+    pub const forward_word = Command{ .name = "move-word-right", .description = "Move to the end of the next word", .run = forwardWord };
+    pub const backward_word = Command{ .name = "move-word-left", .description = "Move to the start of the previous word", .run = backwardWord };
+    pub const next_line = Command{ .name = "move-down", .description = "Move down a line", .run = nextLine };
+    pub const previous_line = Command{ .name = "move-up", .description = "Move up a line", .run = previousLine };
+    pub const move_beginning_of_line = Command{ .name = "move-to-line-start", .description = "Move to the start of the line", .run = moveBeginningOfLine };
+    pub const move_end_of_line = Command{ .name = "move-to-line-end", .description = "Move to the end of the line", .run = moveEndOfLine };
+    pub const scroll_up = Command{ .name = "page-down", .description = "Move down a screenful", .run = scrollUp };
+    pub const scroll_down = Command{ .name = "page-up", .description = "Move up a screenful", .run = scrollDown };
+    pub const set_mark = Command{ .name = "start-selection", .description = "Start a region here (twice: just set the mark)", .run = setMarkCommand };
+    pub const exchange_point_and_mark = Command{ .name = "swap-selection-ends", .description = "Swap the cursor and the mark, showing the region", .run = exchangePointAndMark };
+    pub const kill_region = Command{ .name = "cut", .description = "Cut the region", .run = killRegion };
+    pub const kill_ring_save = Command{ .name = "copy", .description = "Copy the region", .run = killRingSave };
+    pub const yank = Command{ .name = "paste", .description = "Paste the last cut or copy", .run = yankCommand };
+    pub const save_buffer = Command{ .name = "save-file", .description = "Save the file", .run = saveBuffer };
     pub const undo = Command{ .name = "undo", .description = "Undo the last change (again to keep going)", .run = undoCommand };
-    pub const expand_region = Command{ .name = "expand-region", .description = "Select the next bigger thing: a name, its call, the statement, the block, the function...", .run = expandRegion };
-    pub const contract_region = Command{ .name = "contract-region", .description = "Back down a step of expand-region", .run = contractRegion };
-    pub const forward_sexp = Command{ .name = "forward-sexp", .description = "Move over the next thing (a statement, a call, a function)", .run = forwardSexp };
-    pub const backward_sexp = Command{ .name = "backward-sexp", .description = "Move back over the previous thing", .run = backwardSexp };
-    pub const backward_up_list = Command{ .name = "backward-up-list", .description = "Move up to the start of what the cursor's in", .run = backwardUpList };
-    pub const down_list = Command{ .name = "down-list", .description = "Move down into the thing at the cursor", .run = downList };
-    pub const beginning_of_defun = Command{ .name = "beginning-of-defun", .description = "Move to the start of this function, or the one before", .run = beginningOfDefun };
-    pub const next_defun = Command{ .name = "next-defun", .description = "Move to the start of the next function", .run = nextDefun };
-    pub const mark_defun = Command{ .name = "mark-defun", .description = "Select the function the cursor's in", .run = markDefun };
+    pub const expand_region = Command{ .name = "expand-selection", .description = "Select the next bigger thing: a name, its call, the statement, the block, the function...", .run = expandRegion };
+    pub const contract_region = Command{ .name = "shrink-selection", .description = "Back down a step of expand-region", .run = contractRegion };
+    pub const forward_sexp = Command{ .name = "move-to-next-node", .description = "Move over the next thing (a statement, a call, a function)", .run = forwardSexp };
+    pub const backward_sexp = Command{ .name = "move-to-previous-node", .description = "Move back over the previous thing", .run = backwardSexp };
+    pub const backward_up_list = Command{ .name = "move-out-of-node", .description = "Move up to the start of what the cursor's in", .run = backwardUpList };
+    pub const down_list = Command{ .name = "move-into-node", .description = "Move down into the thing at the cursor", .run = downList };
+    pub const beginning_of_defun = Command{ .name = "previous-function", .description = "Move to the start of this function, or the one before", .run = beginningOfDefun };
+    pub const next_defun = Command{ .name = "next-function", .description = "Move to the start of the next function", .run = nextDefun };
+    pub const mark_defun = Command{ .name = "select-function", .description = "Select the function the cursor's in", .run = markDefun };
     pub const fold_toggle = Command{ .name = "fold-toggle", .description = "Fold what starts on this line (or the block the cursor's in), or unfold it", .run = foldToggle };
     pub const fold_all = Command{ .name = "fold-all", .description = "Fold every function's body", .run = foldAll };
     pub const unfold_all = Command{ .name = "unfold-all", .description = "Unfold everything", .run = unfoldAll_ };
-    pub const treesit_explore = Command{ .name = "treesit-explore", .description = "Show the file's syntax tree beside it, following the cursor", .run = treesitExplore };
-    pub const swiper = Command{ .name = "swiper", .description = "Search the file's lines (a regex), jumping between matches", .run = swiperCommand };
-    pub const swiper_thing_at_point = Command{ .name = "swiper-thing-at-point", .description = "Search the file for the word under the cursor", .run = swiperThingAtPoint };
-    pub const isearch_forward = Command{ .name = "isearch-forward", .description = "Search forward as you type", .run = isearchForward };
-    pub const isearch_backward = Command{ .name = "isearch-backward", .description = "Search backward as you type", .run = isearchBackward };
+    pub const treesit_explore = Command{ .name = "show-syntax-tree", .description = "Show the file's syntax tree beside it, following the cursor", .run = treesitExplore };
+    pub const swiper = Command{ .name = "search-lines", .description = "Search the file's lines (a regex), jumping between matches", .run = swiperCommand };
+    pub const swiper_thing_at_point = Command{ .name = "search-lines-for-word", .description = "Search the file for the word under the cursor", .run = swiperThingAtPoint };
+    pub const isearch_forward = Command{ .name = "search-forward", .description = "Search forward as you type", .run = isearchForward };
+    pub const isearch_backward = Command{ .name = "search-backward", .description = "Search backward as you type", .run = isearchBackward };
 
     // While searching:
-    pub const isearch_printing_char = Command{ .name = "isearch-printing-char", .description = "Add the typed character to the search", .run = isearchPrintingChar, .in_m_x = false };
-    pub const isearch_delete_char = Command{ .name = "isearch-delete-char", .description = "Remove the last character of the search", .run = isearchDeleteChar, .in_m_x = false };
-    pub const isearch_exit = Command{ .name = "isearch-exit", .description = "Stop searching, staying at the match", .run = isearchExit, .in_m_x = false };
+    pub const isearch_printing_char = Command{ .name = "search-type-character", .description = "Add the typed character to the search", .run = isearchPrintingChar, .in_m_x = false };
+    pub const isearch_delete_char = Command{ .name = "search-delete-character", .description = "Remove the last character of the search", .run = isearchDeleteChar, .in_m_x = false };
+    pub const isearch_exit = Command{ .name = "search-exit", .description = "Stop searching, staying at the match", .run = isearchExit, .in_m_x = false };
 
     fn view(context: *Context) ?*TextView {
         return context.editor.focusedTextView();

@@ -74,8 +74,28 @@ pub const CommandList = struct {
         return writer.buffered();
     }
 
-    pub fn score(candidate_name: []const u8, input: []const u8) ?u32 {
-        return fuzzy.score(candidate_name, input);
+    /// By name first (fuzzily, like the other lists); failing that, by description: every
+    /// word typed is somewhere in it, so "wrap" finds toggle-wrap-lines. Name matches
+    /// always rank above description matches.
+    pub fn score(self: *const CommandList, index: usize, input: []const u8) ?u32 {
+        const candidate = self.commands[index];
+        if (fuzzy.score(candidate.name, input)) |by_name| return by_name +| name_match_bonus;
+        if (hasEveryWord(candidate.description, input)) return 1;
+        return null;
+    }
+
+    const name_match_bonus = 1 << 20;
+
+    /// Whether every word of `input` (split at spaces) is in `text`, ignoring case. Not
+    /// when nothing's typed.
+    fn hasEveryWord(text: []const u8, input: []const u8) bool {
+        var words = std.mem.tokenizeScalar(u8, input, ' ');
+        var any = false;
+        while (words.next()) |word| {
+            any = true;
+            if (std.ascii.indexOfIgnoreCase(text, word) == null) return false;
+        }
+        return any;
     }
 
     pub fn markMatches(candidate_name: []const u8, input: []const u8, matched: []bool) void {
@@ -87,3 +107,15 @@ pub const CommandList = struct {
         return .{ .run_command = self.commands[index] };
     }
 };
+
+test "M-x finds a command by the words of its description, below name matches" {
+    const wrap = Command{ .name = "toggle-wrap-lines", .description = "Wrap long lines onto more rows", .run = undefined };
+    const save = Command{ .name = "save-file", .description = "Write the file to disk", .run = undefined };
+    var commands = [_]*const Command{ &wrap, &save };
+    const list: CommandList = .{ .allocator = std.testing.allocator, .commands = &commands, .keymaps = &.{} };
+    try std.testing.expect(list.score(0, "wrap") != null);
+    try std.testing.expect(list.score(1, "disk") != null);
+    try std.testing.expect(list.score(1, "write disk") != null);
+    try std.testing.expectEqual(null, list.score(1, "write rows"));
+    try std.testing.expect(list.score(1, "save").? > list.score(1, "disk").?);
+}

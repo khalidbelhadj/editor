@@ -10,7 +10,7 @@
 //!   │     self.text.delete(start, end); ○   │       ╰─│ fn updateLineStarts(…)  ││
 //!   │     try self.text.insert(…); ○        │         └─────────────────────────┘│
 //!
-//! It's all off unless the `call-links` setting is on (M-x call-links-mode): then
+//! It's all off unless the `call-links` setting is on (M-x toggle-call-links): then
 //! Cmd-click and M-. on a call open it here instead of jumping to it. Turning it off
 //! drops every link and closes the graphs they opened.
 //!

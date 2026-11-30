@@ -1,4 +1,4 @@
-//! A file's syntax tree, shown in a panel beside it (C-c t, or M-x treesit-explore), like
+//! A file's syntax tree, shown in a panel beside it (C-c t, or M-x show-syntax-tree), like
 //! tree-sitter's playground: one row per node, indented by depth. The node the cursor
 //! is in is highlighted, and so, more faintly, are the nodes it's inside; the panel
 //! scrolls to follow the cursor. Clicking a row moves the cursor to that node.

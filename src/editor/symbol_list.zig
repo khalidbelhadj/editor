@@ -26,6 +26,8 @@ const definitions = @import("definitions.zig");
 pub const Target = union(enum) {
     function: usize,
     container: usize,
+    /// Every function in this file (an index into the index's files).
+    file: usize,
 };
 
 /// Where a symbol is: its file, line (from 0), and where its name starts on the line.
@@ -76,6 +78,31 @@ pub const SymbolList = struct {
             self.label = try std.fmt.allocPrint(self.arena.allocator(), "Find symbol in {s}: ", .{baseName(index.root)});
         }
         return self;
+    }
+
+    /// The project's files that have functions, to add one whole to the graph.
+    pub fn initFiles(allocator: std.mem.Allocator, index: *code_index.Index) !SymbolList {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const memory = arena.allocator();
+        const counts = try memory.alloc(usize, index.files.items.len);
+        @memset(counts, 0);
+        for (index.functions.items) |function| counts[function.file] += 1;
+        var entries: std.ArrayList(Entry) = .empty;
+        for (index.files.items, counts, 0..) |file, function_count, file_index| {
+            if (function_count == 0) continue;
+            try entries.append(memory, .{
+                .kind = "file",
+                .name = file.path,
+                .name_kinds = try uniformKinds(memory, file.path.len, .plain),
+                .tail = "",
+                .tail_kinds = null,
+                .detail = try std.fmt.allocPrint(memory, "{d} function{s}", .{ function_count, if (function_count == 1) "" else "s" }),
+                .target = .{ .file = file_index },
+                .location = .{ .path = file.path, .line = 0, .column = 0 },
+            });
+        }
+        return .{ .arena = arena, .entries = entries.items, .index = index.hold(), .label = "Add file to graph: " };
     }
 
     fn initFromIndex(allocator: std.mem.Allocator, index: *const code_index.Index) !SymbolList {

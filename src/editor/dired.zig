@@ -195,11 +195,11 @@ fn rowIndexAt(position_from_first_row: f32, line_height: f32) usize {
 // ---- Commands ----
 
 pub const commands = struct {
-    pub const next_line = Command{ .name = "dired-next-line", .description = "Move to the next entry", .run = nextLine };
-    pub const previous_line = Command{ .name = "dired-previous-line", .description = "Move to the previous entry", .run = previousLine };
-    pub const find_file = Command{ .name = "dired-find-file", .description = "Open the selected file or directory", .run = findFile };
-    pub const up_directory = Command{ .name = "dired-up-directory", .description = "Show the parent directory", .run = upDirectory };
-    pub const revert = Command{ .name = "revert-buffer", .description = "Read the directory again", .run = revertDirectory };
+    pub const next_line = Command{ .name = "directory-next", .description = "Move to the next entry", .run = nextLine };
+    pub const previous_line = Command{ .name = "directory-previous", .description = "Move to the previous entry", .run = previousLine };
+    pub const find_file = Command{ .name = "directory-open", .description = "Open the selected file or directory", .run = findFile };
+    pub const up_directory = Command{ .name = "directory-up", .description = "Show the parent directory", .run = upDirectory };
+    pub const revert = Command{ .name = "reload-file", .description = "Read the directory again", .run = revertDirectory };
 
     fn dired(context: *Context) ?*Dired {
         return context.editor.focusedDired();

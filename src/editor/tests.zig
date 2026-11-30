@@ -31,6 +31,7 @@ test {
     _ = @import("settings.zig");
     _ = @import("diff_view.zig");
     _ = @import("git_gutter.zig");
+    _ = @import("command_list.zig");
     _ = @import("setting_list.zig");
     _ = @import("project_list.zig");
     _ = @import("call_links.zig");

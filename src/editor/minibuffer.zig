@@ -322,7 +322,7 @@ pub const Minibuffer = struct {
             const score = switch (self.source) {
                 .file_browser => FileBrowser.score(candidate_name, self.input()),
                 .file_list => FileList.score(candidate_name, self.input()),
-                .command_list => CommandList.score(candidate_name, self.input()),
+                .command_list => |*list| list.score(entry_index, self.input()),
                 .prompt => unreachable,
                 // Every matching line, in the file's order (all the same score).
                 .line_search => |*search| if (search.lineMatches(entry_index)) @as(?u32, 1) else null,
@@ -711,12 +711,12 @@ fn columns(count: usize) f32 {
 // ---- Commands ----
 
 pub const commands = struct {
-    pub const next = Command{ .name = "minibuffer-next", .description = "Select the next candidate", .run = next_ };
-    pub const previous = Command{ .name = "minibuffer-previous", .description = "Select the previous candidate (or the prompt)", .run = previous_ };
-    pub const complete = Command{ .name = "minibuffer-complete", .description = "Fill in the selected candidate", .run = complete_ };
-    pub const delete_backward = Command{ .name = "minibuffer-delete-backward", .description = "Delete a character (or the region), or go up a directory", .run = deleteBackward };
-    pub const exit = Command{ .name = "exit-minibuffer", .description = "Choose the selection", .run = exit_ };
-    pub const self_insert = Command{ .name = "minibuffer-self-insert", .description = "Type into the minibuffer", .run = selfInsert };
+    pub const next = Command{ .name = "prompt-next", .description = "Select the next candidate", .run = next_ };
+    pub const previous = Command{ .name = "prompt-previous", .description = "Select the previous candidate (or the prompt)", .run = previous_ };
+    pub const complete = Command{ .name = "prompt-complete", .description = "Fill in the selected candidate", .run = complete_ };
+    pub const delete_backward = Command{ .name = "prompt-delete-left", .description = "Delete a character (or the region), or go up a directory", .run = deleteBackward };
+    pub const exit = Command{ .name = "prompt-accept", .description = "Choose the selection", .run = exit_ };
+    pub const self_insert = Command{ .name = "prompt-type-character", .description = "Type into the minibuffer", .run = selfInsert };
     pub const line_search_to_results = Command{ .name = "line-search-to-results", .description = "Show C-s's matches as search results, to step through", .run = lineSearchToResults };
     pub const line_search_project = Command{ .name = "line-search-project", .description = "Search the whole project for what C-s is searching for", .run = lineSearchProject };
 

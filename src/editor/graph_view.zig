@@ -667,6 +667,8 @@ pub const GraphView = struct {
     /// added on its own, once its tray's been worked out.
     pending_placement: ?usize = null,
     pending_tray_placement: ?usize = null,
+    /// A whole file just added (`addFile`): its boxes are laid out together once sized.
+    pending_file_layout: bool = false,
     /// What was drawn into last frame: + puts things in the middle of it.
     last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 },
     /// Beside a file, showing the functions its calls lead to (see `initLinked`): boxes
@@ -1093,6 +1095,10 @@ pub const GraphView = struct {
     /// +: adds a function (an open box, in the middle of the view) or a type (a tray of
     /// its own) to the graph, and selects it. Something already there is just selected.
     pub fn addSymbol(self: *GraphView, target: symbol_list.Target) !void {
+        if (target == .file) {
+            _ = try self.addFile(target.file);
+            return;
+        }
         const center_x = self.pan_x + self.last_area.width / 2 / self.zoom;
         const center_y = self.pan_y + self.last_area.height / 2 / self.zoom;
         self.clearSelection();
@@ -1112,6 +1118,7 @@ pub const GraphView = struct {
                 self.pending_placement = node_index;
                 self.is_laid_out = false;
             },
+            .file => unreachable, // above
             .container => |container| {
                 for (self.pinned_trays.items) |*pinned| {
                     if (pinned.container != container) continue;
@@ -1123,6 +1130,36 @@ pub const GraphView = struct {
                 self.pending_tray_placement = container;
             },
         }
+    }
+
+    /// o (or C-c g from a file): every function in a file (an index into the index's
+    /// files), as closed boxes laid out as a hierarchy, selected, with the view gliding
+    /// over to them. Boxes already there join in. Returns how many there are.
+    pub fn addFile(self: *GraphView, file_index: usize) !usize {
+        const index = self.index orelse return 0;
+        const center_x = self.pan_x + self.last_area.width / 2 / self.zoom;
+        const center_y = self.pan_y + self.last_area.height / 2 / self.zoom;
+        self.clearSelection();
+        var count: usize = 0;
+        for (index.functions.items, 0..) |function, function_id| {
+            if (function.file != file_index) continue;
+            const node_index = try self.nodeForFunction(function_id);
+            const node = &self.nodes.items[node_index];
+            if (!node.is_visible) {
+                node.is_visible = true;
+                node.is_root = true;
+                node.is_open = false;
+                node.x = @round(center_x);
+                node.y = @round(center_y);
+                try self.addCallsOf(node_index);
+            }
+            self.nodes.items[node_index].is_selected = true;
+            count += 1;
+        }
+        if (count == 0) return 0;
+        self.is_laid_out = false;
+        self.pending_file_layout = true;
+        return count;
     }
 
     // ---- Layouts of a selection (g, h) ----
@@ -1940,6 +1977,18 @@ pub const GraphView = struct {
             const top = if (node.container) |container| node.y - tray_padding - self.trayTopHeight(code_font, container) else node.y;
             self.pan_goal = .{ node.x + node.width / 2 - area.width / 2 / self.zoom, top - 40 / self.zoom };
         };
+        // A whole file just added, now its boxes are sized: laid out together.
+        if (self.pending_file_layout and self.is_laid_out) {
+            self.pending_file_layout = false;
+            _ = self.layOutSelection(.hierarchy) catch 0;
+            var left: f32 = std.math.inf(f32);
+            var top: f32 = std.math.inf(f32);
+            for (self.nodes.items) |node| if (node.is_visible and node.is_selected) {
+                left = @min(left, node.x);
+                top = @min(top, node.y);
+            };
+            if (left != std.math.inf(f32)) self.pan_goal = .{ left - 40 / self.zoom, top - 40 / self.zoom };
+        }
         // Boxes for calls, now they're sized: moved down clear of the others, staying
         // as near their call as they can.
         if (self.is_laid_out and self.pending_link_placements.items.len > 0) {
@@ -2395,16 +2444,20 @@ pub const GraphView = struct {
                 self.pan_y = start.pan_y - moved_y / self.zoom;
             },
             .node, .tray => {
-                // Every selected box moves with the one grabbed, with the rest of its tray
-                // (or a tray's top: its methods).
+                // The whole selection moves with whatever part of it was grabbed: its
+                // boxes, with the rest of their trays, and its trays. A tray's top that
+                // isn't selected moves just its tray.
                 const grabbed_tray: ?usize = if (press.grabbed == .tray) press.grabbed.tray else null;
-                if (grabbed_tray) |container| for (self.pinned_trays.items) |*pinned| {
-                    if (pinned.container != container) continue;
+                const moves_selection = if (grabbed_tray) |container| self.isTraySelected(container) else true;
+                for (self.pinned_trays.items) |*pinned| {
+                    const is_grabbed = if (grabbed_tray) |container| pinned.container == container else false;
+                    if (!is_grabbed and !(moves_selection and pinned.is_selected)) continue;
                     pinned.x = @round(pinned.drag_start_x + moved_x / self.zoom);
                     pinned.y = @round(pinned.drag_start_y + moved_y / self.zoom);
-                };
+                }
                 for (self.nodes.items, 0..) |*node, index| {
-                    const moves = if (grabbed_tray) |container| node.container == container else self.movesWithSelection(index);
+                    const in_grabbed_tray = if (grabbed_tray) |container| node.container == container else false;
+                    const moves = in_grabbed_tray or (moves_selection and self.movesWithSelection(index));
                     if (!moves) continue;
                     node.x = @round(node.drag_start_x + moved_x / self.zoom);
                     node.y = @round(node.drag_start_y + moved_y / self.zoom);
@@ -2459,6 +2512,10 @@ pub const GraphView = struct {
         for (self.nodes.items) |*each| {
             each.drag_start_x = each.x;
             each.drag_start_y = each.y;
+        }
+        for (self.pinned_trays.items) |*pinned| {
+            pinned.drag_start_x = pinned.x;
+            pinned.drag_start_y = pinned.y;
         }
     }
 
@@ -2822,6 +2879,15 @@ pub const GraphView = struct {
         const node = &self.nodes.items[index];
         if (node.is_selected) return true;
         const container = node.container orelse return false;
+        return self.isTraySelected(container);
+    }
+
+    /// Whether a tray is part of the selection: it's selected itself (added on its own),
+    /// or one of its boxes is.
+    fn isTraySelected(self: *const GraphView, container: usize) bool {
+        for (self.pinned_trays.items) |pinned| {
+            if (pinned.container == container and pinned.is_selected) return true;
+        }
         for (self.nodes.items) |other| {
             if (other.is_visible and other.is_selected and other.container == container) return true;
         }
@@ -3685,6 +3751,14 @@ pub const commands = struct {
     }
 
     pub const add = Command{ .name = "graph-add", .description = "Add a function or type to the graph, picked by name", .run = add_ };
+    pub const add_file = Command{ .name = "graph-add-file", .description = "Add every function in a file to the graph, picked by name", .run = addFile_ };
+
+    fn addFile_(context: *Context) !void {
+        const editor = context.editor;
+        const graph = editor.focusedGraph() orelse return;
+        const index = graph.index orelse return editor.showMessage("This graph isn't of a Zig project", .{});
+        try editor.openMinibuffer(.{ .symbol_list = try symbol_list.SymbolList.initFiles(editor.allocator, index) });
+    }
 
     fn add_(context: *Context) !void {
         const editor = context.editor;
@@ -3717,6 +3791,7 @@ pub const keymap = [_]command.Binding{
     bind("TAB", &commands.toggle_all),
     bind("a", &commands.arrange),
     bind("+", &commands.add),
+    bind("o", &commands.add_file),
     bind("g", &commands.layout_grid),
     bind("h", &commands.layout_hierarchy),
     bind("f", &commands.layout_force),
@@ -3940,6 +4015,7 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "pinned_trays",
         "pending_placement",
         "pending_tray_placement",
+        "pending_file_layout",
         "last_area",
         // A graph beside a file comes back as an ordinary graph (the file's calls it
         // was for aren't kept).
