@@ -2201,7 +2201,7 @@ pub const Editor = struct {
         // what this pane shows.
         switch (pane.shows.view) {
             .text => {},
-            .diff => |*diff_view| diff_view.draw(renderer, area, scroll_delta, seconds, mouse, self.home_path),
+            .diff => |*diff_view| diff_view.draw(renderer, area, scroll_delta, scroll_delta_x, seconds, mouse, self.home_path),
             .status => |*status_view| {
                 if (status_view.draw(renderer, area, scroll_delta, seconds, mouse)) |request| self.pending_open_from_status = request;
             },

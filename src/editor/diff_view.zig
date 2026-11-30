@@ -7,6 +7,7 @@
 //! Scrolling is synced by default: scroll either side and the other follows so matching
 //! lines stay level, sliding through changed parts in proportion. Press `s` to scroll
 //! the two sides independently instead; the ribbons stretch to keep connecting them.
+//! Sideways, the two sides always scroll together, so their columns stay lined up.
 
 const std = @import("std");
 const kit = @import("kit");
@@ -115,6 +116,10 @@ pub const DiffView = struct {
     visible_height: f32 = 0,
     /// The scrollbar for a new or deleted file, which shows only one side.
     single_scrollbar: Scrollbar = .{},
+    /// Sideways, one scroll for both sides, so their columns line up.
+    horizontal: kit.Scroll = .{},
+    /// The widest line drawn last frame, on either side, for how far sideways it scrolls.
+    widest_line: f32 = 0,
 
     pub fn open(allocator: std.mem.Allocator, left_path: []const u8, right_path: []const u8, font: *const kit.Font) !DiffView {
         var left = try DiffSide.fromFile(allocator, left_path);
@@ -380,7 +385,7 @@ pub const DiffView = struct {
     /// A new or deleted file: just its one side, the whole width, with a thin bar down the
     /// left edge saying which it is (green: added, red: deleted) instead of every line
     /// tinted. No gutter, no ribbons, nothing to sync.
-    fn drawOneSide(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, side: Side, scroll_delta: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
+    fn drawOneSide(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, side: Side, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
         const header_height = self.lineHeight() + 2 * header_padding;
         const bar_width = 3;
         const content: kit.Rect = .{ .x = area.x + bar_width, .y = area.y + header_height, .width = area.width - bar_width, .height = area.height - header_height };
@@ -389,6 +394,7 @@ pub const DiffView = struct {
         const content_height = self.contentHeight(side);
         self.single_scrollbar.handleMouse(&the_side.scroll, content, content_height, mouse);
         the_side.scroll.update(scroll_delta, @max(0, content_height - content.height), seconds);
+        self.updateSidewaysScrolling(scroll_delta_x, content.width, seconds);
 
         renderer.setClip(content);
         self.drawPane(renderer, side, content);
@@ -400,10 +406,10 @@ pub const DiffView = struct {
         self.drawHeader(renderer, the_side.label, .{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, home_path);
     }
 
-    pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
+    pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
-        if (self.onlySide()) |side| return self.drawOneSide(renderer, area, side, scroll_delta, seconds, mouse, home_path);
+        if (self.onlySide()) |side| return self.drawOneSide(renderer, area, side, scroll_delta, scroll_delta_x, seconds, mouse, home_path);
         const header_height = self.lineHeight() + 2 * header_padding;
         const content_top = area.y + header_height;
         const content_height = area.height - header_height;
@@ -427,6 +433,9 @@ pub const DiffView = struct {
             if (self.sideOf(side).lane_mouse.handleMouse(lane_area, &lane, mouse)) |line| self.centerOnLine(side, line);
         }
         self.updateScrolling(left_area, right_area, scroll_delta, seconds, mouse);
+        // Sideways, both together: as far as the narrower side needs to show the widest line
+        // (the right side's text stops at its scrollbar lanes).
+        self.updateSidewaysScrolling(scroll_delta_x, @min(left_area.width, right_area.width - 2 * theme.lane_width), seconds);
 
         renderer.drawRect(gutter, .{ .fill_color = theme.diff_gutter });
         renderer.setClip(left_area);
@@ -449,6 +458,15 @@ pub const DiffView = struct {
         for ([_]f32{ gutter_x, right_x - divider_width }) |x| {
             renderer.drawRect(.{ .x = x, .y = area.y, .width = divider_width, .height = area.height }, .{ .fill_color = theme.diff_divider });
         }
+    }
+
+    /// Scrolls both sides sideways, as far as shows the end of the widest line drawn last
+    /// frame (with a little room after it) in a side `text_width` wide.
+    fn updateSidewaysScrolling(self: *DiffView, scroll_delta_x: f32, text_width: f32, seconds: f32) void {
+        const character_width = self.font.measureLineWidth("m");
+        const most = @max(0, self.widest_line + 2 * theme.side_padding + 2 * character_width - text_width);
+        self.horizontal.update(scroll_delta_x, most, seconds);
+        self.widest_line = 0;
     }
 
     /// What one side's scrollbar lane shows.
@@ -514,17 +532,12 @@ pub const DiffView = struct {
             if (range.end > range.start) {
                 renderer.drawRect(.{ .x = area.x, .y = y, .width = area.width, .height = block_bottom - block_top }, .{ .fill_color = blockColor(block.kind) });
             } else {
-                // The line fades across the whole side, from bright at the far edge to the
-                // ribbon's colour where it meets the gutter, so it flows into the ribbon. It
-                // sits just below the gap, at whole pixels: its top edge is the same height
-                // as the ribbon's and the other side's lines, so they make one straight line.
-                const marker_color = if (block.kind == .deleted) theme.diff_deleted_marker else theme.diff_inserted_marker;
+                // A thin line in the ribbon's own colour, so it carries straight on into
+                // the ribbon. It sits just below the gap, at whole pixels: its top edge is the
+                // same height as the ribbon's and the other side's lines, so they make one
+                // straight line.
                 const line: kit.Rect = .{ .x = area.x, .y = snapToPixel(renderer, y), .width = area.width, .height = thinnest_ribbon };
-                const ribbon_color = blockColor(block.kind);
-                switch (side) {
-                    .left => renderer.drawHorizontalGradient(line, marker_color, ribbon_color),
-                    .right => renderer.drawHorizontalGradient(line, ribbon_color, marker_color),
-                }
+                renderer.drawRect(line, .{ .fill_color = blockColor(block.kind) });
             }
         }
 
@@ -534,9 +547,10 @@ pub const DiffView = struct {
         for (first_line..last_line) |line| {
             const text = the_side.lines[line];
             const y = area.y + self.lineTop(@floatFromInt(line)) - offset;
-            const x = area.x + theme.side_padding;
+            const x = area.x + theme.side_padding - self.horizontal.offset_in_points;
             the_side.layout_x_offsets.resize(self.allocator, text.len + 1) catch continue;
             self.font.layoutLine(text, the_side.layout_x_offsets.items);
+            self.widest_line = @max(self.widest_line, the_side.layout_x_offsets.items[text.len]);
             const layout: text_view.RowLayout = .{ .start = 0, .text = text, .x_offsets = the_side.layout_x_offsets.items };
             if (code_line.kindsForLine(the_side.kinds, the_side.text, text)) |kinds| {
                 text_view.drawRowWithKinds(renderer, self.font, layout, kinds, x, y);
@@ -570,7 +584,6 @@ pub const DiffView = struct {
                 else
                     right_top + thinnest_ribbon,
             };
-            // The thin line has faded to the ribbon's colour by the time it gets here.
             renderer.drawRibbon(gutter.x, gutter.width, edges, thinnest_ribbon, blockColor(block.kind), blockColor(block.kind));
         }
     }
