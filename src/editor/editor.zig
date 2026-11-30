@@ -96,6 +96,8 @@ pub const commands = struct {
     pub const display_line_numbers_mode = settings_module.toggleCommand("toggle-line-numbers", text_view_module.line_numbers);
     pub const graph_file = Command{ .name = "graph-file", .description = "Show every function in this file in the graph", .run = graphFile };
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
+    pub const toggle_graph_fit_boxes = settings_module.toggleCommand("toggle-graph-fit-boxes", graph_view_module.fit_boxes);
+    pub const toggle_graph_open_boxes = settings_module.toggleCommand("toggle-graph-open-boxes", graph_view_module.open_boxes);
     pub const call_links_mode = settings_module.toggleCommand("toggle-call-links", call_links_module.enabled);
     pub const auto_hide_scroll_bars_mode = settings_module.toggleCommand("toggle-auto-hide-scroll-bars", scrollbar_module.auto_hide_setting);
     pub const focus_mode = settings_module.toggleCommand("toggle-focus-mode", text_view_module.focus_mode);
@@ -316,6 +318,7 @@ pub const commands = struct {
             try editor.addBuffer(.{ .graph = try GraphView.init(editor.allocator, directory.parentPath(path), .{ .path = path, .line = line }) });
         }
         const graph = editor.focusedGraph() orelse return;
+        editor.useGraphSettings(graph, existing == null);
         const index = graph.index orelse return editor.showMessage("This file isn't in a Zig project", .{});
         const file = index.fileAt(path) orelse return editor.showMessage("This file isn't in the project's code", .{});
         const count = try graph.addFile(file);
@@ -332,6 +335,7 @@ pub const commands = struct {
             null;
         const graph = try GraphView.init(editor.allocator, editor.shownView().directoryPath(), start);
         try editor.addBuffer(.{ .graph = graph });
+        if (editor.focusedGraph()) |shown| editor.useGraphSettings(shown, true);
         if (graph.stats()) |stats| {
             const resolved = stats.typed + stats.unique_name;
             const percent = if (stats.calls == 0) 100 else resolved * 100 / stats.calls;
@@ -963,6 +967,17 @@ pub const Editor = struct {
     pub fn focusedTextView(self: *Editor) ?*TextView {
         if (self.minibuffer) |*open_minibuffer| return &open_minibuffer.input_view;
         return self.mainTextView();
+    }
+
+    /// Gives a graph the graph settings now (its draw keeps them up to date after). A graph
+    /// just made opens the boxes it started with, if boxes come in open.
+    pub fn useGraphSettings(self: *Editor, graph: *GraphView, is_new: bool) void {
+        graph.fits_boxes = self.settings.get(graph_view_module.fit_boxes);
+        graph.opens_boxes = self.settings.get(graph_view_module.open_boxes);
+        if (is_new and graph.opens_boxes) for (graph.nodes.items) |*node| {
+            if (node.is_visible) node.is_open = true;
+        };
+        graph.is_laid_out = false;
     }
 
     /// Closes every graph call links opened: its pane (unless it's the only one), then its
@@ -2339,7 +2354,8 @@ pub const Editor = struct {
             .graph => |*graph_view| {
                 // Boxes fitting their functions or not: when that changes, every box is sized again.
                 const fits = self.settings.get(graph_view_module.fit_boxes);
-                if (graph_view.fits_boxes != fits) {
+                graph_view.opens_boxes = self.settings.get(graph_view_module.open_boxes);
+            if (graph_view.fits_boxes != fits) {
                     graph_view.fits_boxes = fits;
                     graph_view.is_laid_out = false;
                 }

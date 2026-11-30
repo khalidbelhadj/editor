@@ -673,9 +673,10 @@ pub const GraphView = struct {
     pending_tray_placement: ?usize = null,
     /// A whole file just added (`addFile`): its boxes are laid out together once sized.
     pending_file_layout: bool = false,
-    /// Boxes show their whole function (the graph-fit-boxes setting). Set by the editor
-    /// before each draw.
+    /// Boxes show their whole function (the graph-fit-boxes setting), and come in open
+    /// rather than closed (graph-open-boxes). Set by the editor before each draw.
     fits_boxes: bool = false,
+    opens_boxes: bool = false,
     /// What was drawn into last frame: + puts things in the middle of it.
     last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 },
     /// Beside a file, showing the functions its calls lead to (see `initLinked`): boxes
@@ -728,7 +729,7 @@ pub const GraphView = struct {
         if (node.is_visible) return node_index;
         node.is_visible = true;
         node.is_root = true;
-        node.is_open = is_open;
+        node.is_open = is_open or self.opens_boxes;
         node.x = 0;
         node.y = @round(canvas_y);
         try self.addCallsOf(node_index);
@@ -858,7 +859,7 @@ pub const GraphView = struct {
             const edge = self.edges.items[edge_number];
             if (edge.from != root_node or self.nodes.items[edge.to].is_visible) continue;
             self.nodes.items[edge.to].is_visible = true;
-            self.nodes.items[edge.to].is_open = false;
+            self.nodes.items[edge.to].is_open = self.opens_boxes;
             try self.addCallsOf(edge.to);
         }
         self.needs_arranging = true;
@@ -1155,7 +1156,7 @@ pub const GraphView = struct {
             if (!node.is_visible) {
                 node.is_visible = true;
                 node.is_root = true;
-                node.is_open = false;
+                node.is_open = self.opens_boxes;
                 node.x = @round(center_x);
                 node.y = @round(center_y);
                 try self.addCallsOf(node_index);
@@ -2921,7 +2922,7 @@ pub const GraphView = struct {
             if (node.is_visible) continue;
             node.is_visible = true;
             node.is_root = true;
-            node.is_open = false;
+            node.is_open = self.opens_boxes;
             sizeNode(node, code_font, title_font, self.fits_boxes);
             node.x = @round(self.nodes.items[target].x - column_gap - node.width);
             node.y = next_y;
@@ -3883,6 +3884,12 @@ pub const fit_boxes: @import("settings.zig").Setting(bool) = .{
     .default = false,
 };
 
+pub const open_boxes: @import("settings.zig").Setting(bool) = .{
+    .name = "graph-open-boxes",
+    .description = "Boxes come into the graph open, showing their code (TAB opens or closes them after)",
+    .default = false,
+};
+
 /// The Zig project `start` is in: the nearest directory at or above it with a build.zig.
 pub fn findProjectRoot(start: []const u8) ?[]const u8 {
     var candidate = start;
@@ -4099,6 +4106,7 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "pending_tray_placement",
         "pending_file_layout",
         "fits_boxes",
+        "opens_boxes",
         "last_area",
         // A graph beside a file comes back as an ordinary graph (the file's calls it
         // was for aren't kept).

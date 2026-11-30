@@ -472,6 +472,7 @@ pub const CallLinks = struct {
             if (right.shows.view == .graph and right.shows.view.graph.is_linked) return .{ .pane = right, .buffer = right.shows, .is_new = false };
         }
         const graph_buffer = try editor.createBuffer(.{ .graph = try GraphView.initLinked(editor.allocator, index) });
+        editor.useGraphSettings(&graph_buffer.view.graph, true);
         editor.selectPane(source);
         try editor.splitSelectedPane(.side_by_side);
         const right = panes.paneBeside(editor.allocator, editor.layout, source, .right) orelse return error.NoRoomForTheGraph;

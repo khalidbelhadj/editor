@@ -55,6 +55,7 @@ pub const all = .{
     &profiler_overlay.shown_setting,
     &call_links.enabled,
     &graph_view.fit_boxes,
+    &graph_view.open_boxes,
 };
 
 pub const Kind = enum { boolean, integer, choice };
