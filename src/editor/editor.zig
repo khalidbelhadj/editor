@@ -2337,6 +2337,12 @@ pub const Editor = struct {
                 if (results_view.draw(renderer, area, scroll_delta, seconds, mouse)) |id| self.pending_open_from_results = id;
             },
             .graph => |*graph_view| {
+                // Boxes fitting their functions or not: when that changes, every box is sized again.
+                const fits = self.settings.get(graph_view_module.fit_boxes);
+                if (graph_view.fits_boxes != fits) {
+                    graph_view.fits_boxes = fits;
+                    graph_view.is_laid_out = false;
+                }
                 const pointer = graph_view.draw(renderer, self.code_font, self.title_font, area, scroll_delta_x, scroll_delta, seconds, mouse);
                 if (owns_pointer) app.setPointer(pointer);
                 if (graph_view.takeOpenRequest()) |function| self.call_links.pending_graph_open = .{ .graph_pane = pane, .function = function };

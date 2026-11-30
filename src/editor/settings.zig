@@ -22,6 +22,7 @@ const minimap = @import("minimap.zig");
 const scrollbar = @import("scrollbar.zig");
 const profiler_overlay = @import("profiler_overlay.zig");
 const call_links = @import("call_links.zig");
+const graph_view = @import("graph_view.zig");
 
 /// A setting holding a `T`: `bool`, an integer, or an enum (a choice of named values).
 pub fn Setting(comptime T: type) type {
@@ -53,6 +54,7 @@ pub const all = .{
     &scrollbar.auto_hide_setting,
     &profiler_overlay.shown_setting,
     &call_links.enabled,
+    &graph_view.fit_boxes,
 };
 
 pub const Kind = enum { boolean, integer, choice };

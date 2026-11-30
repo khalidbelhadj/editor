@@ -138,6 +138,9 @@ pub const Node = struct {
     /// size, and from there to the whole function (see `toggleFullSize`).
     custom_width: ?f32 = null,
     custom_line_count: ?usize = null,
+    /// Sized to show its whole function (graph-fit-boxes, and not sized by hand). Set
+    /// by `sizeNode`.
+    fits: bool = false,
     /// How many functions call it (worked out the first time it's drawn): its left port
     /// shows when there are any.
     caller_count: ?usize = null,
@@ -156,6 +159,7 @@ pub const Node = struct {
     fn visibleLineCount(self: *const Node) usize {
         if (self.custom_line_count) |count| return std.math.clamp(count, 1, self.lineCount());
         const wanted = self.function.last_line - self.function.first_line + 1 + 2 * resting_context_lines;
+        if (self.fits) return @min(wanted, self.lineCount());
         return @min(wanted, max_visible_lines, self.lineCount());
     }
 
@@ -669,6 +673,9 @@ pub const GraphView = struct {
     pending_tray_placement: ?usize = null,
     /// A whole file just added (`addFile`): its boxes are laid out together once sized.
     pending_file_layout: bool = false,
+    /// Boxes show their whole function (the graph-fit-boxes setting). Set by the editor
+    /// before each draw.
+    fits_boxes: bool = false,
     /// What was drawn into last frame: + puts things in the middle of it.
     last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 },
     /// Beside a file, showing the functions its calls lead to (see `initLinked`): boxes
@@ -1626,7 +1633,7 @@ pub const GraphView = struct {
     fn placeBeside(self: *GraphView, edge: Edge, settled: []const bool, code_font: *const kit.Font, title_font: *const kit.Font) void {
         const node = &self.nodes.items[edge.to];
         const caller = &self.nodes.items[edge.from];
-        sizeNode(node, code_font, title_font);
+        sizeNode(node, code_font, title_font, self.fits_boxes);
         const line_height = code_font.line_height_in_points;
         node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(edge.to))) * line_height, line_height);
         _, const start_y = self.arrowStart(edge, code_font);
@@ -1703,7 +1710,11 @@ pub const GraphView = struct {
     }
 
     /// A box's size: the header (and the code, when it's open).
-    fn sizeNode(node: *Node, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    /// A box's size: its header, and when it's open, its code. With `fits` (the
+    /// graph-fit-boxes setting), a box not sized by hand shows its whole function, every
+    /// line at full width.
+    fn sizeNode(node: *Node, code_font: *const kit.Font, title_font: *const kit.Font, fits: bool) void {
+        node.fits = fits and node.custom_width == null and node.custom_line_count == null;
         const header_width = header_text_left + titleWidth(shownFunction(node), code_font, title_font) + side_padding;
         node.width = @max(node_min_width, @ceil(header_width));
         node.height = headerHeight(code_font);
@@ -1715,8 +1726,17 @@ pub const GraphView = struct {
         var code_width: f32 = 0;
         for (node.lines.items) |line| code_width = @max(code_width, code_font.measureLineWidth(line));
         node.code_width = code_width;
-        const max_width = gutterWidth(node, code_font) + max_code_columns * code_font.measureLineWidth("m") + 2 * side_padding;
-        node.width = @min(max_width, @max(node.width, @ceil(gutterWidth(node, code_font) + code_width + 2 * side_padding)));
+        if (node.fits) {
+            // As wide as the function and a line either side need, however wide that is.
+            const first = node.function.first_line -| resting_context_lines;
+            const end = @min(node.function.last_line + 1 + resting_context_lines, node.lineCount());
+            var function_width: f32 = 0;
+            for (node.lines.items[first..end]) |line| function_width = @max(function_width, code_font.measureLineWidth(line));
+            node.width = @max(node.width, @ceil(gutterWidth(node, code_font) + function_width + 2 * side_padding));
+        } else {
+            const max_width = gutterWidth(node, code_font) + max_code_columns * code_font.measureLineWidth("m") + 2 * side_padding;
+            node.width = @min(max_width, @max(node.width, @ceil(gutterWidth(node, code_font) + code_width + 2 * side_padding)));
+        }
         node.height += @as(f32, @floatFromInt(node.visibleLineCount())) * code_font.line_height_in_points + 2 * header_padding;
     }
 
@@ -1729,7 +1749,7 @@ pub const GraphView = struct {
     fn layOut(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) !void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
-        for (self.nodes.items) |*node| sizeNode(node, code_font, title_font);
+        for (self.nodes.items) |*node| sizeNode(node, code_font, title_font, self.fits_boxes);
         if (!self.needs_arranging) return;
         self.needs_arranging = false;
         const allocator = self.allocator;
@@ -2476,7 +2496,7 @@ pub const GraphView = struct {
                     const code_height = start.height + moved_y / self.zoom - headerHeight(code_font) - 2 * header_padding;
                     node.custom_line_count = @intFromFloat(@max(1, @round(code_height / line_height)));
                 }
-                sizeNode(node, code_font, title_font);
+                sizeNode(node, code_font, title_font, self.fits_boxes);
                 node.code_scroll = clampScroll(node, node.code_scroll, line_height);
                 // Its arrows' lanes were for its old size: they go straight to it now.
                 for (self.edges.items) |*edge| {
@@ -2567,9 +2587,32 @@ pub const GraphView = struct {
     ///                                             └─────────────────────────────────┘
     fn toggleFullSize(self: *GraphView, index: usize, code_font: *const kit.Font, title_font: *const kit.Font) void {
         const node = &self.nodes.items[index];
+        self.setFullSize(index, node.custom_width == null and node.custom_line_count == null or !node.is_open, code_font, title_font);
+    }
+
+    /// e: the selected boxes grow to show their whole functions, or (when they all do
+    /// already) go back to the usual size. Returns false with nothing selected.
+    pub fn fitSelection(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) bool {
+        var any_selected = false;
+        var all_full = true;
+        for (self.nodes.items) |node| {
+            if (!node.is_visible or !node.is_selected) continue;
+            any_selected = true;
+            const is_full = node.is_open and node.custom_width != null and node.custom_line_count != null;
+            all_full = all_full and is_full;
+        }
+        if (!any_selected) return false;
+        for (self.nodes.items, 0..) |node, index| {
+            if (node.is_visible and node.is_selected) self.setFullSize(index, !all_full, code_font, title_font);
+        }
+        return true;
+    }
+
+    /// A box at its whole function's size (opening it), or back to the usual size.
+    fn setFullSize(self: *GraphView, index: usize, full: bool, code_font: *const kit.Font, title_font: *const kit.Font) void {
+        const node = &self.nodes.items[index];
         const line_height = code_font.line_height_in_points;
-        const is_usual_size = node.custom_width == null and node.custom_line_count == null;
-        if (is_usual_size or !node.is_open) {
+        if (full) {
             // The function and a line either side, all of it.
             const first = node.function.first_line -| resting_context_lines;
             const end = @min(node.function.last_line + 1 + resting_context_lines, node.lineCount());
@@ -2861,7 +2904,7 @@ pub const GraphView = struct {
             node.is_visible = true;
             node.is_root = true;
             node.is_open = false;
-            sizeNode(node, code_font, title_font);
+            sizeNode(node, code_font, title_font, self.fits_boxes);
             node.x = @round(self.nodes.items[target].x - column_gap - node.width);
             node.y = next_y;
             self.slideBelowBoxesInTheWay(caller);
@@ -2875,11 +2918,17 @@ pub const GraphView = struct {
     // ---- Trays (structs, with their methods in them) ----
 
     /// A box moves with the selection if it's selected, or another box in its tray is.
+    /// Whether a box moves when the selection's dragged: it's selected, or its tray was
+    /// added on its own and is selected. A method moves on its own (its tray grows round
+    /// wherever it goes), so methods can be put in any order in their tray.
     fn movesWithSelection(self: *const GraphView, index: usize) bool {
         const node = &self.nodes.items[index];
         if (node.is_selected) return true;
         const container = node.container orelse return false;
-        return self.isTraySelected(container);
+        for (self.pinned_trays.items) |pinned| {
+            if (pinned.container == container and pinned.is_selected) return true;
+        }
+        return false;
     }
 
     /// Whether a tray is part of the selection: it's selected itself (added on its own),
@@ -3719,6 +3768,14 @@ fn cubicBezier(p0: [2]f32, p1: [2]f32, p2: [2]f32, p3: [2]f32, t: f32) [2]f32 {
 }
 
 pub const commands = struct {
+    pub const fit_selected = Command{ .name = "graph-fit-selected", .description = "Grow the selected boxes to show their whole functions, or put them back", .run = fitSelected };
+
+    fn fitSelected(context: *Context) !void {
+        const editor = context.editor;
+        const graph = editor.focusedGraph() orelse return;
+        if (!graph.fitSelection(editor.code_font, editor.title_font)) editor.showMessage("Select some boxes first", .{});
+    }
+
     pub const toggle_all = Command{ .name = "graph-toggle-all", .description = "Show or hide the code in every box", .run = toggleAll };
     pub const remove_selected = Command{ .name = "graph-remove-selected", .description = "Take the selected boxes out of the graph", .run = removeSelected_ };
     pub const arrange = Command{ .name = "graph-arrange", .description = "Lay the boxes out in columns again", .run = arrange_ };
@@ -3792,6 +3849,7 @@ pub const keymap = [_]command.Binding{
     bind("a", &commands.arrange),
     bind("+", &commands.add),
     bind("o", &commands.add_file),
+    bind("e", &commands.fit_selected),
     bind("g", &commands.layout_grid),
     bind("h", &commands.layout_hierarchy),
     bind("f", &commands.layout_force),
@@ -3799,6 +3857,12 @@ pub const keymap = [_]command.Binding{
     bind("<delete>", &commands.remove_selected),
     bind("q", &commands.back),
     bind("RET", &commands.open_function),
+};
+
+pub const fit_boxes: @import("settings.zig").Setting(bool) = .{
+    .name = "graph-fit-boxes",
+    .description = "Boxes in the graph grow to show their whole function (unless sized by hand)",
+    .default = false,
 };
 
 /// The Zig project `start` is in: the nearest directory at or above it with a build.zig.
@@ -4016,6 +4080,7 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "pending_placement",
         "pending_tray_placement",
         "pending_file_layout",
+        "fits_boxes",
         "last_area",
         // A graph beside a file comes back as an ordinary graph (the file's calls it
         // was for aren't kept).
@@ -4034,6 +4099,7 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "code_scrollbar",
         "caller_count",
         "code_width",
+        "fits",
         "width",
         "height",
         // Only for the moment: selected, or being dragged.
