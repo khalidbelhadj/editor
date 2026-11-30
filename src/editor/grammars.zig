@@ -92,15 +92,100 @@ pub const language_grammars = [_]LanguageGrammar{
     // Metal is C++ with a few GPU words: what a function is (kernel, vertex, fragment),
     // which memory a pointer points into, the vector and matrix types, and [[attributes]].
     .{ .language = .metal, .grammar = "cpp", .extra_highlights = metal_highlights, .definitions = cpp_definitions },
-    .{ .language = .json, .grammar = "json" },
+    .{ .language = .json, .grammar = "json", .definitions = json_definitions },
     .{ .language = .python, .grammar = "python", .definitions = python_definitions },
-    .{ .language = .markdown, .grammar = "markdown" },
-    .{ .language = .javascript, .grammar = "javascript", .extra_highlights = jsx_highlights },
-    .{ .language = .typescript, .grammar = "typescript" },
-    .{ .language = .tsx, .grammar = "tsx", .extra_highlights = jsx_highlights },
+    .{ .language = .markdown, .grammar = "markdown", .definitions = markdown_definitions },
+    .{ .language = .javascript, .grammar = "javascript", .extra_highlights = jsx_highlights, .definitions = javascript_definitions },
+    .{ .language = .typescript, .grammar = "typescript", .definitions = typescript_definitions },
+    .{ .language = .tsx, .grammar = "tsx", .extra_highlights = jsx_highlights, .definitions = typescript_definitions },
     .{ .language = .html, .grammar = "html" },
     .{ .language = .css, .grammar = "css" },
 };
+
+// JavaScript's definitions: functions (a function kept in a const counts), classes,
+// methods, variables and parameters. Imports name things defined elsewhere.
+const javascript_definitions =
+    \\(program) @scope
+    \\(class_body) @scope
+    \\(statement_block) @scope.local
+    \\(function_declaration) @scope.local
+    \\(generator_function_declaration) @scope.local
+    \\(function_expression) @scope.local
+    \\(arrow_function) @scope.local
+    \\(method_definition) @scope.local
+    \\(for_statement) @scope.local
+    \\(for_in_statement) @scope.local
+    \\(catch_clause) @scope.local
+    \\(function_declaration name: (identifier) @name) @definition.function
+    \\(generator_function_declaration name: (identifier) @name) @definition.function
+    \\(method_definition name: (property_identifier) @name) @definition.function
+    \\; A function kept in a const is a function (it wins over the plain variable below).
+    \\(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function
+    \\(variable_declarator name: (identifier) @name) @definition.variable
+    \\(catch_clause parameter: (identifier) @name) @definition.variable
+    \\(import_specifier name: (identifier) @name) @definition.import
+    \\(import_clause (identifier) @name) @definition.import
+    \\(class_declaration name: (identifier) @name) @definition.type
+    \\(field_definition property: (property_identifier) @name) @definition.field
+    \\(formal_parameters (identifier) @name) @definition.parameter
+    \\(formal_parameters (assignment_pattern left: (identifier) @name)) @definition.parameter
+    \\(arrow_function parameter: (identifier) @name) @definition.parameter
+    \\
+;
+
+// TypeScript's (and TSX's): JavaScript's, with its own declarations (interfaces, type
+// aliases, enums, fields) and parameters written the TypeScript way.
+const typescript_definitions =
+    \\(program) @scope
+    \\(class_body) @scope
+    \\(statement_block) @scope.local
+    \\(function_declaration) @scope.local
+    \\(generator_function_declaration) @scope.local
+    \\(function_expression) @scope.local
+    \\(arrow_function) @scope.local
+    \\(method_definition) @scope.local
+    \\(for_statement) @scope.local
+    \\(for_in_statement) @scope.local
+    \\(catch_clause) @scope.local
+    \\(interface_body) @scope
+    \\(function_declaration name: (identifier) @name) @definition.function
+    \\(generator_function_declaration name: (identifier) @name) @definition.function
+    \\(method_definition name: (property_identifier) @name) @definition.function
+    \\; A function kept in a const is a function (it wins over the plain variable below).
+    \\(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @definition.function
+    \\(variable_declarator name: (identifier) @name) @definition.variable
+    \\(catch_clause parameter: (identifier) @name) @definition.variable
+    \\(import_specifier name: (identifier) @name) @definition.import
+    \\(import_clause (identifier) @name) @definition.import
+    \\; Its classes, interfaces and type aliases are named by a type_identifier.
+    \\(class_declaration name: (type_identifier) @name) @definition.type
+    \\(abstract_class_declaration name: (type_identifier) @name) @definition.type
+    \\(interface_declaration name: (type_identifier) @name) @definition.type
+    \\(type_alias_declaration name: (type_identifier) @name) @definition.type
+    \\(enum_declaration name: (identifier) @name) @definition.type
+    \\(method_signature name: (property_identifier) @name) @definition.function
+    \\(public_field_definition name: (property_identifier) @name) @definition.field
+    \\(property_signature name: (property_identifier) @name) @definition.field
+    \\(required_parameter pattern: (identifier) @name) @definition.parameter
+    \\(optional_parameter pattern: (identifier) @name) @definition.parameter
+    \\
+;
+
+// Markdown's headings, for M-g i: the document's outline.
+const markdown_definitions =
+    \\(document) @scope
+    \\; A heading names its section (the heading and what follows, up to the next one as big).
+    \\(section (atx_heading heading_content: (inline) @name)) @definition.heading
+    \\(section (setext_heading heading_content: (paragraph) @name)) @definition.heading
+    \\
+;
+
+// JSON's keys, nested ones under their parents' (`compilerOptions.strict`).
+const json_definitions =
+    \\(document) @scope
+    \\(pair key: (string (string_content) @name)) @definition.key
+    \\
+;
 
 /// JSX's tags and attributes, which JavaScript's own highlighting leaves plain (it keeps
 /// them in a separate query). For .js/.jsx and .tsx: TypeScript's grammar has no JSX.

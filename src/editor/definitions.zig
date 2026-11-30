@@ -50,6 +50,10 @@ pub const Kind = enum {
     namespace,
     /// A C prototype, `int add(int a);`: the function itself is preferred.
     declaration,
+    /// A Markdown heading (it names its section).
+    heading,
+    /// A JSON key.
+    key,
     other,
 
     fn fromCapture(name: []const u8) Kind {
@@ -574,11 +578,16 @@ pub fn collect(memory: std.mem.Allocator, grammar: *const grammars.Grammar, text
         }
         const name = name_node orelse continue;
         const node = definition_node orelse continue;
-        // Two patterns can find the same name (C++'s add to C's): the first is kept.
-        const is_repeat = for (found.items) |earlier| {
-            if (c.ts_node_start_byte(earlier.name) == c.ts_node_start_byte(name)) break true;
-        } else false;
-        if (!is_repeat) try found.append(memory, .{ .name = name, .node = node, .kind = kind });
+        // Two patterns can find the same name (C++'s add to C's): the first is kept, but
+        // a function wins over a variable (JavaScript's `const f = () => ...`).
+        const earlier_index = for (found.items, 0..) |earlier, at| {
+            if (c.ts_node_start_byte(earlier.name) == c.ts_node_start_byte(name)) break at;
+        } else null;
+        if (earlier_index) |at| {
+            if (kind == .function and found.items[at].kind == .variable) found.items[at] = .{ .name = name, .node = node, .kind = kind };
+        } else {
+            try found.append(memory, .{ .name = name, .node = node, .kind = kind });
+        }
     }
 
     // Which definition each node is, to find what each one is declared in.
@@ -588,7 +597,9 @@ pub fn collect(memory: std.mem.Allocator, grammar: *const grammars.Grammar, text
     const definitions = try memory.alloc(Definition, found.items.len);
     for (found.items, definitions) |item, *definition| {
         definition.* = .{
-            .name = nodeText(text, item.name),
+            // Without what follows it on its line (an underlined Markdown heading's name
+            // is its whole line, line break and all).
+            .name = std.mem.trimEnd(u8, nodeText(text, item.name), " \t\r\n"),
             .name_start = c.ts_node_start_byte(item.name),
             .kind = item.kind,
             .start = c.ts_node_start_byte(item.node),
@@ -616,7 +627,7 @@ pub fn collect(memory: std.mem.Allocator, grammar: *const grammars.Grammar, text
             }
             if (definition.container == null) if (definition_at.get(id)) |outer| {
                 const outer_kind = found.items[outer].kind;
-                if (outer_kind != .function and outer_kind != .declaration) definition.container = nodeText(text, found.items[outer].name);
+                if (outer_kind != .function and outer_kind != .declaration) definition.container = std.mem.trimEnd(u8, nodeText(text, found.items[outer].name), " \t\r\n");
             };
         }
         // Python's self.x = ... is set in a method, but it's the object's.
@@ -933,4 +944,82 @@ test "paths lose their . and .. parts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("/p/src/kit/x.zig", try normalizePath(arena.allocator(), "/p/src/editor/../kit/./x.zig"));
+}
+
+/// The names a language's definitions query finds in `text`, with their kinds, or null
+/// when that language's grammar isn't installed.
+fn definitionsIn(memory: std.mem.Allocator, registry: *grammars.Registry, language: syntax.Language, text: []const u8) !?[]Definition {
+    const grammar = registry.forLanguage(language) orelse return null;
+    // A query that doesn't compile against the grammar leaves `definitions` unset.
+    if (grammar.definitions == null) return error.DefinitionsQueryDidNotCompile;
+    const parser = c.ts_parser_new() orelse return error.OutOfMemory;
+    defer c.ts_parser_delete(parser);
+    if (!c.ts_parser_set_language(parser, grammar.language)) return error.IncompatibleGrammar;
+    const tree = c.ts_parser_parse_string(parser, null, text.ptr, @intCast(text.len)) orelse return error.ParseFailed;
+    defer c.ts_tree_delete(tree);
+    return try collect(memory, grammar, text, c.ts_tree_root_node(tree));
+}
+
+fn expectDefinition(found: []const Definition, name: []const u8, kind: Kind) !void {
+    for (found) |definition| {
+        if (std.mem.eql(u8, definition.name, name) and definition.kind == kind) return;
+    }
+    std.debug.print("no {s} named {s} among:\n", .{ @tagName(kind), name });
+    for (found) |definition| std.debug.print("  {s} {s}\n", .{ @tagName(definition.kind), definition.name });
+    return error.TestExpectedDefinition;
+}
+
+test "definitions in Markdown, JSON, JavaScript and TypeScript (with their grammars installed)" {
+    const home = std.mem.span(c.getenv("HOME") orelse return error.SkipZigTest);
+    var registry = try grammars.Registry.init(testing.allocator, home);
+    defer registry.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const memory = arena.allocator();
+
+    if (try definitionsIn(memory, &registry, .markdown, "# Title\n\nText.\n\n## Part one\n\nMore.\n\nSetext\n======\n")) |found| {
+        try expectDefinition(found, "Title", .heading);
+        try expectDefinition(found, "Part one", .heading);
+        try expectDefinition(found, "Setext", .heading);
+    }
+    if (try definitionsIn(memory, &registry, .json, "{ \"name\": \"kit\", \"compilerOptions\": { \"strict\": true } }\n")) |found| {
+        try expectDefinition(found, "name", .key);
+        try expectDefinition(found, "strict", .key);
+        for (found) |definition| if (std.mem.eql(u8, definition.name, "strict")) {
+            try testing.expectEqualStrings("compilerOptions", definition.container.?);
+        };
+    }
+    const script =
+        \\import { join } from "path";
+        \\function main(argument) { const local = 1; }
+        \\const handler = (event) => event;
+        \\class Widget { draw(size) {} }
+        \\
+    ;
+    if (try definitionsIn(memory, &registry, .javascript, script)) |found| {
+        try expectDefinition(found, "main", .function);
+        try expectDefinition(found, "handler", .function);
+        try expectDefinition(found, "Widget", .type);
+        try expectDefinition(found, "draw", .function);
+        try expectDefinition(found, "argument", .parameter);
+    }
+    const typed =
+        \\interface Shape { area(): number; name: string }
+        \\type Id = string;
+        \\enum Colour { Red }
+        \\class Square implements Shape { side = 1; area(): number { return 1; } }
+        \\function scale(shape: Shape, by?: number) {}
+        \\
+    ;
+    for ([_]syntax.Language{ .typescript, .tsx }) |language| {
+        if (try definitionsIn(memory, &registry, language, typed)) |found| {
+            try expectDefinition(found, "Shape", .type);
+            try expectDefinition(found, "Id", .type);
+            try expectDefinition(found, "Colour", .type);
+            try expectDefinition(found, "Square", .type);
+            try expectDefinition(found, "scale", .function);
+            try expectDefinition(found, "shape", .parameter);
+            try expectDefinition(found, "by", .parameter);
+        }
+    }
 }

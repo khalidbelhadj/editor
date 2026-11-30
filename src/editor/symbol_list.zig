@@ -188,6 +188,8 @@ pub const SymbolList = struct {
                 .variable, .constant => if (isTypeValue(text[@min(definition.name_start + definition.name.len, text.len)..definition.end])) "type" else "constant",
                 .macro => "macro",
                 .namespace => "namespace",
+                .heading => "heading",
+                .key => "key",
                 else => continue,
             };
             const line = buffer.lineOf(definition.name_start);
@@ -198,7 +200,8 @@ pub const SymbolList = struct {
             const line_kinds: ?[]const syntax.TokenKind = if (highlighted.len == line_end - line_start) try memory.dupe(syntax.TokenKind, highlighted) else null;
             const name_offset = definition.name_start - line_start;
             // "Editor.draw" for a method: its type's name, then its own.
-            const owner = if (definition.container) |container| if (std.mem.eql(u8, container, definition.name)) null else container else null;
+            // (Not for a heading: a section's under its parent's heading, but it's not named by it.)
+            const owner = if (definition.kind == .heading) null else if (definition.container) |container| if (std.mem.eql(u8, container, definition.name)) null else container else null;
             const qualified_name = if (owner) |name_of_owner| try std.fmt.allocPrint(memory, "{s}.{s}", .{ name_of_owner, definition.name }) else try memory.dupe(u8, definition.name);
             const own_name_start = if (owner) |name_of_owner| name_of_owner.len + 1 else 0;
             const name_kinds = try memory.alloc(syntax.TokenKind, qualified_name.len);
