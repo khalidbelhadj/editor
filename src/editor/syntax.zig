@@ -36,6 +36,13 @@ pub const Language = enum {
     json,
     python,
     markdown,
+    /// JavaScript, JSX too (.js, .jsx, .mjs, .cjs).
+    javascript,
+    typescript,
+    /// TypeScript with JSX.
+    tsx,
+    html,
+    css,
 
     /// The name shown for it (in the modeline), or null for plain text.
     pub fn displayName(self: Language) ?[]const u8 {
@@ -49,6 +56,11 @@ pub const Language = enum {
             .json => "JSON",
             .python => "Python",
             .markdown => "Markdown",
+            .javascript => "JavaScript",
+            .typescript => "TypeScript",
+            .tsx => "TSX",
+            .html => "HTML",
+            .css => "CSS",
         };
     }
 
@@ -64,6 +76,11 @@ pub const Language = enum {
             .{ .language = .json, .extensions = &.{".json"} },
             .{ .language = .python, .extensions = &.{".py"} },
             .{ .language = .markdown, .extensions = &.{ ".md", ".markdown" } },
+            .{ .language = .javascript, .extensions = &.{ ".js", ".jsx", ".mjs", ".cjs" } },
+            .{ .language = .typescript, .extensions = &.{ ".ts", ".mts", ".cts" } },
+            .{ .language = .tsx, .extensions = &.{".tsx"} },
+            .{ .language = .html, .extensions = &.{ ".html", ".htm" } },
+            .{ .language = .css, .extensions = &.{".css"} },
         };
         for (rules) |rule| {
             for (rule.extensions) |extension| {
@@ -85,4 +102,9 @@ test "languages by file name" {
     try std.testing.expectEqual(Language.c, Language.forPath("x.h"));
     try std.testing.expectEqual(Language.markdown, Language.forPath("README.md"));
     try std.testing.expectEqual(Language.plain, Language.forPath("notes.txt"));
+    try std.testing.expectEqual(Language.javascript, Language.forPath("app.jsx"));
+    try std.testing.expectEqual(Language.typescript, Language.forPath("types.d.ts"));
+    try std.testing.expectEqual(Language.tsx, Language.forPath("App.tsx"));
+    try std.testing.expectEqual(Language.html, Language.forPath("index.html"));
+    try std.testing.expectEqual(Language.css, Language.forPath("site.css"));
 }

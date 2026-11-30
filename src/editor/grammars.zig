@@ -31,6 +31,9 @@ pub const Installable = struct {
     version: []const u8,
     /// Where in the repository its src/ and queries/ are ("" for the top).
     path: []const u8 = "",
+    /// Where its queries/ is, when that's somewhere else (TypeScript's two grammars,
+    /// in typescript/ and tsx/, share queries/ at the top). Null: in `path`.
+    queries_path: ?[]const u8 = null,
     /// Grammars whose highlighting query this one's adds to (C++'s adds to C's), installed
     /// with it and read before it.
     inherits: []const []const u8 = &.{},
@@ -49,6 +52,13 @@ pub const installable = [_]Installable{
     .{ .name = "json", .repository = "https://github.com/tree-sitter/tree-sitter-json", .version = "v0.24.8", .first_pattern_wins = true },
     .{ .name = "python", .repository = "https://github.com/tree-sitter/tree-sitter-python", .version = "v0.25.0" },
     .{ .name = "markdown", .repository = "https://github.com/tree-sitter-grammars/tree-sitter-markdown", .version = "v0.5.4", .path = "tree-sitter-markdown" },
+    // The web. JavaScript stays at 0.23, the version TypeScript's grammars are built
+    // from: their highlighting adds to JavaScript's, so the two have to agree.
+    .{ .name = "javascript", .repository = "https://github.com/tree-sitter/tree-sitter-javascript", .version = "v0.23.1" },
+    .{ .name = "typescript", .repository = "https://github.com/tree-sitter/tree-sitter-typescript", .version = "v0.23.2", .path = "typescript", .queries_path = "", .inherits = &.{"javascript"} },
+    .{ .name = "tsx", .repository = "https://github.com/tree-sitter/tree-sitter-typescript", .version = "v0.23.2", .path = "tsx", .queries_path = "", .inherits = &.{"javascript"} },
+    .{ .name = "html", .repository = "https://github.com/tree-sitter/tree-sitter-html", .version = "v0.23.2" },
+    .{ .name = "css", .repository = "https://github.com/tree-sitter/tree-sitter-css", .version = "v0.25.0" },
 };
 
 /// Which grammar colours each language, and patterns to add after the grammar's own
@@ -85,7 +95,22 @@ pub const language_grammars = [_]LanguageGrammar{
     .{ .language = .json, .grammar = "json" },
     .{ .language = .python, .grammar = "python", .definitions = python_definitions },
     .{ .language = .markdown, .grammar = "markdown" },
+    .{ .language = .javascript, .grammar = "javascript", .extra_highlights = jsx_highlights },
+    .{ .language = .typescript, .grammar = "typescript" },
+    .{ .language = .tsx, .grammar = "tsx", .extra_highlights = jsx_highlights },
+    .{ .language = .html, .grammar = "html" },
+    .{ .language = .css, .grammar = "css" },
 };
+
+/// JSX's tags and attributes, which JavaScript's own highlighting leaves plain (it keeps
+/// them in a separate query). For .js/.jsx and .tsx: TypeScript's grammar has no JSX.
+const jsx_highlights =
+    \\(jsx_opening_element name: (identifier) @tag)
+    \\(jsx_closing_element name: (identifier) @tag)
+    \\(jsx_self_closing_element name: (identifier) @tag)
+    \\(jsx_attribute (property_identifier) @attribute)
+    \\
+;
 
 const metal_highlights =
     \\([(identifier) (type_identifier) (primitive_type)] @keyword
@@ -437,6 +462,7 @@ fn kindForCapture(name: []const u8) ?TokenKind {
         .{ .prefix = "text.reference", .kind = .constant },
         .{ .prefix = "markup.link", .kind = .constant },
         .{ .prefix = "punctuation.special", .kind = .keyword }, // Markdown's #, -, >
+        .{ .prefix = "tag", .kind = .keyword }, // HTML and JSX tags, CSS selectors like div
         .{ .prefix = "variable.declaration", .kind = .variable_name },
         // @import and @cImport stay the builtin colour, like the other @functions.
         .{ .prefix = "keyword.import", .kind = .builtin },
@@ -561,7 +587,7 @@ pub const Installation = struct {
     /// grammar's own scanner, if it has one) into a shared library, keep the query.
     const script =
         \\set -e
-        \\directory="$1"; repository="$2"; version="$3"; name="$4"; path="$5"
+        \\directory="$1"; repository="$2"; version="$3"; name="$4"; path="$5"; queries="$6"
         \\mkdir -p "$directory"
         \\rm -rf "$directory/source"
         \\git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$version" "$repository" "$directory/source"
@@ -577,7 +603,7 @@ pub const Installation = struct {
         \\export SDKROOT="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
         \\"$compiler" -O2 -std=c11 -shared -fPIC -I "$source" "$@" -o "$directory/$name.dylib.new"
         \\mv "$directory/$name.dylib.new" "$directory/$name.dylib"
-        \\cp "$directory/source/$path/queries/highlights.scm" "$directory/highlights.scm"
+        \\cp "$directory/source/$queries/queries/highlights.scm" "$directory/highlights.scm"
         \\rm -rf "$directory/source"
     ;
 
@@ -595,7 +621,7 @@ pub const Installation = struct {
         const directory = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ grammars_directory, grammar.name }) catch return false;
         defer self.allocator.free(directory);
         const result = std.process.run(self.allocator, io, .{
-            .argv = &.{ "/bin/sh", "-c", script, "install-grammar", directory, grammar.repository, grammar.version, grammar.name, grammar.path },
+            .argv = &.{ "/bin/sh", "-c", script, "install-grammar", directory, grammar.repository, grammar.version, grammar.name, grammar.path, grammar.queries_path orelse grammar.path },
         }) catch |err| {
             self.failure = std.fmt.allocPrint(self.allocator, "{s}", .{@errorName(err)}) catch null;
             return false;
