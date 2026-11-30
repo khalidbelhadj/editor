@@ -1,19 +1,25 @@
 //! A minibuffer source listing where a name might be defined, when M-. can't tell which
-//! of a few it is: each one's line, and where it is. Typing fuzzy-filters them (by the
-//! line or the file). The most likely is first.
+//! of a few it is: each one's line, in its syntax colours, and where it is. Typing
+//! fuzzy-filters them (by the line or the file). The most likely is first.
 //!
 //!   pub fn draw(self: *Widget) void {        src/widget.zig:12
 //!   pub fn draw(self: *Panel) void {         src/panel.zig:40
 
 const std = @import("std");
+const kit = @import("kit");
 const fuzzy = @import("fuzzy.zig");
+const syntax = @import("syntax.zig");
+const theme = @import("theme.zig");
+const highlightText = @import("syntax_tree.zig").highlightText;
+const drawCode = @import("symbol_list.zig").drawCode;
 const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
 const definitions = @import("definitions.zig");
 
 pub const Entry = struct {
-    /// The definition's line, trimmed.
+    /// The definition's line, trimmed, and each byte's colour (null without a grammar).
     name: []const u8,
+    name_kinds: ?[]const syntax.TokenKind,
     /// Where it is, from the project's top: "src/widget.zig:12".
     detail: []const u8,
     /// Where to go.
@@ -38,8 +44,12 @@ pub const DefinitionList = struct {
                 std.mem.trimStart(u8, location.path[project_root.len..], "/")
             else
                 location.path;
+            const line_text = try memory.dupe(u8, location.line_text);
             entry.* = .{
-                .name = try memory.dupe(u8, location.line_text),
+                .name = line_text,
+                // Coloured as its file's language, from its line alone (a line cut short,
+                // like "pub fn run(", still colours as far as it goes).
+                .name_kinds = highlightText(memory, syntax.Language.forPath(location.path), line_text),
                 .detail = try std.fmt.allocPrint(memory, "{s}:{d}", .{ relative, location.line + 1 }),
                 .path = try memory.dupe(u8, location.path),
                 .position = location.position,
@@ -76,6 +86,17 @@ pub const DefinitionList = struct {
 
     pub fn promptLabel(self: *const DefinitionList, buffer: []u8) []const u8 {
         return std.fmt.bufPrint(buffer, "Where {s} is defined: ", .{self.symbol}) catch "Definition: ";
+    }
+
+    /// One row: the line in its colours, with what's typed marked (cut off at
+    /// `name_right`), then where it is, shortened to fit.
+    pub fn drawRow(self: *const DefinitionList, renderer: *kit.Renderer, font: *const kit.Font, index: usize, input: []const u8, left: f32, y: f32, name_right: f32, details_x: f32, right: f32) void {
+        const entry = self.entries[index];
+        var matched = [_]bool{false} ** 512;
+        fuzzy.markMatches(entry.name[0..@min(entry.name.len, matched.len)], input, &matched);
+        drawCode(renderer, font, entry.name, entry.name_kinds, &matched, left, y, name_right);
+        var detail_buffer: [1024]u8 = undefined;
+        renderer.drawText(font, kit.fitPath(&detail_buffer, entry.detail, font, @max(0, right - details_x)), details_x, y, theme.annotation);
     }
 
     pub fn accept(self: *const DefinitionList, list: *const Minibuffer) minibuffer.Action {

@@ -544,6 +544,11 @@ pub const Minibuffer = struct {
                 self.source.symbol_list.drawRow(renderer, font, index, self.input(), left, row_y, details_x - 2 * character_width, details_x, right);
                 continue;
             }
+            if (self.source == .definition_list) {
+                const right = area.x + area.width - theme.side_padding;
+                self.source.definition_list.drawRow(renderer, font, index, self.input(), left, row_y, details_x - 2 * character_width, details_x, right);
+                continue;
+            }
 
             const full_name = self.source.name(index);
             // Long names are shortened to fit the column: file-list entries are paths, so

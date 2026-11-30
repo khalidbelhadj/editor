@@ -290,7 +290,7 @@ pub const SymbolList = struct {
 
 /// Monospaced code in its syntax colours (plain without `kinds`), with `matched`
 /// characters in the match colour, stopping at `right`.
-fn drawCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, matched: []const bool, x: f32, y: f32, right: f32) void {
+pub fn drawCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, matched: []const bool, x: f32, y: f32, right: f32) void {
     const character_width = font.measureLineWidth("m");
     const fits: usize = @intFromFloat(@max(0, (right - x) / character_width));
     const shown = text[0..@min(text.len, fits)];
