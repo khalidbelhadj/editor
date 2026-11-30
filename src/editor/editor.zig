@@ -188,6 +188,10 @@ pub const commands = struct {
     fn reloadEditor(context: *Context) !void {
         const editor = context.editor;
         if (editor.reload_build != null) return editor.showMessage("Already building", .{});
+        // A session keeps a file's unsaved text, not a diff's.
+        for (editor.buffers.items) |open_buffer| if (open_buffer.view == .diff) if (open_buffer.view.diff.unsavedFile()) |file| {
+            return editor.showMessage("{s} has unsaved changes in a diff: save them (C-x C-s) first", .{directory.lastPathComponent(file.path())});
+        };
         editor.reload_build = try session.Build.start(editor.allocator, editor.io);
         editor.showMessage("Building...", .{});
     }
@@ -212,11 +216,11 @@ pub const commands = struct {
     fn killBuffer(context: *Context) !void {
         const editor = context.editor;
         if (editor.minibuffer != null) return;
-        if (editor.mainTextView()) |text_view| {
-            if (text_view.file.buffer.is_modified and context.previous_command != &kill_buffer) {
-                return editor.showMessage("{s} has unsaved changes: C-x k again to close it anyway", .{directory.lastPathComponent(text_view.path())});
-            }
-        }
+        // A file with unsaved changes, or a diff whose right side has them.
+        const unsaved: ?*const FileBuffer = if (editor.focusedDiff()) |diff_view| diff_view.unsavedFile() else if (editor.mainTextView()) |text_view| (if (text_view.file.buffer.is_modified) text_view.file else null) else null;
+        if (unsaved) |file| if (context.previous_command != &kill_buffer) {
+            return editor.showMessage("{s} has unsaved changes: C-x k again to close it anyway", .{directory.lastPathComponent(file.path())});
+        };
         editor.closeBuffer(editor.shownIndex());
     }
 
@@ -402,8 +406,12 @@ const text_view_commands = command.collect(&.{ text_view_module.commands, comman
 const dired_commands = command.collect(&.{ dired_module.commands, commands });
 const text_view_keymaps = [_][]const command.Binding{ &text_view_module.keymap, &global_keymap };
 const dired_keymaps = [_][]const command.Binding{ &dired_module.keymap, &global_keymap };
-const diff_commands = command.collect(&.{ diff_view_module.commands, commands });
-const diff_keymaps = [_][]const command.Binding{ &diff_view_module.keymap, &global_keymap };
+const diff_commands = command.collect(&.{ diff_view_module.commands, text_view_module.commands, commands });
+const diff_keymaps = [_][]const command.Binding{ &diff_view_module.keymap, &diff_view_module.edit_keymap, &text_view_module.keymap, &global_keymap };
+/// A diff's keys go to one of its sides, a text view: on a read-only side single letters
+/// are the diff's commands; on the editable side they type.
+const diff_read_only_keymap = diff_view_module.keymap ++ diff_view_module.edit_keymap ++ text_view_module.keymap;
+const diff_editable_keymap = diff_view_module.edit_keymap ++ text_view_module.keymap;
 const status_commands = command.collect(&.{ status_view_module.commands, commands });
 const status_keymaps = [_][]const command.Binding{ &status_view_module.keymap, &global_keymap };
 const commit_commands = command.collect(&.{ commit_view_module.commands, commands });
@@ -847,6 +855,7 @@ pub const Editor = struct {
         const edit_count_before = if (view_before) |text_view| text_view.file.buffer.edit_count else 0;
         to_run.run(&context) catch |err| switch (err) {
             error.UnsavedChanges => {}, // openPath already said so
+            error.ReadOnly => self.showMessage("Read-only", .{}),
             else => self.showError(err),
         };
         // Any edit to what's typed in the minibuffer filters its list again.
@@ -873,7 +882,10 @@ pub const Editor = struct {
         return switch (self.shownView().*) {
             .text => .{ .keymap = &text_view_module.keymap, .self_insert = &text_view_module.commands.self_insert },
             .directory => .{ .keymap = &dired_module.keymap, .self_insert = null },
-            .diff => .{ .keymap = &diff_view_module.keymap, .self_insert = null },
+            .diff => |*diff_view| .{
+                .keymap = if (diff_view.focusIsReadOnly()) &diff_read_only_keymap else &diff_editable_keymap,
+                .self_insert = &text_view_module.commands.self_insert,
+            },
             .status => .{ .keymap = &status_view_module.keymap, .self_insert = null },
             .commit => .{ .keymap = &commit_view_module.keymap, .self_insert = null },
             .results => .{ .keymap = &results_view_module.keymap, .self_insert = null },
@@ -915,7 +927,10 @@ pub const Editor = struct {
 
     /// The file in the main view, if it's showing one (even while the minibuffer is open).
     pub fn mainTextView(self: *Editor) ?*TextView {
-        return if (self.selected.text_view) |*text_view| text_view else null;
+        if (self.selected.text_view) |*text_view| return text_view;
+        // A diff: the side keys go to.
+        if (self.focusedDiff()) |diff_view| return diff_view.focusedView();
+        return null;
     }
 
     pub fn focusedDiff(self: *Editor) ?*DiffView {
@@ -1645,8 +1660,14 @@ pub const Editor = struct {
         var count: usize = 0;
         var first: []const u8 = "";
         for (self.buffers.items) |open_buffer| {
-            if (open_buffer.view != .text or !open_buffer.view.text.buffer.is_modified) continue;
-            if (count == 0) first = directory.lastPathComponent(open_buffer.view.text.path());
+            // A file, or the edited side of a diff.
+            const file: *const FileBuffer = switch (open_buffer.view) {
+                .text => |*text| text,
+                .diff => |*diff_view| diff_view.unsavedFile() orelse continue,
+                else => continue,
+            };
+            if (!file.buffer.is_modified) continue;
+            if (count == 0) first = directory.lastPathComponent(file.path());
             count += 1;
         }
         return .{ .count = count, .first = first };
@@ -1761,14 +1782,17 @@ pub const Editor = struct {
         defer allocator.free(head_spec);
         const staged_spec = try std.fmt.allocPrint(allocator, ":{s}", .{relative_path});
         defer allocator.free(staged_spec);
-        const left_text, const right_text = switch (request.item.section) {
-            .untracked => .{ try allocator.dupe(u8, ""), try readWholeFile(allocator, absolute_path) },
-            .unstaged => .{ try self.gitShow(root, staged_spec), try readWholeFile(allocator, absolute_path) },
-            .staged => .{ try self.gitShow(root, head_spec), try self.gitShow(root, staged_spec) },
+        // The right side of an unstaged change is the file itself (read from disk, and
+        // editable); of a staged one, the staged copy (read-only).
+        const left_text = switch (request.item.section) {
+            .untracked => try allocator.dupe(u8, ""),
+            .unstaged => try self.gitShow(root, staged_spec),
+            .staged => try self.gitShow(root, head_spec),
             .commits => unreachable, // commits open with openCommit
         };
         defer allocator.free(left_text);
-        defer allocator.free(right_text);
+        const right_text: ?[]u8 = if (request.item.section == .staged) try self.gitShow(root, staged_spec) else null;
+        defer if (right_text) |text| allocator.free(text);
 
         const left_label = try std.fmt.allocPrint(allocator, "{s}{s}", .{ relative_path, switch (request.item.section) {
             .untracked => " (new)",
@@ -1782,7 +1806,7 @@ pub const Editor = struct {
         var diff_view = try DiffView.openTexts(
             allocator,
             .{ .text = left_text, .path = absolute_path, .label = left_label },
-            .{ .text = right_text, .path = absolute_path, .label = right_label },
+            .{ .text = right_text, .path = absolute_path, .label = right_label, .editable = right_text == null },
             self.code_font,
         );
         diff_view.showRightLine(request.line);
@@ -2201,7 +2225,10 @@ pub const Editor = struct {
         // what this pane shows.
         switch (pane.shows.view) {
             .text => {},
-            .diff => |*diff_view| diff_view.draw(renderer, area, scroll_delta, scroll_delta_x, seconds, mouse, self.home_path),
+            .diff => |*diff_view| {
+                const look: CursorLook = if (!is_selected or self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused);
+                diff_view.draw(renderer, area, scroll_delta, scroll_delta_x, seconds, mouse, self.home_path, &self.settings, look);
+            },
             .status => |*status_view| {
                 if (status_view.draw(renderer, area, scroll_delta, seconds, mouse)) |request| self.pending_open_from_status = request;
             },
@@ -2285,7 +2312,7 @@ pub const Editor = struct {
         const text_color = if (is_selected) theme.text else theme.title_text;
         var name_buffer: [512]u8 = undefined;
         const status, const name = switch (pane.shows.view) {
-            .text => |*file| .{ if (file.buffer.is_modified) "**" else "--", directory.lastPathComponent(file.path()) },
+            .text => |*file| .{ if (file.buffer.read_only) "%%" else if (file.buffer.is_modified) "**" else "--", directory.lastPathComponent(file.path()) },
             .diff => |*diff_view| .{ "%%", directory.lastPathComponent(diff_view.rightPath()) },
             .status => |*status_view| .{ "%%", directory.lastPathComponent(status_view.root()) },
             .commit => |*commit_view| .{ "%%", commit_view.details.short_hash },

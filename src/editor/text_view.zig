@@ -430,7 +430,7 @@ pub const TextView = struct {
     fn drawStickyLines(self: *TextView, renderer: *kit.Renderer, area: kit.Rect, cursor_line: usize) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
-        self.sticky_line_count = self.findStickyLines(&self.sticky_lines);
+        self.sticky_line_count = if (self.settings.get(sticky_lines)) self.findStickyLines(&self.sticky_lines) else 0;
         if (self.sticky_line_count == 0) return;
         const line_height = self.lineHeight();
         // Always a row per pinned line: the text scrolls under them, like off the top of
@@ -1849,6 +1849,7 @@ pub const Search = struct {
 // ---- Commands ----
 
 pub const commands = struct {
+    pub const read_only_mode = Command{ .name = "read-only-mode", .description = "Make the file read-only (look, don't touch), or editable again", .run = readOnlyMode };
     pub const self_insert = Command{ .name = "self-insert-command", .description = "Insert the typed character", .run = selfInsert, .in_m_x = false };
     pub const newline = Command{ .name = "newline", .description = "Insert a line break", .run = newlineCommand };
     pub const indent = Command{ .name = "indent-for-tab-command", .description = "Insert 4 spaces", .run = indentCommand };
@@ -2340,6 +2341,14 @@ pub const commands = struct {
         context.editor.showMessage("Wrote {s}", .{shown_path});
     }
 
+    /// C-x C-q: read-only (every edit says so instead) or editable again.
+    fn readOnlyMode(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const buffer = &text_view.file.buffer;
+        buffer.read_only = !buffer.read_only;
+        context.editor.showMessage("{s}", .{if (buffer.read_only) "Read-only" else "Editable"});
+    }
+
     fn undoCommand(context: *Context) !void {
         const text_view = view(context) orelse return;
         const continuing = context.previous_command == &undo;
@@ -2624,6 +2633,7 @@ pub const single_line_keymap = single_line: {
 };
 
 pub const keymap = [_]command.Binding{
+    bind("C-x C-q", &commands.read_only_mode),
     bind("RET", &commands.newline_and_indent),
     bind("C-j", &commands.newline),
     bind("C-k", &commands.kill_line),
@@ -2791,6 +2801,7 @@ pub const wrap_lines: Setting(bool) = .{ .name = "wrap-lines", .description = "W
 pub const line_numbers: Setting(bool) = .{ .name = "line-numbers", .description = "Line numbers down the left edge", .default = true };
 pub const indent_guides: Setting(bool) = .{ .name = "indent-guides", .description = "A faint line at each indentation step", .default = true };
 pub const highlight_folded_lines: Setting(bool) = .{ .name = "highlight-folded-lines", .description = "Tint folded lines, so you can see at a glance what's folded", .default = false };
+pub const sticky_lines: Setting(bool) = .{ .name = "sticky-lines", .description = "Pin the lines of the functions and blocks the top line is in along the top", .default = true };
 pub const focus_mode: Setting(bool) = .{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .default = false };
 
 pub const WhitespaceMarks = enum { off, all, trailing, selection };

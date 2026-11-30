@@ -42,6 +42,17 @@ pub const FileBuffer = struct {
         };
     }
 
+    /// A version of the file at `file_path` that isn't the file itself (like the one in
+    /// the last commit): coloured and commented as that file is, but saved nowhere.
+    pub fn initVersion(allocator: std.mem.Allocator, text: []const u8, file_path: []const u8) !FileBuffer {
+        return .{
+            .allocator = allocator,
+            .buffer = try Buffer.initWithText(allocator, text),
+            .language = syntax.Language.forPath(file_path),
+            .comment_prefix = commentPrefixFor(file_path),
+        };
+    }
+
     /// A file that isn't on disk (any more): empty, but with its path, for unsaved text a
     /// session put back after the file went.
     pub fn initMissing(allocator: std.mem.Allocator, file_path: []const u8) !FileBuffer {

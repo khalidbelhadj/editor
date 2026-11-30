@@ -4,22 +4,33 @@
 //! other: a deletion narrows to the point where it used to be, an insertion widens out
 //! from where it goes.
 //!
+//! Each side is a text view: move around, select, search and copy in either (click one,
+//! or C-c o, to switch). The right side can be edited when it's a file on disk, and C-x
+//! C-s saves it; the diff is worked out again as you type. The left side, and a right
+//! side that's a version rather than the file (the staged copy, a commit), are
+//! read-only: an edit there just says so.
+//!
 //! Scrolling is synced by default: scroll either side and the other follows so matching
-//! lines stay level, sliding through changed parts in proportion. Press `s` to scroll
+//! lines stay level, sliding through changed parts in proportion. `s` (or C-c s) scrolls
 //! the two sides independently instead; the ribbons stretch to keep connecting them.
 //! Sideways, the two sides always scroll together, so their columns stay lined up.
+//!
+//! On a read-only side, single letters are the diff's keys (n, p, s, q, RET); on the
+//! editable side they type, and the diff's keys are M-n, M-p, C-c s, C-c q, C-c C-o.
 
 const std = @import("std");
 const kit = @import("kit");
 const theme = @import("theme.zig");
 const diff = @import("diff.zig");
 const directory = @import("directory.zig");
-const Buffer = @import("buffer.zig").Buffer;
 const lane_scrollbar = @import("lane_scrollbar.zig");
-const Scrollbar = @import("scrollbar.zig").Scrollbar;
-const text_view = @import("text_view.zig");
-const code_line = @import("code_line.zig");
-const syntax = @import("syntax.zig");
+const text_view_module = @import("text_view.zig");
+const TextView = text_view_module.TextView;
+const FileBuffer = @import("file_buffer.zig").FileBuffer;
+const grammars = @import("grammars.zig");
+const settings_module = @import("settings.zig");
+const Settings = settings_module.Settings;
+const CursorLook = @import("editor.zig").CursorLook;
 const command = @import("command.zig");
 const Command = command.Command;
 const Context = command.Context;
@@ -37,67 +48,64 @@ const thinnest_ribbon = 2;
 /// Jumping to a change puts it this far down the view (a third of the way).
 const jump_position = 1.0 / 3.0;
 
-/// One side of the diff: a file's text, shown read-only, with its own scrolling.
+/// One side of the diff: its text, in a buffer of its own, and a text view of it.
 const DiffSide = struct {
-    /// The whole text (owned).
-    text: []u8,
+    /// On the heap: the view points to it, and the diff gets moved.
+    file: *FileBuffer,
+    view: TextView,
     /// The file's absolute path. The left side of a git diff shows an older version of
-    /// the same file, so both sides can have the same path.
+    /// the same file, so both sides can have the same path. Owned.
     path: []u8,
-    /// Shown above the side: the path, or for a git diff, which version it is.
+    /// Shown above the side: the path, or for a git diff, which version it is. Owned.
     label: []u8,
-    /// The text's lines (pointing into `text`).
-    lines: []const []const u8,
-    /// Each byte's colour, from the language's grammar (null without one). Owned.
-    kinds: ?[]syntax.TokenKind,
-    scroll: kit.Scroll = .{},
-    /// Room for laying out one line with the font.
-    layout_x_offsets: std.ArrayList(f32) = .empty,
     /// This side's lane in the scrollbar: its mouse state, and its changes as marks.
     lane_mouse: lane_scrollbar.LaneMouse = .{},
     lane_marks: []lane_scrollbar.Mark = &.{},
 
-    /// Copies `text`, `path` and `label`.
-    fn init(allocator: std.mem.Allocator, text: []const u8, path: []const u8, label: []const u8) !DiffSide {
-        const owned_text = try allocator.dupe(u8, text);
-        errdefer allocator.free(owned_text);
-        const owned_path = try allocator.dupe(u8, path);
+    fn init(allocator: std.mem.Allocator, version: Version, font: *const kit.Font) !DiffSide {
+        const file = try allocator.create(FileBuffer);
+        errdefer allocator.destroy(file);
+        file.* = if (version.text) |text| try FileBuffer.initVersion(allocator, text, version.path) else try FileBuffer.open(allocator, version.path);
+        errdefer file.deinit();
+        file.buffer.read_only = !version.editable;
+        useGrammar(file);
+        var view = try TextView.init(allocator, file, font);
+        errdefer view.deinit();
+        const owned_path = try allocator.dupe(u8, version.path);
         errdefer allocator.free(owned_path);
-        const owned_label = try allocator.dupe(u8, label);
-        errdefer allocator.free(owned_label);
-        return .{
-            .text = owned_text,
-            .path = owned_path,
-            .label = owned_label,
-            .lines = try diff.splitLines(allocator, owned_text),
-            .kinds = @import("syntax_tree.zig").highlightText(allocator, syntax.Language.forPath(path), owned_text),
-        };
-    }
-
-    fn fromFile(allocator: std.mem.Allocator, file_path: []const u8) !DiffSide {
-        var buffer = try Buffer.initFromFile(allocator, file_path);
-        defer buffer.deinit();
-        return init(allocator, buffer.contiguousText(), file_path, file_path);
+        return .{ .file = file, .view = view, .path = owned_path, .label = try allocator.dupe(u8, version.label) };
     }
 
     fn deinit(self: *DiffSide, allocator: std.mem.Allocator) void {
-        allocator.free(self.lines);
-        if (self.kinds) |kinds| allocator.free(kinds);
-        allocator.free(self.text);
+        self.view.deinit();
+        self.file.deinit();
+        allocator.destroy(self.file);
         allocator.free(self.path);
         allocator.free(self.label);
         allocator.free(self.lane_marks);
-        self.layout_x_offsets.deinit(allocator);
+    }
+
+    fn lineCount(self: *const DiffSide) usize {
+        return self.file.buffer.lineCount();
     }
 };
 
-/// One side of a diff opened from text rather than a file (see `DiffView.openTexts`).
+/// Colours a side's text, if its language's grammar is installed.
+fn useGrammar(file: *FileBuffer) void {
+    const registry = grammars.active orelse return;
+    if (registry.forLanguage(file.language)) |grammar| file.useGrammar(grammar);
+}
+
+/// One side of a diff, as `DiffView.openTexts` takes it.
 pub const Version = struct {
-    text: []const u8,
+    /// Its text, or null for the file at `path` as it is on disk.
+    text: ?[]const u8 = null,
     /// The file it's a version of (absolute).
     path: []const u8,
     /// What to call it above its side.
     label: []const u8,
+    /// Whether it can be edited (and saved to `path`): only the file itself, on the right.
+    editable: bool = false,
 };
 
 pub const DiffView = struct {
@@ -106,6 +114,11 @@ pub const DiffView = struct {
     left: DiffSide,
     right: DiffSide,
     blocks: []diff.Block,
+    /// Each side's `edit_count` when `blocks` were worked out: an edit since means again.
+    left_edits: u64 = 0,
+    right_edits: u64 = 0,
+    /// The side keys go to.
+    focus: Side = .right,
     /// Scroll both sides together (the default), or each on its own.
     synced: bool = true,
     /// The side being scrolled; when synced, the other one follows it.
@@ -114,44 +127,50 @@ pub const DiffView = struct {
     current_change: ?usize = null,
     /// From the last draw: how tall each side is, for jumping to changes.
     visible_height: f32 = 0,
-    /// The scrollbar for a new or deleted file, which shows only one side.
-    single_scrollbar: Scrollbar = .{},
-    /// Sideways, one scroll for both sides, so their columns line up.
-    horizontal: kit.Scroll = .{},
-    /// The widest line drawn last frame, on either side, for how far sideways it scrolls.
-    widest_line: f32 = 0,
+    /// The editor's settings, with what a side of a diff can't have turned off (wrapping,
+    /// line numbers, pinned lines, focus mode): the text views read these.
+    side_settings: Settings = .{},
 
+    /// Compares two files: the right one can be edited.
     pub fn open(allocator: std.mem.Allocator, left_path: []const u8, right_path: []const u8, font: *const kit.Font) !DiffView {
-        var left = try DiffSide.fromFile(allocator, left_path);
-        errdefer left.deinit(allocator);
-        var right = try DiffSide.fromFile(allocator, right_path);
-        errdefer right.deinit(allocator);
-        return fromPanes(allocator, left, right, font);
+        return openTexts(allocator, .{ .path = left_path, .label = left_path }, .{ .path = right_path, .label = right_path, .editable = true }, font);
     }
 
-    /// Compares two versions given as text, like a file's last commit and its current state.
+    /// Compares two versions, like a file's last commit and its current state.
     pub fn openTexts(allocator: std.mem.Allocator, left_version: Version, right_version: Version, font: *const kit.Font) !DiffView {
-        var left = try DiffSide.init(allocator, left_version.text, left_version.path, left_version.label);
+        var left = try DiffSide.init(allocator, left_version, font);
         errdefer left.deinit(allocator);
-        var right = try DiffSide.init(allocator, right_version.text, right_version.path, right_version.label);
+        var right = try DiffSide.init(allocator, right_version, font);
         errdefer right.deinit(allocator);
-        return fromPanes(allocator, left, right, font);
+        var self: DiffView = .{ .allocator = allocator, .font = font, .left = left, .right = right, .blocks = &.{} };
+        try self.compare();
+        // Keys go to the side that can be edited, else the new side.
+        self.focus = .right;
+        if (self.onlySide()) |side| self.focus = side;
+        return self;
     }
 
-    fn fromPanes(allocator: std.mem.Allocator, left_pane: DiffSide, right_pane: DiffSide, font: *const kit.Font) !DiffView {
-        var left = left_pane;
-        var right = right_pane;
-        const blocks = try diff.diffLines(allocator, left.lines, right.lines);
-        errdefer allocator.free(blocks);
-        left.lane_marks = try laneMarks(allocator, blocks, .left);
-        errdefer allocator.free(left.lane_marks);
-        right.lane_marks = try laneMarks(allocator, blocks, .right);
-        return .{
-            .allocator = allocator,
-            .font = font,
-            .left = left,
-            .right = right,
-            .blocks = blocks,
+    /// Works the changes out again, from both sides as they are now.
+    fn compare(self: *DiffView) !void {
+        const left_lines = try diff.splitLines(self.allocator, self.left.file.buffer.contiguousText());
+        defer self.allocator.free(left_lines);
+        const right_lines = try diff.splitLines(self.allocator, self.right.file.buffer.contiguousText());
+        defer self.allocator.free(right_lines);
+        const blocks = try diff.diffLines(self.allocator, left_lines, right_lines);
+        errdefer self.allocator.free(blocks);
+        const left_marks = try laneMarks(self.allocator, blocks, .left);
+        errdefer self.allocator.free(left_marks);
+        const right_marks = try laneMarks(self.allocator, blocks, .right);
+        self.allocator.free(self.blocks);
+        self.allocator.free(self.left.lane_marks);
+        self.allocator.free(self.right.lane_marks);
+        self.blocks = blocks;
+        self.left.lane_marks = left_marks;
+        self.right.lane_marks = right_marks;
+        self.left_edits = self.left.file.buffer.edit_count;
+        self.right_edits = self.right.file.buffer.edit_count;
+        if (self.current_change) |index| if (index >= blocks.len) {
+            self.current_change = null;
         };
     }
 
@@ -174,9 +193,8 @@ pub const DiffView = struct {
     /// Colours each side that isn't coloured yet: for a diff opened before the grammars
     /// were ready (the --diff command line).
     pub fn colourSides(self: *DiffView) void {
-        for ([_]*DiffSide{ &self.left, &self.right }) |side| {
-            if (side.kinds == null) side.kinds = @import("syntax_tree.zig").highlightText(self.allocator, syntax.Language.forPath(side.path), side.text);
-        }
+        useGrammar(self.left.file);
+        useGrammar(self.right.file);
     }
 
     pub fn deinit(self: *DiffView) void {
@@ -202,17 +220,30 @@ pub const DiffView = struct {
         return self.right.label;
     }
 
+    /// The text view keys go to.
+    pub fn focusedView(self: *DiffView) *TextView {
+        return &self.sideOf(self.focus).view;
+    }
+
+    /// Whether the side keys go to can't be edited (so single letters are the diff's keys).
+    pub fn focusIsReadOnly(self: *const DiffView) bool {
+        const side = if (self.focus == .left) &self.left else &self.right;
+        return side.file.buffer.read_only;
+    }
+
+    /// The right side, if it's been edited and not saved: the editor asks before closing it.
+    pub fn unsavedFile(self: *const DiffView) ?*const FileBuffer {
+        return if (self.right.file.buffer.is_modified) self.right.file else null;
+    }
+
     /// The line (0-based) on the new side that RET opens the file at.
     pub fn lineToVisit(self: *const DiffView) usize {
         if (self.current_change) |index| return self.blocks[index].right_start;
         const side: Side = if (self.onlySide()) |only| only else .right;
-        const the_side = switch (side) {
-            .left => &self.left,
-            .right => &self.right,
-        };
-        const looking_at = the_side.scroll.offset_in_points + self.visible_height * jump_position - theme.top_padding;
+        const the_side = if (side == .left) &self.left else &self.right;
+        const looking_at = the_side.view.scroll.offset_in_points + self.visible_height * jump_position - theme.top_padding;
         const line: usize = @intFromFloat(@max(0, looking_at / self.lineHeight()));
-        return @min(line, the_side.lines.len -| 1);
+        return @min(line, the_side.lineCount() -| 1);
     }
 
     /// Scrolls to the first change (the top if there's none).
@@ -223,14 +254,18 @@ pub const DiffView = struct {
     }
 
     /// Scrolls so the right side's `line` (0-based) sits a third of the way down, and the
-    /// left side's matching line level with it.
+    /// left side's matching line level with it. The right side's cursor goes there too.
     pub fn showRightLine(self: *DiffView, line: usize) void {
         self.leader = .right;
         // The first draw hasn't measured the view yet; assume a screenful of lines.
         const view_height = if (self.visible_height > 0) self.visible_height else 40 * self.lineHeight();
         const offset = @max(0, self.lineTop(@floatFromInt(line)) - view_height * jump_position);
-        self.right.scroll.target_offset_in_points = offset;
-        self.right.scroll.offset_in_points = offset;
+        const scroll = &self.right.view.scroll;
+        scroll.target_offset_in_points = offset;
+        scroll.offset_in_points = offset;
+        const buffer = &self.right.file.buffer;
+        self.right.view.setCursor(buffer.lineStart(@min(line, buffer.lineCount() - 1)));
+        self.right.view.cursor_moved = false; // already in view
         // The change it's in (or the one after it), so n and p carry on from there.
         for (self.blocks, 0..) |block, index| {
             if (isChange(block) and block.right_end >= line) {
@@ -247,8 +282,13 @@ pub const DiffView = struct {
         };
     }
 
+    pub fn other(side: Side) Side {
+        return if (side == .left) .right else .left;
+    }
+
     // ---- Rows ----
-    // Lines are all one row of the font's line height, as in the text view.
+    // Lines are all one row of the font's line height, as in the text view (its sides
+    // don't wrap).
 
     fn lineHeight(self: *const DiffView) f32 {
         return self.font.line_height_in_points;
@@ -261,10 +301,7 @@ pub const DiffView = struct {
     }
 
     fn contentHeight(self: *const DiffView, side: Side) f32 {
-        const lines = switch (side) {
-            .left => self.left.lines.len,
-            .right => self.right.lines.len,
-        };
+        const lines = if (side == .left) self.left.lineCount() else self.right.lineCount();
         return self.lineTop(@floatFromInt(lines)) + theme.top_padding;
     }
 
@@ -304,29 +341,40 @@ pub const DiffView = struct {
         return self.lineTop(follower_line) - self.visible_height / 2;
     }
 
-    /// Moves both sides for this frame: the wheel scrolls the side under the mouse, and
-    /// when synced the other side is placed to match it.
-    fn updateScrolling(self: *DiffView, left_area: kit.Rect, right_area: kit.Rect, scroll_delta: f32, seconds: f32, mouse: kit.Mouse) void {
-        const left_max = @max(0, self.contentHeight(.left) - left_area.height);
-        const right_max = @max(0, self.contentHeight(.right) - right_area.height);
-
-        // The wheel scrolls whichever side the mouse is over (the gutter counts as the left).
-        if (scroll_delta != 0) self.leader = if (mouse.x_in_points >= right_area.x) .right else .left;
-
-        const leader_side = self.leader;
-        const follower_side: Side = if (leader_side == .left) .right else .left;
-        const leader = self.sideOf(leader_side);
+    /// Moves both sides for this frame, before anything's drawn (so the highlights behind
+    /// the text and the text agree). The wheel scrolls the side under the mouse; moving a
+    /// side's cursor makes it lead. When synced the other side is placed to match.
+    /// Sideways they always move as one.
+    fn updateScrolling(self: *DiffView, left_area: kit.Rect, right_area: kit.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse) void {
+        if (scroll_delta != 0 or scroll_delta_x != 0) {
+            self.leader = if (mouse.x_in_points >= right_area.x) .right else .left;
+        } else if (self.sideOf(self.focus).view.cursor_moved) {
+            self.leader = self.focus;
+        }
+        const leader = self.sideOf(self.leader);
+        const follower_side = other(self.leader);
         const follower = self.sideOf(follower_side);
-        leader.scroll.update(scroll_delta, if (leader_side == .left) left_max else right_max, seconds);
-        const follower_max = if (follower_side == .left) left_max else right_max;
+        const leader_area = if (self.leader == .left) left_area else right_area;
+        const follower_area = if (self.leader == .left) right_area else left_area;
+        leader.view.scroll.update(scroll_delta, @max(0, self.contentHeight(self.leader) - leader_area.height), seconds);
+        const follower_max = @max(0, self.contentHeight(follower_side) - follower_area.height);
         if (self.synced) {
             // Follows exactly, every frame, so the two sides glide together.
-            const offset = std.math.clamp(self.followerOffset(leader.scroll.offset_in_points), 0, follower_max);
-            follower.scroll.offset_in_points = offset;
-            follower.scroll.target_offset_in_points = offset;
+            const offset = std.math.clamp(self.followerOffset(leader.view.scroll.offset_in_points), 0, follower_max);
+            follower.view.scroll.offset_in_points = offset;
+            follower.view.scroll.target_offset_in_points = offset;
         } else {
-            follower.scroll.update(0, follower_max, seconds);
+            follower.view.scroll.update(0, follower_max, seconds);
         }
+        // Sideways: as far as the widest line on either side needs, both the same.
+        const widest = @max(self.left.view.widest_row, self.right.view.widest_row);
+        const character_width = self.font.measureLineWidth("m");
+        const text_width = @min(left_area.width, right_area.width - 2 * theme.lane_width) - 2 * theme.side_padding;
+        leader.view.horizontal_scroll.update(scroll_delta_x, @max(0, widest + 2 * character_width - text_width), seconds);
+        follower.view.horizontal_scroll = leader.view.horizontal_scroll;
+        // Both measure their width from the same widest line, so neither holds the other back.
+        self.left.view.widest_row = widest;
+        self.right.view.widest_row = widest;
     }
 
     // ---- Moving between changes ----
@@ -364,52 +412,80 @@ pub const DiffView = struct {
         const block = self.blocks[found];
         const placement = self.visible_height * jump_position;
         self.leader = .left;
-        self.left.scroll.target_offset_in_points = @max(0, self.lineTop(@floatFromInt(block.left_start)) - placement);
-        self.right.scroll.target_offset_in_points = @max(0, self.lineTop(@floatFromInt(block.right_start)) - placement);
+        self.left.view.scroll.target_offset_in_points = @max(0, self.lineTop(@floatFromInt(block.left_start)) - placement);
+        self.right.view.scroll.target_offset_in_points = @max(0, self.lineTop(@floatFromInt(block.right_start)) - placement);
+        // The side with the keys goes to the change, so editing carries on from there.
+        const focused = self.sideOf(self.focus);
+        const line = if (self.focus == .left) block.left_start else block.right_start;
+        focused.view.setCursor(focused.file.buffer.lineStart(@min(line, focused.lineCount() - 1)));
+        focused.view.cursor_moved = false; // placed by the jump, not by keeping it in view
         return true;
     }
 
     // ---- Drawing ----
 
-    /// Lays out the area: left side, gutter, right side, each side with a header naming
-    /// its file, and the scrollbar over the right edge: two lanes, one per side. Each
-    /// part is clipped to itself, so a long line stops at its side's edge.
     /// A new file has nothing on the left, a deleted one nothing on the right: then only
     /// the other side is worth showing.
     pub fn onlySide(self: *const DiffView) ?Side {
-        if (self.left.text.len == 0 and self.right.text.len > 0) return .right;
-        if (self.right.text.len == 0 and self.left.text.len > 0) return .left;
+        if (self.left.file.buffer.length() == 0 and self.right.file.buffer.length() > 0) return .right;
+        if (self.right.file.buffer.length() == 0 and self.left.file.buffer.length() > 0) return .left;
         return null;
     }
 
-    /// A new or deleted file: just its one side, the whole width, with a thin bar down the
-    /// left edge saying which it is (green: added, red: deleted) instead of every line
-    /// tinted. No gutter, no ribbons, nothing to sync.
-    fn drawOneSide(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, side: Side, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
+    /// Before drawing: the diff again if either side was edited, and the settings the
+    /// sides are drawn with.
+    fn prepare(self: *DiffView, settings: *const Settings) void {
+        if (self.left.file.buffer.edit_count != self.left_edits or self.right.file.buffer.edit_count != self.right_edits) {
+            self.compare() catch {};
+        }
+        self.side_settings = settings.*;
+        self.side_settings.set(text_view_module.wrap_lines, false);
+        self.side_settings.set(text_view_module.line_numbers, false);
+        self.side_settings.set(text_view_module.sticky_lines, false);
+        self.side_settings.set(text_view_module.focus_mode, false);
+        self.left.view.settings = &self.side_settings;
+        self.right.view.settings = &self.side_settings;
+    }
+
+    /// A side's text view, drawn over its highlights. Its scrolling's already been done
+    /// (`updateScrolling`), so it's given none; its cursor keeps the look it's given.
+    fn drawSide(self: *DiffView, renderer: *kit.Renderer, side: Side, area: kit.Rect, mouse: kit.Mouse, look: CursorLook, overlay_width: f32) void {
+        const the_side = self.sideOf(side);
+        the_side.view.overlay_width = overlay_width;
+        if (mouse.left_button_was_pressed and mouse.isOver(area)) self.focus = side;
+        const side_look: CursorLook = if (side == self.focus) look else .outline;
+        _ = the_side.view.draw(renderer, area, 0, 0, 0, mouse, side_look, null);
+    }
+
+    fn drawOneSide(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, side: Side, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8, look: CursorLook) void {
         const header_height = self.lineHeight() + 2 * header_padding;
         const bar_width = 3;
         const content: kit.Rect = .{ .x = area.x + bar_width, .y = area.y + header_height, .width = area.width - bar_width, .height = area.height - header_height };
         self.visible_height = content.height;
+        self.focus = side;
+        self.leader = side;
         const the_side = self.sideOf(side);
-        const content_height = self.contentHeight(side);
-        self.single_scrollbar.handleMouse(&the_side.scroll, content, content_height, mouse);
-        the_side.scroll.update(scroll_delta, @max(0, content_height - content.height), seconds);
-        self.updateSidewaysScrolling(scroll_delta_x, content.width, seconds);
+        the_side.view.scroll.update(scroll_delta, @max(0, self.contentHeight(side) - content.height), seconds);
+        const character_width = self.font.measureLineWidth("m");
+        the_side.view.horizontal_scroll.update(scroll_delta_x, @max(0, the_side.view.widest_row + 2 * character_width - (content.width - 2 * theme.side_padding)), seconds);
 
         renderer.setClip(content);
-        self.drawPane(renderer, side, content);
+        self.drawSide(renderer, side, content, mouse, look, 0);
         renderer.setClip(null);
-        self.single_scrollbar.draw(renderer, content, content_height, the_side.scroll.offset_in_points);
         const bar_color = if (side == .right) theme.diff_inserted_marker else theme.diff_deleted_marker;
         renderer.drawRect(.{ .x = area.x, .y = content.y, .width = bar_width, .height = content.height }, .{ .fill_color = bar_color });
         renderer.drawRect(.{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, .{ .fill_color = theme.diff_header });
-        self.drawHeader(renderer, the_side.label, .{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, home_path);
+        self.drawHeader(renderer, the_side.label, .{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, home_path, the_side.file);
     }
 
-    pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8) void {
+    /// Lays out the area: left side, gutter, right side, each side with a header naming
+    /// its file, and the scrollbar over the right edge: two lanes, one per side. Each
+    /// part is clipped to itself, so a long line stops at its side's edge.
+    pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8, settings: *const Settings, look: CursorLook) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
-        if (self.onlySide()) |side| return self.drawOneSide(renderer, area, side, scroll_delta, scroll_delta_x, seconds, mouse, home_path);
+        self.prepare(settings);
+        if (self.onlySide()) |side| return self.drawOneSide(renderer, area, side, scroll_delta, scroll_delta_x, seconds, mouse, home_path, look);
         const header_height = self.lineHeight() + 2 * header_padding;
         const content_top = area.y + header_height;
         const content_height = area.height - header_height;
@@ -428,20 +504,23 @@ pub const DiffView = struct {
         self.visible_height = content_height;
 
         // A click or drag in a lane scrolls that side (and the other follows when synced).
+        var lane_has_mouse = false;
         for ([_]Side{ .left, .right }, lane_areas) |side, lane_area| {
             const lane = self.laneOf(side);
             if (self.sideOf(side).lane_mouse.handleMouse(lane_area, &lane, mouse)) |line| self.centerOnLine(side, line);
+            lane_has_mouse = lane_has_mouse or mouse.isOver(lane_area) or self.sideOf(side).lane_mouse.is_dragging;
         }
-        self.updateScrolling(left_area, right_area, scroll_delta, seconds, mouse);
-        // Sideways, both together: as far as the narrower side needs to show the widest line
-        // (the right side's text stops at its scrollbar lanes).
-        self.updateSidewaysScrolling(scroll_delta_x, @min(left_area.width, right_area.width - 2 * theme.lane_width), seconds);
+        self.updateScrolling(left_area, right_area, scroll_delta, scroll_delta_x, seconds, mouse);
 
         renderer.drawRect(gutter, .{ .fill_color = theme.diff_gutter });
+        // The lanes get the mouse before the right side's text.
+        const text_mouse: kit.Mouse = if (lane_has_mouse) .{} else mouse;
         renderer.setClip(left_area);
-        self.drawPane(renderer, .left, left_area);
+        self.drawHighlights(renderer, .left, left_area);
+        self.drawSide(renderer, .left, left_area, text_mouse, look, 1);
         renderer.setClip(right_area);
-        self.drawPane(renderer, .right, right_area);
+        self.drawHighlights(renderer, .right, right_area);
+        self.drawSide(renderer, .right, right_area, text_mouse, look, 2 * theme.lane_width);
         renderer.setClip(gutter);
         self.drawRibbons(renderer, gutter);
         renderer.setClip(null);
@@ -453,20 +532,11 @@ pub const DiffView = struct {
 
         // The headers, and the dividers along the gutter's edges.
         renderer.drawRect(.{ .x = area.x, .y = area.y, .width = area.width, .height = header_height }, .{ .fill_color = theme.diff_header });
-        self.drawHeader(renderer, self.left.label, .{ .x = area.x, .y = area.y, .width = pane_width, .height = header_height }, home_path);
-        self.drawHeader(renderer, self.right.label, .{ .x = right_x, .y = area.y, .width = right_area.width, .height = header_height }, home_path);
+        self.drawHeader(renderer, self.left.label, .{ .x = area.x, .y = area.y, .width = pane_width, .height = header_height }, home_path, self.left.file);
+        self.drawHeader(renderer, self.right.label, .{ .x = right_x, .y = area.y, .width = right_area.width, .height = header_height }, home_path, self.right.file);
         for ([_]f32{ gutter_x, right_x - divider_width }) |x| {
             renderer.drawRect(.{ .x = x, .y = area.y, .width = divider_width, .height = area.height }, .{ .fill_color = theme.diff_divider });
         }
-    }
-
-    /// Scrolls both sides sideways, as far as shows the end of the widest line drawn last
-    /// frame (with a little room after it) in a side `text_width` wide.
-    fn updateSidewaysScrolling(self: *DiffView, scroll_delta_x: f32, text_width: f32, seconds: f32) void {
-        const character_width = self.font.measureLineWidth("m");
-        const most = @max(0, self.widest_line + 2 * theme.side_padding + 2 * character_width - text_width);
-        self.horizontal.update(scroll_delta_x, most, seconds);
-        self.widest_line = 0;
     }
 
     /// What one side's scrollbar lane shows.
@@ -474,9 +544,9 @@ pub const DiffView = struct {
         const the_side = self.sideOf(side);
         const height = self.lineHeight();
         return .{
-            .line_count = the_side.lines.len,
+            .line_count = the_side.lineCount(),
             .marks = the_side.lane_marks,
-            .view_first_line = (the_side.scroll.offset_in_points - theme.top_padding) / height,
+            .view_first_line = (the_side.view.scroll.offset_in_points - theme.top_padding) / height,
             .view_line_count = self.visible_height / height,
         };
     }
@@ -484,16 +554,20 @@ pub const DiffView = struct {
     /// Scrolls one side (gliding) so `line` is in its middle; when synced, the other follows.
     fn centerOnLine(self: *DiffView, side: Side, line: f32) void {
         self.leader = side;
-        self.sideOf(side).scroll.target_offset_in_points = self.lineTop(line) - self.visible_height / 2;
+        self.sideOf(side).view.scroll.target_offset_in_points = self.lineTop(line) - self.visible_height / 2;
     }
 
-    /// The file's path, shortened to fit (folders abbreviated first), above its side.
-    fn drawHeader(self: *const DiffView, renderer: *kit.Renderer, file_path: []const u8, header: kit.Rect, home_path: []const u8) void {
+    /// The side's name above it, shortened to fit (folders abbreviated first), with "**"
+    /// after it once it's been edited and not saved.
+    fn drawHeader(self: *const DiffView, renderer: *kit.Renderer, file_path: []const u8, header: kit.Rect, home_path: []const u8, file: *const FileBuffer) void {
         var path_buffer: [1024]u8 = undefined;
         const full = directory.formatPathForDisplay(&path_buffer, file_path, home_path, false);
         var fitted_buffer: [1024]u8 = undefined;
-        const fitted = kit.fitPath(&fitted_buffer, full, self.font, header.width - 2 * theme.side_padding);
+        const fitted = kit.fitPath(&fitted_buffer, full, self.font, header.width - 2 * theme.side_padding - 4 * self.font.measureLineWidth("m"));
         renderer.drawText(self.font, fitted, header.x + theme.side_padding, header.y + header_padding, theme.title_text);
+        if (file.buffer.is_modified) {
+            renderer.drawText(self.font, "**", header.x + theme.side_padding + self.font.measureLineWidth(fitted) + self.font.measureLineWidth(" "), header.y + header_padding, theme.text);
+        }
     }
 
     fn blockRange(block: diff.Block, side: Side) struct { start: usize, end: usize } {
@@ -512,18 +586,16 @@ pub const DiffView = struct {
         };
     }
 
-    fn drawPane(self: *DiffView, renderer: *kit.Renderer, side: Side, area: kit.Rect) void {
-        const the_side = self.sideOf(side);
-        const offset = the_side.scroll.offset_in_points;
+    /// Highlights behind changed lines; a thin line where the other side's lines are
+    /// missing from this one (where they used to be, or where they'll go). Drawn before
+    /// the side's text view, which paints no background of its own.
+    fn drawHighlights(self: *DiffView, renderer: *kit.Renderer, side: Side, area: kit.Rect) void {
+        const offset = self.sideOf(side).view.scroll.offset_in_points;
         const height = self.lineHeight();
         const top_of_view = offset;
         const bottom_of_view = offset + area.height;
-
-        // Highlights behind changed lines; a thin line where the other side's lines are
-        // missing from this one (where they used to be, or where they'll go). Not for a new
-        // or deleted file, where every line is a change.
         for (self.blocks) |block| {
-            if (!isChange(block) or self.onlySide() != null) continue;
+            if (!isChange(block)) continue;
             const range = blockRange(block, side);
             const block_top = self.lineTop(@floatFromInt(range.start));
             const block_bottom = self.lineTop(@floatFromInt(range.end));
@@ -540,47 +612,25 @@ pub const DiffView = struct {
                 renderer.drawRect(line, .{ .fill_color = blockColor(block.kind) });
             }
         }
-
-        // The visible lines.
-        const first_line: usize = @intFromFloat(@max(0, (offset - theme.top_padding) / height));
-        const last_line = @min(the_side.lines.len, first_line + @as(usize, @intFromFloat(area.height / height)) + 2);
-        for (first_line..last_line) |line| {
-            const text = the_side.lines[line];
-            const y = area.y + self.lineTop(@floatFromInt(line)) - offset;
-            const x = area.x + theme.side_padding - self.horizontal.offset_in_points;
-            the_side.layout_x_offsets.resize(self.allocator, text.len + 1) catch continue;
-            self.font.layoutLine(text, the_side.layout_x_offsets.items);
-            self.widest_line = @max(self.widest_line, the_side.layout_x_offsets.items[text.len]);
-            const layout: text_view.RowLayout = .{ .start = 0, .text = text, .x_offsets = the_side.layout_x_offsets.items };
-            if (code_line.kindsForLine(the_side.kinds, the_side.text, text)) |kinds| {
-                text_view.drawRowWithKinds(renderer, self.font, layout, kinds, x, y);
-            } else {
-                renderer.drawText(self.font, text, x, y, theme.text);
-            }
-        }
-
     }
 
-    /// The ribbons: for each change, a band from its lines on the left to its lines on the
-    /// right, curving smoothly across the gutter. Each is one shape the GPU draws (see
-    /// `Renderer.drawRibbon`), with smooth edges however steep it gets.
     fn drawRibbons(self: *DiffView, renderer: *kit.Renderer, gutter: kit.Rect) void {
         for (self.blocks) |block| {
             if (!isChange(block)) continue;
             // Each end at whole pixels, like the highlights and lines it joins. A side with
             // no lines (a deletion or insertion) ends in exactly the thin line's span, just
             // below the gap, so the ribbon's top edge carries straight on from the line's.
-            const left_top = snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.left_start)) - self.left.scroll.offset_in_points);
-            const right_top = snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.right_start)) - self.right.scroll.offset_in_points);
+            const left_top = snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.left_start)) - self.left.view.scroll.offset_in_points);
+            const right_top = snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.right_start)) - self.right.view.scroll.offset_in_points);
             const edges: kit.Renderer.RibbonEdges = .{
                 .left_top = left_top,
                 .left_bottom = if (block.left_end > block.left_start)
-                    snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.left_end)) - self.left.scroll.offset_in_points)
+                    snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.left_end)) - self.left.view.scroll.offset_in_points)
                 else
                     left_top + thinnest_ribbon,
                 .right_top = right_top,
                 .right_bottom = if (block.right_end > block.right_start)
-                    snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.right_end)) - self.right.scroll.offset_in_points)
+                    snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.right_end)) - self.right.view.scroll.offset_in_points)
                 else
                     right_top + thinnest_ribbon,
             };
@@ -602,6 +652,7 @@ pub const commands = struct {
     pub const previous_change = Command{ .name = "diff-previous-change", .description = "Jump to the previous change", .run = previousChange };
     pub const visit_file = Command{ .name = "diff-visit-file", .description = "Open the file at the line you're looking at", .run = visitFile };
     pub const back_to_status = Command{ .name = "diff-back", .description = "Go back to the git status or commit this was opened from", .run = backToStatus };
+    pub const other_side = Command{ .name = "diff-other-side", .description = "Move the keys to the other side", .run = otherSide };
     pub const toggle_synced_scrolling = Command{ .name = "diff-toggle-synced-scrolling", .description = "Scroll both sides together, or each on its own", .run = toggleSyncedScrolling };
 
     fn diffView(context: *Context) ?*DiffView {
@@ -630,6 +681,13 @@ pub const commands = struct {
         context.editor.goBack();
     }
 
+    /// C-c o: the keys go to the other side (as clicking it does).
+    fn otherSide(context: *Context) !void {
+        const view = diffView(context) orelse return;
+        if (view.onlySide() != null) return;
+        view.focus = DiffView.other(view.focus);
+    }
+
     fn toggleSyncedScrolling(context: *Context) !void {
         const view = diffView(context) orelse return;
         view.synced = !view.synced;
@@ -637,6 +695,18 @@ pub const commands = struct {
     }
 };
 
+/// On the editable side, where single letters type: the diff's keys with a modifier.
+/// They work on either side.
+pub const edit_keymap = [_]command.Binding{
+    bind("M-n", &commands.next_change),
+    bind("M-p", &commands.previous_change),
+    bind("C-c s", &commands.toggle_synced_scrolling),
+    bind("C-c q", &commands.back_to_status),
+    bind("C-c C-o", &commands.visit_file),
+    bind("C-c o", &commands.other_side),
+};
+
+/// On a read-only side, as well: single letters, which can't type there anyway.
 pub const keymap = [_]command.Binding{
     bind("n", &commands.next_change),
     bind("p", &commands.previous_change),
@@ -644,3 +714,26 @@ pub const keymap = [_]command.Binding{
     bind("q", &commands.back_to_status),
     bind("RET", &commands.visit_file),
 };
+
+test "the left side is read-only, and an edit on the right works the diff out again" {
+    const allocator = std.testing.allocator;
+    var view = try DiffView.openTexts(
+        allocator,
+        .{ .text = "one\ntwo\nthree\n", .path = "/a/b.txt", .label = "b.txt (HEAD)" },
+        .{ .text = "one\nthree\n", .path = "/a/b.txt", .label = "b.txt" },
+        undefined,
+    );
+    defer view.deinit();
+    // The right side was given as text, so it's read-only too; open it up, as a file is.
+    view.right.file.buffer.read_only = false;
+    try std.testing.expectError(error.ReadOnly, view.left.file.buffer.replace(0, 0, "x"));
+    const deleted = for (view.blocks) |block| {
+        if (block.kind == .deleted) break block;
+    } else return error.TestExpectedDeletion;
+    try std.testing.expectEqual(1, deleted.left_start);
+    // Putting "two" back on the right: no changes left.
+    try view.right.file.buffer.replace(4, 4, "two\n");
+    view.prepare(&settings_module.defaults);
+    for (view.blocks) |block| try std.testing.expectEqual(diff.BlockKind.equal, block.kind);
+    try std.testing.expect(view.unsavedFile() != null);
+}

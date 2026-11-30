@@ -46,6 +46,7 @@ pub const all = .{
     &text_view.indent_guides,
     &text_view.whitespace,
     &text_view.highlight_folded_lines,
+    &text_view.sticky_lines,
     &text_view.focus_mode,
     &scrollbar.auto_hide_setting,
     &profiler_overlay.shown_setting,

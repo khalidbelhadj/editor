@@ -43,6 +43,9 @@ pub const Buffer = struct {
     file_path: ?[]u8 = null,
     /// Changed since it was opened or last saved.
     is_modified: bool = false,
+    /// Can be looked at (moved around in, selected, searched, copied), not changed: every
+    /// edit fails with error.ReadOnly. C-x C-q turns it on and off.
+    read_only: bool = false,
     /// Goes up with every edit, so caches (like highlighting) can tell when to refresh.
     edit_count: u64 = 0,
     /// Room for reading text that straddles the gap (see `read`).
@@ -168,6 +171,7 @@ pub const Buffer = struct {
     /// Replaces bytes [start, end) with `new_text`. Inserting is start == end; deleting is
     /// new_text == "". Records undo, updates the line index, and marks the buffer modified.
     pub fn replace(self: *Buffer, start: usize, end: usize, new_text: []const u8) !void {
+        if (self.read_only) return error.ReadOnly;
         std.debug.assert(start <= end and end <= self.length());
         const removed = try self.read(start, end);
         try self.undo_log.record(self.allocator, start, removed, new_text);
