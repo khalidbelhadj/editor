@@ -1223,6 +1223,11 @@ pub const TextView = struct {
         // how far it's scrolled sideways.
         const text_left = self.contentLeft(area);
         const cursor_line = self.file.buffer.lineOf(self.cursor());
+        // Git's marks beside changed lines, between the line numbers and the text.
+        if (self.settings.get(git_gutter) and self.file.git_gutter.state != .none) {
+            self.file.git_gutter.update(self.file.allocator, &self.file.buffer);
+            for (first_row..last_row + 1) |row| self.drawGitMark(renderer, row, self.textLeft(area), area.y + self.rowTop(row) - offset);
+        }
         // The line numbers stay put; the text scrolls sideways under its own clip.
         if (self.settings.get(line_numbers)) for (first_row..last_row + 1) |row| {
             if (!self.isFirstRowOfLine(row)) continue;
@@ -1295,6 +1300,27 @@ pub const TextView = struct {
 
     /// How wide the line numbers' column is: room for the biggest number (at least three
     /// digits, so it doesn't jump about in small files), and a gap before the text.
+    /// A row's git mark: a bar beside an added or changed line (every row of it, when it
+    /// wraps), and a tick at the top of the line below where lines were removed. Half way
+    /// between the line numbers (or the pane's edge) and the text.
+    fn drawGitMark(self: *TextView, renderer: *kit.Renderer, row: usize, text_left: f32, y: f32) void {
+        const gutter = &self.file.git_gutter;
+        if (gutter.blocks.len == 0) return;
+        const range = self.rowRange(row);
+        const line = self.file.buffer.lineOf(range.start);
+        const x = @round(text_left - theme.side_padding / 2 - git_mark_width / 2);
+        if (gutter.markFor(line)) |mark| {
+            const color = switch (mark) {
+                .added => theme.gutter_added,
+                .changed => theme.gutter_changed,
+            };
+            renderer.drawRect(.{ .x = x, .y = y, .width = git_mark_width, .height = self.rowHeight(row) }, .{ .fill_color = color });
+        }
+        if (self.isFirstRowOfLine(row) and gutter.isDeletedAbove(line)) {
+            renderer.drawRect(.{ .x = x - 1, .y = @round(y - 1.5), .width = git_mark_width + 4, .height = 3 }, .{ .fill_color = theme.gutter_deleted, .corner_radii = @splat(1.5) });
+        }
+    }
+
     fn lineNumberColumnWidth(self: *const TextView) f32 {
         const digit_count = @max(3, std.math.log10_int(self.file.buffer.lineCount()) + 1);
         return @as(f32, @floatFromInt(digit_count + line_number_gap_columns)) * self.font.measureLineWidth("0");
@@ -2801,6 +2827,7 @@ pub const wrap_lines: Setting(bool) = .{ .name = "wrap-lines", .description = "W
 pub const line_numbers: Setting(bool) = .{ .name = "line-numbers", .description = "Line numbers down the left edge", .default = true };
 pub const indent_guides: Setting(bool) = .{ .name = "indent-guides", .description = "A faint line at each indentation step", .default = true };
 pub const highlight_folded_lines: Setting(bool) = .{ .name = "highlight-folded-lines", .description = "Tint folded lines, so you can see at a glance what's folded", .default = false };
+pub const git_gutter: Setting(bool) = .{ .name = "git-gutter", .description = "Marks beside lines changed since they were staged (git add)", .default = true };
 pub const sticky_lines: Setting(bool) = .{ .name = "sticky-lines", .description = "Pin the lines of the functions and blocks the top line is in along the top", .default = true };
 pub const focus_mode: Setting(bool) = .{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .default = false };
 
@@ -2816,6 +2843,9 @@ pub const whitespace: Setting(WhitespaceMarks) = .{
         .selection = "Only inside the selection",
     },
 };
+
+/// How wide git's marks are in the gutter.
+const git_mark_width = 3;
 
 /// Indent guides: one every this many columns (a tab counts as `kit.Font.spaces_per_tab`).
 const indent_columns = 4;

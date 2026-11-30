@@ -603,6 +603,9 @@ pub const Editor = struct {
     /// The config file (see `loadConfig`): `-c` on the command line, or `config.zon` where
     /// the editor was started. Not owned: it's one of the program's arguments.
     config_path: []const u8 = "config.zon",
+    /// Whether the window was in front last frame, to notice it coming back (see
+    /// `refetchStagedCopies`).
+    window_was_focused: bool = true,
     profiler_overlay: ProfilerOverlay = .{},
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
@@ -710,6 +713,9 @@ pub const Editor = struct {
         // Typing shows the cursor straight away and restarts the blinking.
         self.seconds_since_last_key_press += app.seconds_since_last_frame;
         scrollbar_module.auto_hide = self.settings.get(scrollbar_module.auto_hide_setting);
+        // Back to the front: files may have been staged (or committed) meanwhile.
+        if (app.window_is_focused and !self.window_was_focused) self.refetchStagedCopies();
+        self.window_was_focused = app.window_is_focused;
         if (app.inputEvents().len > 0) self.seconds_since_last_key_press = 0;
         {
             const input = kit.profiler.section("input");
@@ -1889,6 +1895,24 @@ pub const Editor = struct {
         };
     }
 
+    /// The git gutter's staged copy of a file (git show :./name, run where the file is).
+    /// None if it isn't in a repository or isn't tracked.
+    fn fetchStagedCopy(self: *Editor, file: *FileBuffer) void {
+        const path = file.path();
+        if (path.len == 0) return file.git_gutter.setBase(file.allocator, null);
+        var spec_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const spec = std.fmt.bufPrint(&spec_buffer, ":./{s}", .{directory.lastPathComponent(path)}) catch return file.git_gutter.setBase(file.allocator, null);
+        const staged = git.runGit(file.allocator, self.io, directory.parentPath(path), &.{ "show", spec }) catch null;
+        file.git_gutter.setBase(file.allocator, staged);
+    }
+
+    /// Every open file's staged copy is fetched again before it's next drawn.
+    fn refetchStagedCopies(self: *Editor) void {
+        for (self.buffers.items) |open_buffer| {
+            if (open_buffer.view == .text) open_buffer.view.text.git_gutter.invalidate();
+        }
+    }
+
     /// A file's contents (empty if it can't be read, like a deleted file).
     fn readWholeFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         var buffer = Buffer.initFromFile(allocator, path) catch return allocator.dupe(u8, "");
@@ -2146,6 +2170,7 @@ pub const Editor = struct {
             const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
             text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
             text_view.settings = &self.settings;
+            if (self.settings.get(text_view_module.git_gutter) and text_view.file.git_gutter.state == .unknown) self.fetchStagedCopy(text_view.file);
             if (shows_minimap) {
                 const column = text_view.minimapColumn(self.minimap_font);
                 if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |map_row| text_view.centerOnLine(column.fileLine(map_row));
@@ -2412,6 +2437,7 @@ test "every Editor field is saved in a session, or deliberately left out" {
         // Built again in the background; links point at panes and buffers by address.
         "projects",
         "config_path",
+        "window_was_focused",
         "pending_project_symbols",
         "selected_text",
         "call_links",

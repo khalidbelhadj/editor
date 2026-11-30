@@ -7,6 +7,7 @@ const Buffer = @import("buffer.zig").Buffer;
 const syntax = @import("syntax.zig");
 const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
 const grammars = @import("grammars.zig");
+const GitGutter = @import("git_gutter.zig").GitGutter;
 
 pub const FileBuffer = struct {
     allocator: std.mem.Allocator,
@@ -18,6 +19,8 @@ pub const FileBuffer = struct {
     /// The file's syntax tree, when its language's grammar is installed (see
     /// grammars.zig). It colours the file; without one, the file is uncoloured.
     syntax_tree: ?SyntaxTree = null,
+    /// Its git changes, for the gutter (fetched by the editor; see git_gutter.zig).
+    git_gutter: GitGutter = .{},
     /// Where the last pane showing it left off, so the next pane to show it starts there.
     last_cursor: usize = 0,
     last_scroll: f32 = 0,
@@ -69,6 +72,7 @@ pub const FileBuffer = struct {
 
     pub fn deinit(self: *FileBuffer) void {
         if (self.syntax_tree) |*tree| tree.deinit();
+        self.git_gutter.deinit(self.allocator);
         self.buffer.deinit();
     }
 
@@ -106,5 +110,7 @@ test "every FileBuffer field is saved in a session, or deliberately left out" {
     @import("session.zig").expectEveryFieldDecided(FileBuffer, &.{ "buffer", "last_cursor", "last_scroll" }, &.{
         // Worked out again from its path.
         "allocator", "language", "comment_prefix", "syntax_tree",
+        // Fetched again from git.
+        "git_gutter",
     });
 }

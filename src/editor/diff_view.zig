@@ -443,6 +443,7 @@ pub const DiffView = struct {
         self.side_settings.set(text_view_module.line_numbers, false);
         self.side_settings.set(text_view_module.sticky_lines, false);
         self.side_settings.set(text_view_module.focus_mode, false);
+        self.side_settings.set(text_view_module.git_gutter, false);
         self.left.view.settings = &self.side_settings;
         self.right.view.settings = &self.side_settings;
     }
