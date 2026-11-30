@@ -32,6 +32,7 @@ pub const call_link = hex(0xd9a35b);
 pub const graph_edge_lit = hex(0x8a8a8a);
 /// An arrow to one of a few functions sharing the called name (the index can't tell which).
 pub const graph_edge_uncertain = hex(0x2c2c2c);
+pub const graph_edge_in_tray = hex(0x333333); // a call between methods in one tray: fainter than graph_edge, clear of the tray's background
 /// The code around a box's function, greyed out; the lines making calls, marked (more
 /// when their arrow is lit).
 pub const graph_context_text = hex(0x4e4e4e);

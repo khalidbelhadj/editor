@@ -54,7 +54,7 @@
 //! Structs: a struct's methods sit together in a tray, with its name and its fields (each
 //! with its type and default) across the top; they move with it (drag a method, or the
 //! tray's top). Inside a tray a box is just "name" (the tray says whose). Only calls are
-//! lines (calls between methods in one tray only while one of them is hovered), and
+//! lines (calls between methods in one tray fainter, unless one of them is selected), and
 //! hovering a tray's top dims every box that doesn't mention the struct.
 //!
 //!   ┌ Editor ────────────────────────────────┐
@@ -1185,17 +1185,33 @@ pub const GraphView = struct {
     };
 
     /// g or h: lays the selected boxes (or all of them) out as a grid or a hierarchy,
-    /// starting where their top-left was. Returns how many things it placed.
+    /// starting where their top-left was. A tray moves as one, unless the selection is
+    /// only methods of one tray: then they're laid out inside it. Returns how many things
+    /// it placed.
     pub fn layOutSelection(self: *GraphView, kind: LayoutKind) !usize {
         var units: std.ArrayList(Unit) = .empty;
         defer units.deinit(self.allocator);
         var any_selected = false;
         for (self.nodes.items) |node| any_selected = any_selected or (node.is_visible and node.is_selected);
         for (self.pinned_trays.items) |pinned| any_selected = any_selected or pinned.is_selected;
+        // Every selected box in one tray, and nothing else selected: those methods are laid
+        // out themselves, inside their tray (which grows round them), not the tray as one.
+        const inside_tray: ?usize = inside: {
+            if (!any_selected) break :inside null;
+            for (self.pinned_trays.items) |pinned| if (pinned.is_selected) break :inside null;
+            var found: ?usize = null;
+            for (self.nodes.items) |node| {
+                if (!node.is_visible or !node.is_selected) continue;
+                const container = node.container orelse break :inside null;
+                if (found) |earlier| if (earlier != container) break :inside null;
+                found = container;
+            }
+            break :inside found;
+        };
         for (self.nodes.items, 0..) |node, index| {
             if (!node.is_visible or (any_selected and !node.is_selected)) continue;
-            if (node.container) |container| {
-                try self.addTrayUnit(&units, container);
+            if (node.container != null and inside_tray == null) {
+                try self.addTrayUnit(&units, node.container.?);
             } else {
                 try units.append(self.allocator, .{ .node = index, .x = node.x, .y = node.y, .width = node.width, .height = node.height });
             }
@@ -2055,13 +2071,15 @@ pub const GraphView = struct {
                 if (!self.edgeIsShown(edge)) continue;
                 const is_lit = hovered != null and (edge.from == hovered.? or edge.to == hovered.?);
                 if (is_lit != (pass == 1)) continue;
-                // Calls between methods in one tray loop round it: only while one of the
-                // two is hovered (their ports still show the calls are there).
-                const from_container = self.nodes.items[edge.from].container;
-                if (!is_lit and from_container != null and from_container == self.nodes.items[edge.to].container) continue;
+                // Calls between methods in one tray are quieter (a big struct has many),
+                // unless one of the two is selected; hovered, they light up like any other.
+                const from = &self.nodes.items[edge.from];
+                const to = &self.nodes.items[edge.to];
+                const is_in_one_tray = from.container != null and from.container == to.container;
+                const is_quiet = is_in_one_tray and !from.is_selected and !to.is_selected;
                 const waypoints = self.waypoints.items[edge.first_waypoint..][0..edge.waypoint_count];
                 const start_x, const start_y = self.arrowStart(edge, code_font);
-                const color = if (is_lit) theme.graph_edge_lit else if (edge.is_certain) theme.graph_edge else theme.graph_edge_uncertain;
+                const color = if (is_lit) theme.graph_edge_lit else if (is_quiet) theme.graph_edge_in_tray else if (edge.is_certain) theme.graph_edge else theme.graph_edge_uncertain;
                 drawArrow(renderer, view, start_x, start_y, self.nodes.items[edge.to], waypoints, code_font, color);
             }
         }
