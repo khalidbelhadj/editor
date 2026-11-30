@@ -1223,10 +1223,10 @@ pub const TextView = struct {
         // how far it's scrolled sideways.
         const text_left = self.contentLeft(area);
         const cursor_line = self.file.buffer.lineOf(self.cursor());
-        // Git's marks beside changed lines, between the line numbers and the text.
+        // Git's marks beside changed lines, at the left edge, before the line numbers.
         if (self.settings.get(git_gutter) and self.file.git_gutter.state != .none) {
             self.file.git_gutter.update(self.file.allocator, &self.file.buffer);
-            for (first_row..last_row + 1) |row| self.drawGitMark(renderer, row, self.textLeft(area), area.y + self.rowTop(row) - offset);
+            for (first_row..last_row + 1) |row| self.drawGitMark(renderer, row, area.x, area.y + self.rowTop(row) - offset);
         }
         // The line numbers stay put; the text scrolls sideways under its own clip.
         if (self.settings.get(line_numbers)) for (first_row..last_row + 1) |row| {
@@ -1301,14 +1301,14 @@ pub const TextView = struct {
     /// How wide the line numbers' column is: room for the biggest number (at least three
     /// digits, so it doesn't jump about in small files), and a gap before the text.
     /// A row's git mark: a bar beside an added or changed line (every row of it, when it
-    /// wraps), and a tick at the top of the line below where lines were removed. Half way
-    /// between the line numbers (or the pane's edge) and the text.
-    fn drawGitMark(self: *TextView, renderer: *kit.Renderer, row: usize, text_left: f32, y: f32) void {
+    /// wraps), and a tick at the top of the line below where lines were removed. In the
+    /// padding at the pane's left edge, before the line numbers (like Emacs's fringe).
+    fn drawGitMark(self: *TextView, renderer: *kit.Renderer, row: usize, pane_left: f32, y: f32) void {
         const gutter = &self.file.git_gutter;
         if (gutter.blocks.len == 0) return;
         const range = self.rowRange(row);
         const line = self.file.buffer.lineOf(range.start);
-        const x = @round(text_left - theme.side_padding / 2 - git_mark_width / 2);
+        const x = @round(pane_left + theme.side_padding / 2 - git_mark_width / 2);
         if (gutter.markFor(line)) |mark| {
             const color = switch (mark) {
                 .added => theme.gutter_added,

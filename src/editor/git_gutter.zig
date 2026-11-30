@@ -1,4 +1,4 @@
-//! A file's git changes, for marks in the gutter beside its lines: what's added (green),
+//! A file's git changes, for marks at the left edge, before the line numbers: what's added (green),
 //! changed (blue), and where lines were removed (a red tick between two lines). They
 //! compare the text as it is now, saved or not, with the file's staged copy (git's
 //! index), so they show what `git diff` would: the same as "Unstaged" in git status.
