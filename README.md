@@ -2,6 +2,26 @@
 
 A code editor written in Zig, drawn with SDL3's GPU API.
 
+## Code style
+
+Written to be read:
+
+- **Explicit names.** A long name that says what something is beats a short one you
+  have to look up.
+- **Long is fine if it reads well.** Functions and files don't have to be short. Split
+  one up only when the parts make sense on their own (a frame's update and its drawing,
+  say), not just to make it shorter.
+- **Group values that travel together** into a struct, when it makes sense: a long list
+  of the same few drawing parameters, for example.
+- **Doc comments you can read without much context:** what the thing is and why, in
+  plain words.
+- **Sections** are blocked off with a separator, so a long file reads as a table of
+  contents:
+
+  ```zig
+  // ---- Indent guides and whitespace marks ----
+  ```
+
 ## To do
 
 - **Rethink M-x and settings.** Today every setting has its own M-x command to toggle
