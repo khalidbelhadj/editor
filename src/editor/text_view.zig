@@ -370,10 +370,12 @@ pub const TextView = struct {
     /// After a folded line's text: how many lines are folded, in a pill a click opens,
     /// then how the fold ends (`}` or `};`). With highlight-folded-lines-mode, the row is tinted too (drawn
     /// before the text, by `drawFoldedLineTint`).
-    fn drawFoldMarker(self: *TextView, renderer: *kit.Renderer, row: usize, layout: RowLayout, text_left: f32, y: f32) void {
+    fn drawFoldMarker(self: *TextView, renderer: *kit.Renderer, row: ScreenRow) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
-        if (!self.isFoldedRow(row)) return;
+        if (!self.isFoldedRow(row.index)) return;
+        const layout = row.layout;
+        const y = row.top;
         const line = self.file.buffer.lineOf(layout.start);
         // The last folded line, trimmed: how the fold ends.
         var last_line = line + 1;
@@ -386,7 +388,7 @@ pub const TextView = struct {
         const label = std.fmt.bufPrint(&count_buffer, "{d}", .{last_line - line}) catch "...";
         const space = self.font.measureLineWidth(" ");
         const padding = space / 2;
-        const x = text_left + layout.x_offsets[layout.text.len] + space;
+        const x = row.text_left + layout.x_offsets[layout.text.len] + space;
         const rect: kit.Rect = .{ .x = x, .y = y + 1, .width = self.font.measureLineWidth(label) + 2 * padding, .height = self.lineHeight() - 2 };
         renderer.drawRect(rect, .{ .fill_color = theme.fold_marker_background, .corner_radii = kit.draw.allCornerRadii(4) });
         renderer.drawText(self.font, label, x + padding, y, theme.title_text);
@@ -486,9 +488,9 @@ pub const TextView = struct {
     }
 
     /// A faint blue across a folded line's row, from the left edge to the right.
-    fn drawFoldedLineTint(self: *TextView, renderer: *kit.Renderer, row: usize, area: kit.Rect, y: f32) void {
-        if (!self.isFoldedRow(row)) return;
-        renderer.drawRect(.{ .x = area.x, .y = y, .width = area.width, .height = self.rowHeight(row) }, .{ .fill_color = theme.folded_line });
+    fn drawFoldedLineTint(self: *TextView, renderer: *kit.Renderer, row: ScreenRow) void {
+        if (!self.isFoldedRow(row.index)) return;
+        renderer.drawRect(.{ .x = row.pane.x, .y = row.top, .width = row.pane.width, .height = row.height }, .{ .fill_color = theme.folded_line });
     }
 
     /// A chevron's click: unfolds the line's fold, or folds what starts on it.
@@ -1146,8 +1148,18 @@ pub const TextView = struct {
 
     // ---- Drawing ----
 
-    /// Draws the visible rows, and handles the mouse over them. Returns whether the text
-    /// was clicked (the editor then closes the minibuffer, if it's open).
+    /// Draws the view in `area`, once a frame. First it gets the frame ready
+    /// (`updateForFrame`: the mouse, keeping the cursor in view, scrolling); then it
+    /// paints, back to front:
+    ///
+    ///   1. the gutter: git's marks and the line numbers, which don't scroll sideways;
+    ///   2. each row on screen: what's behind its text (highlights, the selection, search
+    ///      matches, indent guides), its text, then what's in front (whitespace marks,
+    ///      a fold's marker);
+    ///   3. what goes over all the rows: the fold chevron, the cursor, the pinned lines
+    ///      along the top, the scrollbars.
+    ///
+    /// Returns whether the text was clicked (the editor then closes the minibuffer).
     pub fn draw(
         self: *TextView,
         renderer: *kit.Renderer,
@@ -1165,12 +1177,136 @@ pub const TextView = struct {
         defer zone.end();
         const section = kit.profiler.section("text");
         defer section.end();
+        const frame = self.updateForFrame(area, scroll_delta_in_points, scroll_delta_x_in_points, seconds_since_last_frame, mouse);
+        const offset = self.scroll.offset_in_points;
+        // Only the rows that can be on screen.
+        const first_row = self.rowAt(offset);
+        const last_row = self.rowAt(offset + area.height);
+        const region = self.activeRegion();
+        // Where the text starts: the pane's left edge, plus padding and line numbers, less
+        // how far it's scrolled sideways.
+        const text_left = self.contentLeft(area);
+        const cursor_line = self.file.buffer.lineOf(self.cursor());
+
+        // ---- 1. The gutter: git's marks, then the line numbers ----
+
+        // Git's marks beside changed lines, at the left edge, before the line numbers.
+        if (self.settings.get(git_gutter) and self.file.git_gutter.state != .none) {
+            self.file.git_gutter.update(self.file.allocator, &self.file.buffer);
+            for (first_row..last_row + 1) |row| self.drawGitMark(renderer, row, area.x, area.y + self.rowTop(row) - offset);
+        }
+        // The line numbers stay put; the text scrolls sideways under its own clip.
+        if (self.settings.get(line_numbers)) for (first_row..last_row + 1) |row| {
+            if (!self.isFirstRowOfLine(row)) continue;
+            self.drawLineNumber(renderer, self.rowRange(row).start, cursor_line, self.textLeft(area), area.y + self.rowTop(row) - offset);
+        };
+
+        // ---- 2. The rows ----
+
+        renderer.setClip(frame.text_region);
+        // Worked out once for all the rows on screen, before any is drawn: each byte's
+        // colour, focus mode's dimming, the selected text's other copies, the indent guides.
+        var visible_kinds: []const syntax.TokenKind = &.{};
+        var kinds_start: usize = 0;
+        if (self.file.syntax_tree) |*tree| {
+            tree.update(&self.file.buffer);
+            kinds_start = self.rowRange(first_row).start;
+            visible_kinds = tree.highlight(&self.file.buffer, kinds_start, self.rowRange(last_row).end);
+        }
+        self.updateFocus(seconds_since_last_frame);
+        self.fold_markers.clearRetainingCapacity();
+        // The selected text's copies on screen (not while searching: its matches are shown).
+        var occurrence_buffer: [max_occurrences]Range = undefined;
+        const occurrences: []const Range = if (self.search == null and self.search_preview == null) if (selected_text) |selected|
+            self.findCopies(selected, .{ .start = self.rowRange(first_row).start, .end = self.rowRange(last_row).end }, &occurrence_buffer)
+        else &.{} else &.{};
+        var guide_rows_buffer: [max_guide_rows]IndentGuides.RowGuides = undefined;
+        const guides: IndentGuides = if (self.settings.get(indent_guides)) self.indentGuides(first_row, last_row, &guide_rows_buffer) else .{ .first_row = first_row, .rows = &.{} };
+        const space_width = self.font.measureLineWidth(" ");
+
+        var widest_row: f32 = 0;
+        for (first_row..last_row + 1) |row_index| {
+            const layout = self.layoutRow(row_index) catch continue;
+            const row: ScreenRow = .{
+                .index = row_index,
+                .layout = layout,
+                .end = self.rowRange(row_index).end,
+                .text_left = text_left,
+                .top = area.y + self.rowTop(row_index) - offset,
+                .height = self.rowHeight(row_index),
+                .pane = area,
+            };
+            widest_row = @max(widest_row, layout.x_offsets[layout.text.len]);
+
+            // Behind the text, back to front.
+            if (self.flash) |flash| if (self.file.buffer.lineOf(layout.start) == flash.line) {
+                var color = theme.definition_flash;
+                color[3] *= flash.seconds_left / flash_seconds;
+                renderer.drawRect(.{ .x = area.x, .y = row.top, .width = area.width, .height = row.height }, .{ .fill_color = color });
+            };
+            if (self.settings.get(highlight_folded_lines) and self.rows.wraps) self.drawFoldedLineTint(renderer, row);
+            // With the tree panel open: the node the cursor is in, faintly.
+            if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
+                drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, row, theme.hover_background);
+            };
+            for (occurrences) |copy| drawRangeOnRow(renderer, copy, row, theme.selection_occurrence);
+            if (region) |range| drawRangeOnRow(renderer, range, row, theme.region);
+            if (self.search != null) self.drawSearchMatches(renderer, row);
+            if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, row);
+            if (guides.forRow(row_index)) |neighbours| self.drawIndentGuides(renderer, neighbours, row, space_width);
+
+            // The text, in its colours.
+            const has_kinds = visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len;
+            self.drawRow(renderer, layout, if (has_kinds) visible_kinds[layout.start - kinds_start ..][0..layout.text.len] else null, text_left, row.top);
+
+            // In front of the text.
+            switch (self.settings.get(whitespace)) {
+                .off => {},
+                .all => self.drawWhitespace(renderer, row, .{ .start = layout.start, .end = layout.start + layout.text.len }, region),
+                .trailing => self.drawWhitespace(renderer, row, self.trailingWhitespace(layout.start), region),
+                .selection => if (region) |range| self.drawWhitespace(renderer, row, range, region),
+            }
+            if (self.rows.wraps) self.drawFoldMarker(renderer, row);
+        }
+        self.widest_row = widest_row;
+
+        // ---- 3. Over the rows ----
+
+        renderer.setClip(area);
+        self.drawFoldChevron(renderer, area, mouse);
+        self.drawCursor(renderer, area, cursor_look);
+        self.drawStickyLines(renderer, area, cursor_line);
+        renderer.setClip(area);
+        if (self.overlay_width == 0) self.scrollbar.draw(renderer, area, frame.content_height, offset);
+        if (self.scrolls_sideways) self.horizontal_scrollbar.draw(renderer, frame.text_region, frame.content_width, self.horizontal_scroll.offset_in_points);
+        return frame.clicked;
+    }
+
+    /// What `updateForFrame` measured, for the painting after it.
+    const FrameLayout = struct {
+        /// How tall all the text is, and how wide (without wrapping; 0 with it).
+        content_height: f32,
+        content_width: f32,
+        /// Right of the line numbers, where the text is drawn (and cut off).
+        text_region: kit.Rect,
+        /// The text was clicked: not a scrollbar, a pinned line or a fold's marker.
+        clicked: bool,
+    };
+
+    /// Gets the view ready to paint this frame. It measures the view (the line numbers'
+    /// column, where rows wrap, how big the text is), gives the mouse to the scrollbars
+    /// first and then the text, opens a fold the cursor has moved into, keeps the cursor
+    /// in view (with a row of context above and below it), and scrolls.
+    fn updateForFrame(self: *TextView, area: kit.Rect, scroll_delta_in_points: f32, scroll_delta_x_in_points: f32, seconds_since_last_frame: f32, mouse: kit.Mouse) FrameLayout {
         self.visible_height_in_points = area.height;
         self.last_area = area;
         if (self.flash) |*flash| {
             flash.seconds_left -= seconds_since_last_frame;
             if (flash.seconds_left <= 0) self.flash = null;
         }
+
+        // ---- Measuring ----
+
         // Line numbers take a column on the left; rows wrap at the scrollbar (or minimap).
         self.gutter_width = if (self.settings.get(line_numbers)) self.lineNumberColumnWidth() else 0;
         const right_edge_width = if (self.overlay_width > 0) self.overlay_width else theme.scrollbar_width;
@@ -1183,6 +1319,8 @@ pub const TextView = struct {
         const content_width = if (self.settings.get(wrap_lines)) 0 else @max(self.widest_row, cursor_x) + 2 * character_width;
         self.scrolls_sideways = content_width > text_width;
         const text_region = self.textRegion(area);
+
+        // ---- The mouse ----
 
         // The scrollbars get the mouse first; then the text.
         if (self.overlay_width == 0) self.scrollbar.handleMouse(&self.scroll, area, content_height, mouse);
@@ -1200,6 +1338,8 @@ pub const TextView = struct {
         // end of the first line) opens the fold.
         self.revealCursor();
 
+        // ---- Scrolling ----
+
         if (self.cursor_moved) {
             // Keep a row of context above and below the cursor. (While dragging past the
             // top or bottom edge, this is also what scrolls the view along.) Sideways, a
@@ -1213,89 +1353,7 @@ pub const TextView = struct {
         }
         self.scroll.update(scroll_delta_in_points, @max(0, content_height - area.height), seconds_since_last_frame);
         self.horizontal_scroll.update(scroll_delta_x_in_points, @max(0, content_width - text_width), seconds_since_last_frame);
-        const offset = self.scroll.offset_in_points;
-
-        // Only the rows that can be on screen.
-        const first_row = self.rowAt(offset);
-        const last_row = self.rowAt(offset + area.height);
-        const region = self.activeRegion();
-        // Where the text starts: the pane's left edge, plus padding and line numbers, less
-        // how far it's scrolled sideways.
-        const text_left = self.contentLeft(area);
-        const cursor_line = self.file.buffer.lineOf(self.cursor());
-        // Git's marks beside changed lines, at the left edge, before the line numbers.
-        if (self.settings.get(git_gutter) and self.file.git_gutter.state != .none) {
-            self.file.git_gutter.update(self.file.allocator, &self.file.buffer);
-            for (first_row..last_row + 1) |row| self.drawGitMark(renderer, row, area.x, area.y + self.rowTop(row) - offset);
-        }
-        // The line numbers stay put; the text scrolls sideways under its own clip.
-        if (self.settings.get(line_numbers)) for (first_row..last_row + 1) |row| {
-            if (!self.isFirstRowOfLine(row)) continue;
-            self.drawLineNumber(renderer, self.rowRange(row).start, cursor_line, self.textLeft(area), area.y + self.rowTop(row) - offset);
-        };
-        renderer.setClip(text_region);
-        var widest_row: f32 = 0;
-        // With a syntax tree: bring it up to date, then the colour of every byte on screen.
-        var visible_kinds: []const syntax.TokenKind = &.{};
-        var kinds_start: usize = 0;
-        if (self.file.syntax_tree) |*tree| {
-            tree.update(&self.file.buffer);
-            kinds_start = self.rowRange(first_row).start;
-            visible_kinds = tree.highlight(&self.file.buffer, kinds_start, self.rowRange(last_row).end);
-        }
-        self.updateFocus(seconds_since_last_frame);
-        self.fold_markers.clearRetainingCapacity();
-        // The selected text's copies on screen (not while searching: its matches are shown).
-        var occurrence_buffer: [max_occurrences]Range = undefined;
-        const occurrences: []const Range = if (self.search == null and self.search_preview == null) if (selected_text) |selected|
-            self.findCopies(selected, .{ .start = self.rowRange(first_row).start, .end = self.rowRange(last_row).end }, &occurrence_buffer)
-        else &.{} else &.{};
-        // The indent guides of the rows on screen, worked out before any are drawn.
-        var guide_rows_buffer: [max_guide_rows]IndentGuides.RowGuides = undefined;
-        const guides: IndentGuides = if (self.settings.get(indent_guides)) self.indentGuides(first_row, last_row, &guide_rows_buffer) else .{ .first_row = first_row, .rows = &.{} };
-        const space_width = self.font.measureLineWidth(" ");
-        for (first_row..last_row + 1) |row| {
-            const layout = self.layoutRow(row) catch continue;
-            const row_y = area.y + self.rowTop(row) - offset;
-            const row_height = self.rowHeight(row);
-            widest_row = @max(widest_row, layout.x_offsets[layout.text.len]);
-            if (self.flash) |flash| if (self.file.buffer.lineOf(self.rowRange(row).start) == flash.line) {
-                var color = theme.definition_flash;
-                color[3] *= flash.seconds_left / flash_seconds;
-                renderer.drawRect(.{ .x = area.x, .y = row_y, .width = area.width, .height = row_height }, .{ .fill_color = color });
-            };
-            if (self.settings.get(highlight_folded_lines) and self.rows.wraps) self.drawFoldedLineTint(renderer, row, area, row_y);
-            // With the tree panel open: the node the cursor is in, faintly.
-            if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
-                drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.hover_background);
-            };
-            for (occurrences) |copy| drawRangeOnRow(renderer, copy, layout, self.rowRange(row).end, text_left, row_y, row_height, area, theme.selection_occurrence);
-            if (region) |range| drawRegionOnRow(renderer, range, layout, self.rowRange(row).end, text_left, row_y, row_height, area);
-            if (self.search != null) self.drawSearchMatches(renderer, layout, text_left, row_y, row_height);
-            if (self.search_preview) |preview| drawPreviewMatches(renderer, preview, layout, text_left, row_y, row_height);
-            if (guides.forRow(row)) |row_guides| {
-                self.drawIndentGuides(renderer, row_guides, layout.start, space_width, text_left, row_y, row_height);
-            }
-            const has_kinds = visible_kinds.len > 0 and layout.start >= kinds_start and layout.start - kinds_start + layout.text.len <= visible_kinds.len;
-            self.drawRow(renderer, layout, if (has_kinds) visible_kinds[layout.start - kinds_start ..][0..layout.text.len] else null, text_left, row_y);
-            switch (self.settings.get(whitespace)) {
-                .off => {},
-                .all => self.drawWhitespace(renderer, layout, .{ .start = layout.start, .end = layout.start + layout.text.len }, region, text_left, row_y, row_height),
-                .trailing => self.drawWhitespace(renderer, layout, self.trailingWhitespace(layout.start), region, text_left, row_y, row_height),
-                .selection => if (region) |range| self.drawWhitespace(renderer, layout, range, region, text_left, row_y, row_height),
-            }
-            if (self.rows.wraps) self.drawFoldMarker(renderer, row, layout, text_left, row_y);
-        }
-        renderer.setClip(area);
-        self.drawFoldChevron(renderer, area, mouse);
-
-        self.widest_row = widest_row;
-        self.drawCursor(renderer, area, cursor_look);
-        self.drawStickyLines(renderer, area, cursor_line);
-        renderer.setClip(area);
-        if (self.overlay_width == 0) self.scrollbar.draw(renderer, area, content_height, offset);
-        if (self.scrolls_sideways) self.horizontal_scrollbar.draw(renderer, text_region, content_width, self.horizontal_scroll.offset_in_points);
-        return clicked;
+        return .{ .content_height = content_height, .content_width = content_width, .text_region = text_region, .clicked = clicked };
     }
 
     /// How wide the line numbers' column is: room for the biggest number (at least three
@@ -1363,8 +1421,9 @@ pub const TextView = struct {
     }
 
     /// A line search's matches on this row get a background; the selected one stands out.
-    fn drawPreviewMatches(renderer: *kit.Renderer, preview: SearchPreview, layout: RowLayout, text_left: f32, y: f32, row_height: f32) void {
+    fn drawPreviewMatches(renderer: *kit.Renderer, preview: SearchPreview, row: ScreenRow) void {
         const pattern = preview.pattern orelse return;
+        const layout = row.layout;
         var from: usize = 0;
         while (pattern.find(layout.text, from)) |match| {
             if (match.end == match.start) {
@@ -1376,7 +1435,7 @@ pub const TextView = struct {
             const is_current = if (preview.current) |current| current.start == layout.start + match.start else false;
             const left = layout.x_offsets[match.start];
             const right = layout.x_offsets[match.end];
-            renderer.drawRect(.{ .x = text_left + left, .y = y, .width = right - left, .height = row_height }, .{
+            renderer.drawRect(.{ .x = row.text_left + left, .y = row.top, .width = right - left, .height = row.height }, .{
                 .fill_color = if (is_current) theme.search_current_match else theme.search_other_match,
             });
         }
@@ -1534,16 +1593,17 @@ pub const TextView = struct {
 
     /// A row's guides: a 1-point solid rect at each indent step, one row tall, so the
     /// rows' pieces meet in one unbroken line.
-    fn drawIndentGuides(self: *const TextView, renderer: *kit.Renderer, row: IndentGuides.Neighbours, row_start: usize, space_width: f32, text_left: f32, y: f32, row_height: f32) void {
-        const opacity = self.fadeAt(row_start);
-        for (1..@as(usize, row.guides.count) + 1) |step| {
-            const x = @round(text_left + @as(f32, @floatFromInt(indent_columns * (step - 1))) * space_width);
-            const is_active = if (row.guides.active) |active| active == step else false;
+    fn drawIndentGuides(self: *const TextView, renderer: *kit.Renderer, neighbours: IndentGuides.Neighbours, row: ScreenRow, space_width: f32) void {
+        const opacity = self.fadeAt(row.layout.start);
+        const y = row.top;
+        for (1..@as(usize, neighbours.guides.count) + 1) |step| {
+            const x = @round(row.text_left + @as(f32, @floatFromInt(indent_columns * (step - 1))) * space_width);
+            const is_active = if (neighbours.guides.active) |active| active == step else false;
             const color = if (is_active) theme.indent_guide_active else theme.indent_guide;
             // Where a guide starts or ends, it stops short, clear of the characters on the
             // line above or below (the block's first line and its closing bracket).
-            const top = if (row.above < step) y + guide_end_gap else y;
-            const bottom = if (row.below < step) y + row_height - guide_end_gap else y + row_height;
+            const top = if (neighbours.above < step) y + guide_end_gap else y;
+            const bottom = if (neighbours.below < step) y + row.height - guide_end_gap else y + row.height;
             renderer.drawRect(.{ .x = x, .y = top, .width = 1, .height = bottom - top }, .{ .fill_color = fadeTowardsBackground(color, opacity) });
         }
     }
@@ -1551,8 +1611,10 @@ pub const TextView = struct {
     /// whitespace-mode's marks on a row: a dot for each space and an arrow across each
     /// tab, for those in `only` (the whole row, the line's trailing whitespace, or the
     /// selection). Brighter inside the region, to show over its background.
-    fn drawWhitespace(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, only: Range, region: ?Range, text_left: f32, y: f32, row_height: f32) void {
-        const middle = @round(y + row_height / 2);
+    fn drawWhitespace(self: *const TextView, renderer: *kit.Renderer, row: ScreenRow, only: Range, region: ?Range) void {
+        const layout = row.layout;
+        const text_left = row.text_left;
+        const middle = @round(row.top + row.height / 2);
         const opacity = self.fadeAt(layout.start);
         for (layout.text, 0..) |character, index| {
             if (character != ' ' and character != '\t') continue;
@@ -1588,8 +1650,9 @@ pub const TextView = struct {
     }
 
     /// Every match of the search on this row gets a background; the current one stands out.
-    fn drawSearchMatches(self: *const TextView, renderer: *kit.Renderer, layout: RowLayout, text_left: f32, y: f32, row_height: f32) void {
+    fn drawSearchMatches(self: *const TextView, renderer: *kit.Renderer, row: ScreenRow) void {
         const search = self.search orelse return;
+        const layout = row.layout;
         const query = search.query_buffer[0..search.query_length];
         if (query.len == 0) return;
         var from: usize = 0;
@@ -1597,7 +1660,7 @@ pub const TextView = struct {
             const is_current = search.match_start == layout.start + match_in_row;
             const left = layout.x_offsets[match_in_row];
             const right = layout.x_offsets[match_in_row + query.len];
-            renderer.drawRect(.{ .x = text_left + left, .y = y, .width = right - left, .height = row_height }, .{
+            renderer.drawRect(.{ .x = row.text_left + left, .y = row.top, .width = right - left, .height = row.height }, .{
                 .fill_color = if (is_current) theme.search_current_match else theme.search_other_match,
             });
         }
@@ -1797,6 +1860,26 @@ const Rows = struct {
     }
 };
 
+/// One row of text as it's being drawn: its characters, and where it is on screen.
+/// Everything drawn on a row (highlights behind it, indent guides, its text, whitespace
+/// marks in front) is drawn from this.
+const ScreenRow = struct {
+    /// Which row it is (counting the rows of wrapped lines).
+    index: usize,
+    /// Its characters, and each one's x offset from the start of the text.
+    layout: RowLayout,
+    /// Where it ends in the buffer (for a line's last row, at its line break).
+    end: usize,
+    /// Where its text starts on screen: right of the line numbers, less how far the view
+    /// is scrolled sideways.
+    text_left: f32,
+    /// Its top on screen, and its height.
+    top: f32,
+    height: f32,
+    /// The whole view it's in: a highlight that takes in the line break runs to its edge.
+    pane: kit.Rect,
+};
+
 pub const RowLayout = struct {
     /// The buffer position the row starts at.
     start: usize,
@@ -1840,21 +1923,17 @@ pub const SearchPreview = struct {
     current: ?Range,
 };
 
-/// The region's background on one row. A row whose line break is in the region is
-/// highlighted to the window's edge, like Emacs.
-fn drawRegionOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, text_left: f32, y: f32, row_height: f32, area: kit.Rect) void {
-    drawRangeOnRow(renderer, region, layout, row_end, text_left, y, row_height, area, theme.region);
-}
-
-/// A background behind the part of `range` on this row (to the window's edge when the
-/// range carries on past the end of the line).
-fn drawRangeOnRow(renderer: *kit.Renderer, region: Range, layout: RowLayout, row_end: usize, text_left: f32, y: f32, row_height: f32, area: kit.Rect, color: kit.Color) void {
-    if (region.end <= layout.start or region.start > row_end or region.start == region.end) return;
-    const left = text_left + layout.xOf(@max(region.start, layout.start));
-    const includes_line_break = region.end > row_end;
-    const right = if (includes_line_break) area.x + area.width else text_left + layout.xOf(@min(region.end, row_end));
+/// A background behind the part of `range` on this row: the selection, a search match,
+/// a copy of the selected text. When the range carries on past the end of the line (it
+/// takes in the line break), it runs to the pane's right edge, like Emacs's selection.
+fn drawRangeOnRow(renderer: *kit.Renderer, range: Range, row: ScreenRow, color: kit.Color) void {
+    const layout = row.layout;
+    if (range.end <= layout.start or range.start > row.end or range.start == range.end) return;
+    const left = row.text_left + layout.xOf(@max(range.start, layout.start));
+    const includes_line_break = range.end > row.end;
+    const right = if (includes_line_break) row.pane.x + row.pane.width else row.text_left + layout.xOf(@min(range.end, row.end));
     if (right <= left) return;
-    renderer.drawRect(.{ .x = left, .y = y, .width = right - left, .height = row_height }, .{ .fill_color = color });
+    renderer.drawRect(.{ .x = left, .y = row.top, .width = right - left, .height = row.height }, .{ .fill_color = color });
 }
 
 pub const Search = struct {

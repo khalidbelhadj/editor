@@ -398,8 +398,8 @@ pub const Minibuffer = struct {
 
     // ---- Drawing ----
 
-    /// Draws the prompt on the first line of `area`, and the candidates below it.
-    /// `area` may be shorter than the full list while it slides open; anything below
+    /// Draws the minibuffer in `area`: the prompt line on top, then the candidates below
+    /// it. `area` may be shorter than the full list while it slides open; anything below
     /// the window's bottom edge is simply off screen.
     ///
     ///   */11    Find file: ~/Developer/kit/ma█
@@ -413,11 +413,21 @@ pub const Minibuffer = struct {
         home_path: []const u8,
         now_in_seconds: i64,
         cursor_look: CursorLook,
-        /// A message to show after what's typed, like Emacs's "[No match]". Empty for none.
+        /// A message to show after what's typed, like "[No match]". Empty for none.
         message: []const u8,
     ) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
+        self.drawPromptLine(renderer, font, bold_font, area, home_path, cursor_look, message);
+        self.drawCandidates(renderer, font, area, now_in_seconds);
+    }
+
+    // ---- The prompt line ----
+
+    /// The first line: how many candidates match ("3/11"), the prompt ("Find file: "),
+    /// the folder being browsed (the file browser only), what's typed, a message in
+    /// brackets after it, and the cursor.
+    fn drawPromptLine(self: *const Minibuffer, renderer: *kit.Renderer, font: *const kit.Font, bold_font: *const kit.Font, area: kit.Rect, home_path: []const u8, cursor_look: CursorLook, message: []const u8) void {
         const line_height = font.line_height_in_points;
         const character_width = draw_helpers.characterWidth(font);
         const bold_character_width = draw_helpers.characterWidth(bold_font);
@@ -519,119 +529,140 @@ pub const Minibuffer = struct {
             }),
             .hidden => {},
         }
+    }
 
-        // Candidate rows: the name, then details. Files show permissions, size and age;
-        // commands show their key binding and description.
+    // ---- The candidates ----
+
+    /// One candidate's row in the list, and where its two columns are.
+    const CandidateRow = struct {
+        /// The candidate, as the source numbers it.
+        index: usize,
+        is_selected: bool,
+        /// The row's top on screen.
+        y: f32,
+        /// Where the name column starts and how many characters it holds, where the
+        /// details column starts, and the right edge they stop at.
+        left: f32,
+        name_column_count: usize,
+        details_x: f32,
+        right: f32,
+    };
+
+    /// The candidates under the prompt line, as many as fit (`visible_candidate_rows`),
+    /// from the first one scrolled to. Each row is its name, with the characters that
+    /// matched what's typed in blue, then its details (a file's permissions, size and age;
+    /// a command's key and description; where a buffer, project or definition is).
+    fn drawCandidates(self: *const Minibuffer, renderer: *kit.Renderer, font: *const kit.Font, area: kit.Rect, now_in_seconds: i64) void {
+        const line_height = font.line_height_in_points;
+        const character_width = draw_helpers.characterWidth(font);
+        const left = theme.side_padding;
+        const right = area.x + area.width - theme.side_padding;
+        const match_count = self.matching_entry_indices.items.len;
         const line_columns: usize = @intFromFloat(@max(0, (area.width - 2 * theme.side_padding) / character_width));
         const name_column_count = self.nameColumnCount(line_columns);
         const details_x = left + columns(name_column_count) * character_width;
-        var row: usize = 0;
-        while (row < visible_candidate_rows) : (row += 1) {
-            const match_index = self.first_visible_match + row;
+        for (0..visible_candidate_rows) |row_number| {
+            const match_index = self.first_visible_match + row_number;
             if (match_index >= match_count) break;
-            const index = self.matching_entry_indices.items[match_index];
-            const row_y = area.y + columns(row + 1) * line_height;
-
-            if (match_index == self.selected_match) {
-                renderer.drawRect(.{ .x = 0, .y = row_y, .width = area.width, .height = line_height }, .{ .fill_color = theme.selection_background });
-            }
-            if (self.source == .line_search) {
-                drawSearchLine(renderer, font, &self.source.line_search, index, match_index == self.selected_match, left, row_y, area.x + area.width - theme.side_padding);
-                continue;
-            }
-            if (self.source == .symbol_list) {
-                const right = area.x + area.width - theme.side_padding;
-                self.source.symbol_list.drawRow(renderer, font, index, self.input(), left, row_y, details_x - 2 * character_width, details_x, right);
-                continue;
-            }
-            if (self.source == .definition_list) {
-                const right = area.x + area.width - theme.side_padding;
-                self.source.definition_list.drawRow(renderer, font, index, self.input(), left, row_y, details_x - 2 * character_width, details_x, right);
-                continue;
-            }
-
-            const full_name = self.source.name(index);
-            // Long names are shortened to fit the column: file-list entries are paths, so
-            // their folders are abbreviated first; other names lose their middle.
-            // The column is the longest name plus a gap of 4; allow a little of the gap, since
-            // measured text can come out a fraction wider than its character count.
-            const name_room = columns(name_column_count - 2) * character_width;
-            var name_buffer: [512]u8 = undefined;
-            const name = switch (self.source) {
-                .file_list => kit.fitPath(&name_buffer, full_name, font, name_room),
-                else => kit.fitText(&name_buffer, full_name, font, name_room, .middle),
+            const row: CandidateRow = .{
+                .index = self.matching_entry_indices.items[match_index],
+                .is_selected = match_index == self.selected_match,
+                .y = area.y + columns(row_number + 1) * line_height,
+                .left = left,
+                .name_column_count = name_column_count,
+                .details_x = details_x,
+                .right = right,
             };
-            // The characters that matched what you typed are drawn in blue, showing why
-            // this candidate is in the list.
-            var matched = [_]bool{false} ** (max_name_length + 1);
-            switch (self.source) {
-                .file_browser => FileBrowser.markMatches(name, self.input(), &matched),
-                .file_list => FileList.markMatches(name, self.input(), &matched),
-                .command_list => CommandList.markMatches(name, self.input(), &matched),
-                .buffer_list => BufferList.markMatches(name, self.input(), &matched),
-                .definition_list => DefinitionList.markMatches(name, self.input(), &matched),
-                .project_list => ProjectList.markMatches(name, self.input(), &matched),
-                .setting_list => SettingList.markMatches(name, self.input(), &matched),
-                .prompt, .line_search, .symbol_list => unreachable, // drawn above
+            if (row.is_selected) {
+                renderer.drawRect(.{ .x = 0, .y = row.y, .width = area.width, .height = line_height }, .{ .fill_color = theme.selection_background });
             }
-            // In C-x b, buffers that aren't files are fainter, so the files stand out.
-            const is_other_buffer = self.source == .buffer_list and !self.source.buffer_list.entries[index].is_file;
-            draw_helpers.drawTextWithHighlights(renderer, font, name, left, row_y, if (is_other_buffer) theme.title_text else theme.text, theme.match, &matched);
-            const after_name_x = left + font.measureLineWidth(name);
-
+            // A few sources draw their rows themselves: a line in its syntax colours.
             switch (self.source) {
-                .file_browser, .file_list => {
-                    const entry = self.source.fileEntry(index).?;
-                    if (entry.is_directory) renderer.drawText(font, "/", after_name_x, row_y, theme.text);
-                    draw_helpers.drawPermissions(renderer, font, details_x, row_y, entry);
-                    var size_buffer: [16]u8 = undefined;
-                    const size_x = details_x + 13 * character_width;
-                    draw_helpers.drawRightAligned(renderer, font, directory.formatSize(&size_buffer, entry.size_in_bytes), size_x, 6, row_y, theme.size);
-                    var time_buffer: [32]u8 = undefined;
-                    const time_x = size_x + 10 * character_width;
-                    renderer.drawText(font, directory.formatTimeAgo(&time_buffer, entry.modified_time_in_seconds, now_in_seconds), time_x, row_y, theme.time);
-                },
-                .prompt, .line_search, .symbol_list => unreachable,
-                .buffer_list => |*list| {
-                    // Where it is, shortened to fit (folders abbreviated first).
-                    var detail_buffer: [1024]u8 = undefined;
-                    const room = @max(0, area.x + area.width - theme.side_padding - details_x);
-                    renderer.drawText(font, kit.fitPath(&detail_buffer, list.entries[index].detail, font, room), details_x, row_y, theme.annotation);
-                },
-                .setting_list => |*list| {
-                    // Its value, in the match colour, then what it does.
-                    const entry = list.entries[index];
-                    renderer.drawText(font, entry.value, details_x, row_y, theme.match);
-                    const description_x = details_x + @as(f32, @floatFromInt(if (entry.value.len > 0) @max(entry.value.len, 8) + 3 else 0)) * character_width;
-                    renderer.drawText(font, entry.description, description_x, row_y, theme.annotation);
-                },
-                .project_list => |*list| {
-                    var detail_buffer: [1024]u8 = undefined;
-                    const room = @max(0, area.x + area.width - theme.side_padding - details_x);
-                    renderer.drawText(font, kit.fitPath(&detail_buffer, list.entries[index].detail, font, room), details_x, row_y, theme.annotation);
-                },
-                .definition_list => |*list| {
-                    var detail_buffer: [1024]u8 = undefined;
-                    const room = @max(0, area.x + area.width - theme.side_padding - details_x);
-                    renderer.drawText(font, kit.fitPath(&detail_buffer, list.entries[index].detail, font, room), details_x, row_y, theme.annotation);
-                },
-                .command_list => |*list| {
-                    var binding_buffer: [64]u8 = undefined;
-                    if (list.bindingText(index, &binding_buffer)) |binding| {
-                        renderer.drawText(font, binding, after_name_x + character_width, row_y, theme.match);
-                    }
-                    // The description, cut off with "..." if it doesn't fit.
-                    const available_columns: usize = @intFromFloat(@max(0, (area.width - details_x - theme.side_padding) / character_width));
-                    const description = list.description(index);
-                    if (description.len <= available_columns) {
-                        renderer.drawText(font, description, details_x, row_y, theme.annotation);
-                    } else if (available_columns > 3) {
-                        renderer.drawText(font, description[0 .. available_columns - 3], details_x, row_y, theme.annotation);
-                        renderer.drawText(font, "...", details_x + columns(available_columns - 3) * character_width, row_y, theme.annotation);
-                    }
-                },
+                .line_search => |*search| drawSearchLine(renderer, font, search, row.index, row.is_selected, left, row.y, right),
+                .symbol_list => |*list| list.drawRow(renderer, font, row.index, self.input(), left, row.y, details_x - 2 * character_width, details_x, right),
+                .definition_list => |*list| list.drawRow(renderer, font, row.index, self.input(), left, row.y, details_x - 2 * character_width, details_x, right),
+                else => self.drawCandidateRow(renderer, font, row, now_in_seconds),
             }
         }
+    }
+
+    /// A candidate's row, for the sources that don't draw their own: its name (shortened
+    /// to fit the column), then its details.
+    fn drawCandidateRow(self: *const Minibuffer, renderer: *kit.Renderer, font: *const kit.Font, row: CandidateRow, now_in_seconds: i64) void {
+        const character_width = draw_helpers.characterWidth(font);
+        const full_name = self.source.name(row.index);
+        // Long names are shortened to fit the column: file-list entries are paths, so
+        // their folders are abbreviated first; other names lose their middle. The column
+        // is the longest name plus a gap of 4; allow a little of the gap, since measured
+        // text can come out a fraction wider than its character count.
+        const name_room = columns(row.name_column_count - 2) * character_width;
+        var name_buffer: [512]u8 = undefined;
+        const name = switch (self.source) {
+            .file_list => kit.fitPath(&name_buffer, full_name, font, name_room),
+            else => kit.fitText(&name_buffer, full_name, font, name_room, .middle),
+        };
+        // The characters that matched what you typed are drawn in blue, showing why
+        // this candidate is in the list.
+        var matched = [_]bool{false} ** (max_name_length + 1);
+        switch (self.source) {
+            .file_browser => FileBrowser.markMatches(name, self.input(), &matched),
+            .file_list => FileList.markMatches(name, self.input(), &matched),
+            .command_list => CommandList.markMatches(name, self.input(), &matched),
+            .buffer_list => BufferList.markMatches(name, self.input(), &matched),
+            .project_list => ProjectList.markMatches(name, self.input(), &matched),
+            .setting_list => SettingList.markMatches(name, self.input(), &matched),
+            .prompt, .line_search, .symbol_list, .definition_list => unreachable, // their own rows
+        }
+        // In C-x b, buffers that aren't files are fainter, so the files stand out.
+        const is_other_buffer = self.source == .buffer_list and !self.source.buffer_list.entries[row.index].is_file;
+        draw_helpers.drawTextWithHighlights(renderer, font, name, row.left, row.y, if (is_other_buffer) theme.title_text else theme.text, theme.match, &matched);
+        const after_name_x = row.left + font.measureLineWidth(name);
+
+        switch (self.source) {
+            .file_browser, .file_list => {
+                const entry = self.source.fileEntry(row.index).?;
+                if (entry.is_directory) renderer.drawText(font, "/", after_name_x, row.y, theme.text);
+                draw_helpers.drawPermissions(renderer, font, row.details_x, row.y, entry);
+                var size_buffer: [16]u8 = undefined;
+                const size_x = row.details_x + 13 * character_width;
+                draw_helpers.drawRightAligned(renderer, font, directory.formatSize(&size_buffer, entry.size_in_bytes), size_x, 6, row.y, theme.size);
+                var time_buffer: [32]u8 = undefined;
+                const time_x = size_x + 10 * character_width;
+                renderer.drawText(font, directory.formatTimeAgo(&time_buffer, entry.modified_time_in_seconds, now_in_seconds), time_x, row.y, theme.time);
+            },
+            // Where it is, shortened to fit (folders abbreviated first).
+            .buffer_list => |*list| drawPathDetail(renderer, font, list.entries[row.index].detail, row),
+            .project_list => |*list| drawPathDetail(renderer, font, list.entries[row.index].detail, row),
+            .setting_list => |*list| {
+                // Its value, in the match colour, then what it does.
+                const entry = list.entries[row.index];
+                renderer.drawText(font, entry.value, row.details_x, row.y, theme.match);
+                const description_x = row.details_x + @as(f32, @floatFromInt(if (entry.value.len > 0) @max(entry.value.len, 8) + 3 else 0)) * character_width;
+                renderer.drawText(font, entry.description, description_x, row.y, theme.annotation);
+            },
+            .command_list => |*list| {
+                var binding_buffer: [64]u8 = undefined;
+                if (list.bindingText(row.index, &binding_buffer)) |binding| {
+                    renderer.drawText(font, binding, after_name_x + character_width, row.y, theme.match);
+                }
+                // The description, cut off with "..." if it doesn't fit.
+                const available_columns: usize = @intFromFloat(@max(0, (row.right - row.details_x) / character_width));
+                const description = list.description(row.index);
+                if (description.len <= available_columns) {
+                    renderer.drawText(font, description, row.details_x, row.y, theme.annotation);
+                } else if (available_columns > 3) {
+                    renderer.drawText(font, description[0 .. available_columns - 3], row.details_x, row.y, theme.annotation);
+                    renderer.drawText(font, "...", row.details_x + columns(available_columns - 3) * character_width, row.y, theme.annotation);
+                }
+            },
+            .prompt, .line_search, .symbol_list, .definition_list => unreachable, // their own rows
+        }
+    }
+
+    /// A path in the details column, faint, shortened to fit (folders abbreviated first).
+    fn drawPathDetail(renderer: *kit.Renderer, font: *const kit.Font, path: []const u8, row: CandidateRow) void {
+        var detail_buffer: [1024]u8 = undefined;
+        renderer.drawText(font, kit.fitPath(&detail_buffer, path, font, @max(0, row.right - row.details_x)), row.details_x, row.y, theme.annotation);
     }
 
     /// Width of the name column, in characters: the longest name on screen plus a

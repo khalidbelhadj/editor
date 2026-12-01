@@ -2079,6 +2079,18 @@ pub const Editor = struct {
 
     // ---- Drawing ----
 
+    /// Draws the whole window, once a frame, top to bottom of what's on screen:
+    ///
+    ///   1. lays out the window: the minibuffer at the bottom (gliding open or shut), the
+    ///      panes above it, each with its modeline;
+    ///   2. takes in background work that's finished (a project's code read);
+    ///   3. the dividers between panes, which have the mouse while it's over one;
+    ///   4. each pane (the mouse and wheel go only to the one under the mouse), its
+    ///      modeline, then the dividers;
+    ///   5. over the panes: the lines from calls to their boxes, and the preview of a
+    ///      call's code;
+    ///   6. the title bar, then the minibuffer or the echo area;
+    ///   7. what this frame's clicks asked for (`actOnFrameRequests`).
     pub fn draw(self: *Editor, renderer: *kit.Renderer, app: *kit.App) void {
         scrollbar_module.seconds_since_last_frame = app.seconds_since_last_frame;
         const font = self.code_font;
@@ -2087,8 +2099,10 @@ pub const Editor = struct {
         const window_height = app.window_height_in_points;
         const now_in_seconds = directory.currentTimeInSeconds();
 
-        // Layout, from the bottom up. The minibuffer's height glides towards its target,
-        // pushing the modeline up as it slides open.
+        // ---- 1. The window's layout ----
+
+        // From the bottom up. The minibuffer's height glides towards its target, pushing
+        // the modeline up as it slides open.
         const shows_list = if (self.minibuffer) |*open| open.showsCandidates() else false;
         const minibuffer_line_count: f32 = if (shows_list) 1 + visible_candidate_rows else 1;
         self.minibuffer_height_in_points = kit.glideTowards(self.minibuffer_height_in_points, minibuffer_line_count * line_height, minibuffer_slide_speed, app.seconds_since_last_frame);
@@ -2104,6 +2118,9 @@ pub const Editor = struct {
         defer dividers.deinit(self.allocator);
         panes.place(self.layout, panes_area, &placed, &dividers, self.allocator) catch {};
         const mouse = app.mouse;
+
+        // ---- 2. Background work that's finished ----
+
         if (self.projects.poll()) |project| if (self.pending_project_symbols == project) {
             self.pending_project_symbols = null;
             if (self.minibuffer == null) self.startInProject(project, .find_symbol) catch |err| self.showError(err);
@@ -2113,35 +2130,12 @@ pub const Editor = struct {
         self.call_links.drawCallLinks(self, renderer, panes_area, .quiet);
         self.call_links.minimap_area_count = 0;
 
-        // The line between two panes can be dragged to resize them. While it's under the
-        // mouse or being dragged, it has the mouse, not the panes.
-        if (!mouse.left_button_is_down) self.dragged_divider = null;
-        var active_divider: ?panes.Divider = null;
-        for (dividers.items) |divider| {
-            const is_dragged = self.dragged_divider == divider.split_node;
-            if (is_dragged or (self.dragged_divider == null and self.pane_pressed == null and mouse.isOver(divider.grabRect()))) active_divider = divider;
-        }
-        if (active_divider) |divider| {
-            // A double click evens out the two halves; a single click starts a drag.
-            const evens_out = mouse.left_button_was_pressed and mouse.click_count == 2;
-            if (evens_out) {
-                divider.split_node.split.ratio = 0.5;
-                self.dragged_divider = null;
-            } else if (mouse.left_button_was_pressed) {
-                self.dragged_divider = divider.split_node;
-            }
-            const is_side_by_side = divider.split_node.split.direction == .side_by_side;
-            app.setPointer(if (is_side_by_side) .resize_left_right else .resize_up_down);
-            if (evens_out or self.dragged_divider != null) {
-                // Each half keeps room for a few columns, or a few lines and its modeline.
-                const minimum = if (is_side_by_side) 12 * font.measureLineWidth("m") else 3 * line_height + modeline_height;
-                if (!evens_out) divider.dragTo(if (is_side_by_side) mouse.x_in_points else mouse.y_in_points, minimum);
-                placed.clearRetainingCapacity();
-                dividers.clearRetainingCapacity();
-                panes.place(self.layout, panes_area, &placed, &dividers, self.allocator) catch {};
-            }
-        }
+        // ---- 3. The dividers between panes ----
+
+        const active_divider = self.dragDividers(app, panes_area, modeline_height, &placed, &dividers);
         const panes_mouse: kit.Mouse = if (active_divider != null) .{} else mouse;
+
+        // ---- 4. The panes ----
 
         // The mouse belongs to the pane it's over, or, while dragging, the pane the drag
         // started in. A click selects the pane it's in first, so it acts there.
@@ -2164,7 +2158,13 @@ pub const Editor = struct {
             const area: kit.Rect = .{ .x = item.rect.x, .y = item.rect.y, .width = item.rect.width, .height = item.rect.height - modeline_height };
             const has_mouse = item.pane == pane_with_mouse;
             if (item.pane == self.selected) self.main_area_height = area.height;
-            self.drawPane(renderer, app, item.pane, area, if (has_mouse) panes_mouse else .{}, if (has_mouse) app.scroll_delta_y_in_points else 0, if (has_mouse) app.scroll_delta_x_in_points else 0, now_in_seconds);
+            const input: PaneInput = if (has_mouse) .{
+                .mouse = panes_mouse,
+                .scroll_delta = app.scroll_delta_y_in_points,
+                .scroll_delta_x = app.scroll_delta_x_in_points,
+                .now_in_seconds = now_in_seconds,
+            } else .{ .now_in_seconds = now_in_seconds };
+            self.drawPane(renderer, app, item.pane, area, input);
             self.drawModeline(renderer, item.pane, .{ .x = area.x, .y = area.y + area.height, .width = area.width, .height = modeline_height });
         }
         // The divider under the mouse (or being dragged) lights up.
@@ -2173,16 +2173,20 @@ pub const Editor = struct {
             renderer.drawRect(divider.rect, .{ .fill_color = if (is_active) theme.pane_divider_active else theme.pane_divider });
         }
         if (pane_with_mouse == null and active_divider == null) app.setPointer(.arrow);
-        // Over the panes and the line between them: from calls to their boxes, and the
-        // code of the call the mouse is resting on.
+
+        // ---- 5. Over the panes: call links ----
+
         // The quiet lines again over each minimap, clipped to it: behind the text, but on
-        // top of the minimap. The active ones go over everything.
+        // top of the minimap. The active ones go over everything, then the preview of the
+        // call the mouse is resting on.
         const links = &self.call_links;
         for (links.minimap_areas[0..links.minimap_area_count]) |minimap_area| links.drawCallLinks(self, renderer, minimap_area, .quiet);
         links.drawCallLinks(self, renderer, panes_area, .active);
         links.updateCallPreview(self, renderer, panes_area, mouse, app.seconds_since_last_frame);
 
-        // Drawn after the main view, so they cover anything scrolled behind them.
+        // ---- 6. The title bar and the minibuffer ----
+
+        // Drawn after the panes, so they cover anything scrolled behind them.
         self.drawTitleBar(renderer, window_width, title_bar_height, app.title_bar_buttons_right_edge_in_points);
         renderer.drawRect(minibuffer, .{ .fill_color = theme.background });
         if (self.minibuffer) |*open_minibuffer| {
@@ -2191,6 +2195,51 @@ pub const Editor = struct {
             self.drawEchoArea(renderer, minibuffer);
         }
 
+        // ---- 7. What this frame's clicks asked for ----
+
+        self.actOnFrameRequests();
+    }
+
+    /// The line between two panes can be dragged to resize them; a double click evens
+    /// the two halves out. While it's under the mouse (or being dragged), it has the mouse
+    /// and not the panes, and the pointer shows which way it moves. Returns the divider
+    /// that has the mouse, if one does; `placed` and `dividers` are worked out again when
+    /// a drag moves them.
+    fn dragDividers(self: *Editor, app: *kit.App, panes_area: kit.Rect, modeline_height: f32, placed: *std.ArrayList(panes.Placed), dividers: *std.ArrayList(panes.Divider)) ?panes.Divider {
+        const mouse = app.mouse;
+        const line_height = self.code_font.line_height_in_points;
+        if (!mouse.left_button_is_down) self.dragged_divider = null;
+        var active_divider: ?panes.Divider = null;
+        for (dividers.items) |divider| {
+            const is_dragged = self.dragged_divider == divider.split_node;
+            if (is_dragged or (self.dragged_divider == null and self.pane_pressed == null and mouse.isOver(divider.grabRect()))) active_divider = divider;
+        }
+        const divider = active_divider orelse return null;
+        const evens_out = mouse.left_button_was_pressed and mouse.click_count == 2;
+        if (evens_out) {
+            divider.split_node.split.ratio = 0.5;
+            self.dragged_divider = null;
+        } else if (mouse.left_button_was_pressed) {
+            self.dragged_divider = divider.split_node;
+        }
+        const is_side_by_side = divider.split_node.split.direction == .side_by_side;
+        app.setPointer(if (is_side_by_side) .resize_left_right else .resize_up_down);
+        if (evens_out or self.dragged_divider != null) {
+            // Each half keeps room for a few columns, or a few lines and its modeline.
+            const minimum = if (is_side_by_side) 12 * self.code_font.measureLineWidth("m") else 3 * line_height + modeline_height;
+            if (!evens_out) divider.dragTo(if (is_side_by_side) mouse.x_in_points else mouse.y_in_points, minimum);
+            placed.clearRetainingCapacity();
+            dividers.clearRetainingCapacity();
+            panes.place(self.layout, panes_area, placed, dividers, self.allocator) catch {};
+        }
+        return divider;
+    }
+
+    /// At the end of a frame: what its clicks asked for. Opening something replaces what
+    /// a pane shows, so it waits until the frame's drawn: a file from the git status,
+    /// search results or a commit, a directory entry, a definition (Cmd-click), and the
+    /// calls and boxes of call links.
+    fn actOnFrameRequests(self: *Editor) void {
         if (self.pending_open_from_status) |request| {
             self.pending_open_from_status = null;
             self.afterClick();
@@ -2234,141 +2283,179 @@ pub const Editor = struct {
         }
     }
 
-    /// Draws what `pane` shows in `area`. `mouse` and `scroll_delta` are nothing unless the
-    /// mouse is this pane's.
-    fn drawPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, area: kit.Rect, mouse: kit.Mouse, scroll_delta: f32, scroll_delta_x: f32, now_in_seconds: i64) void {
+    // ---- Drawing a pane ----
+
+    /// What a pane gets from this frame's input. Only the pane under the mouse gets the
+    /// mouse and the wheel; the others get nothing (a mouse that's nowhere, no scrolling).
+    const PaneInput = struct {
+        mouse: kit.Mouse = .{},
+        scroll_delta: f32 = 0,
+        scroll_delta_x: f32 = 0,
+        now_in_seconds: i64,
+    };
+
+    /// Draws what `pane` shows in `area` (above its modeline). A file has its own, longer
+    /// drawing (`drawTextPane`); everything else is one view's own `draw`. Clicks that
+    /// open something are kept for the end of the frame (`actOnFrameRequests`), since
+    /// opening replaces what this pane shows.
+    fn drawPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, area: kit.Rect, input: PaneInput) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
+        if (pane.text_view) |*text_view| return self.drawTextPane(renderer, app, pane, text_view, area, input);
         const seconds = app.seconds_since_last_frame;
-        const is_selected = pane == self.selected;
-        const owns_pointer = mouse.is_in_window;
-        if (pane.text_view) |*text_view| {
-            // With the tree panel open, it takes the right part of the pane.
-            var text_area = area;
-            var panel_area: ?kit.Rect = null;
-            if (text_view.tree_panel != null and text_view.file.syntax_tree != null) {
-                const panel_width = @round(area.width * 0.38);
-                text_area.width -= panel_width;
-                panel_area = .{ .x = text_area.x + text_area.width + 1, .y = area.y, .width = panel_width - 1, .height = area.height };
-            }
-            // The minimap lies over the text's right edge, in place of the scrollbar,
-            // when there's room for it. It gets the mouse before the text.
-            const shows_minimap = self.settings.get(minimap.shown_setting) and text_area.width > 6 * theme.minimap_width;
-            const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
-            text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
-            text_view.settings = &self.settings;
-            if (self.settings.get(text_view_module.git_gutter) and text_view.file.git_gutter.state == .unknown) self.fetchStagedCopy(text_view.file);
-            if (shows_minimap) {
-                const column = text_view.minimapColumn(self.minimap_font);
-                if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |map_row| text_view.centerOnLine(column.fileLine(map_row));
-            }
-            // The wheel scrolls whichever side the mouse is over. Only the selected pane
-            // shows a live cursor; the others show where theirs is with an outline.
-            const over_panel = panel_area != null and mouse.isOver(panel_area.?);
-            const text_scroll = if (over_panel) 0 else scroll_delta;
-            const text_scroll_x = if (over_panel) 0 else scroll_delta_x;
-            const look: CursorLook = if (!is_selected or self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused);
-            // In a Zig project, lines making calls into it have a circle at the right
-            // edge: clicking one opens what they call in a graph beside the file (and
-            // isn't a click in the text).
-            // Only with call links on (and only then is the project indexed for them).
-            const index = if (self.settings.get(call_links_module.enabled) and text_view.file.language == .zig) self.projectIndexFor(text_view) else null;
-            var text_mouse = mouse;
-            if (index) |code| if (mouse.left_button_was_pressed) {
-                var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
-                const dots = call_links_module.dotsFor(code, text_view, self.call_links.links.items, pane, &dots_buffer);
-                if (call_links_module.dotAt(dots, mouse)) |hit| {
-                    const call = dots[hit].call;
-                    self.call_links.pending_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(call.start), .position = call.start };
-                    text_mouse.left_button_was_pressed = false;
-                    text_mouse.left_button_is_down = false;
-                }
-            };
-            renderer.setClip(text_area);
-            const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, text_mouse, look, if (self.selected_text) |*selected| selected else null);
-            renderer.setClip(null);
-            if (index) |code| {
-                var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
-                const dots = call_links_module.dotsFor(code, text_view, self.call_links.links.items, pane, &dots_buffer);
-                const hovered = call_links_module.dotAt(dots, mouse);
-                // Resting on a dot shows its function's code (see `updateCallPreview`).
-                if (hovered) |hit| self.call_links.hover = .{ .pane = pane, .index = code, .call = dots[hit].call, .x = dots[hit].x, .y = dots[hit].y };
-                renderer.setClip(text_area);
-                call_links_module.drawDots(renderer, dots, hovered);
-                // Which call a dot is for: its name's underlined while the dot's hovered.
-                if (hovered) |hit| call_links_module.drawUnderline(renderer, text_view, dots[hit].call);
-                // Cmd over a call underlines it: Cmd-click opens it beside.
-                if (mouse.command_held and text_view.wantsTextPointer(mouse, text_area)) {
-                    if (CallLinks.callAt(code, text_view, text_view.positionUnderMouse(mouse, text_area))) |call| call_links_module.drawUnderline(renderer, text_view, call);
-                }
-                renderer.setClip(null);
-            }
-            if (clicked) self.afterClick();
-            if (clicked and mouse.command_held and mouse.click_count <= 1) {
-                // Cmd-click on a call into the project: it opens beside, joined to the
-                // call. On anything else: go to the definition.
-                const call = if (index) |code| CallLinks.callAt(code, text_view, text_view.cursor()) else null;
-                if (call) |found| {
-                    self.call_links.pending_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(found.start), .position = found.start };
-                } else {
-                    self.pending_go_to_definition = true;
-                }
-            }
-            if (shows_minimap) {
-                const column = text_view.minimapColumn(self.minimap_font);
-                minimap.draw(renderer, minimap_area, &column, pane.minimap.isDragging());
-                // The lines go over it (see `draw`).
-                const links = &self.call_links;
-                if (links.minimap_area_count < links.minimap_areas.len) {
-                    links.minimap_areas[links.minimap_area_count] = minimap_area;
-                    links.minimap_area_count += 1;
-                }
-            }
-            if (panel_area) |panel| {
-                renderer.drawRect(.{ .x = panel.x - 1, .y = panel.y, .width = 1, .height = panel.height }, .{ .fill_color = theme.diff_divider });
-                if (text_view.tree_panel.?.draw(renderer, panel, self.code_font, &text_view.file.syntax_tree.?, &text_view.file.buffer, text_view.cursor(), scroll_delta, seconds, mouse)) |position| {
-                    text_view.setCursor(position);
-                }
-            }
-            if (owns_pointer) app.setPointer(if (text_view.wantsTextPointer(mouse, text_area)) .text else .arrow);
-            return;
-        }
-        if (owns_pointer) app.setPointer(.arrow);
-        // Clicks that open something are acted on after drawing, since opening replaces
-        // what this pane shows.
+        const mouse = input.mouse;
+        if (mouse.is_in_window) app.setPointer(.arrow);
         switch (pane.shows.view) {
             .text => {},
             .diff => |*diff_view| {
-                const look: CursorLook = if (!is_selected or self.minibuffer != null) .outline else self.cursorLook(app.window_is_focused);
-                diff_view.draw(renderer, area, scroll_delta, scroll_delta_x, seconds, mouse, self.home_path, &self.settings, look);
+                diff_view.draw(renderer, area, input.scroll_delta, input.scroll_delta_x, seconds, mouse, self.home_path, &self.settings, self.cursorLookFor(pane, app));
             },
             .status => |*status_view| {
-                if (status_view.draw(renderer, area, scroll_delta, seconds, mouse)) |request| self.pending_open_from_status = request;
+                if (status_view.draw(renderer, area, input.scroll_delta, seconds, mouse)) |request| self.pending_open_from_status = request;
             },
             .commit => |*commit_view| {
-                if (commit_view.draw(renderer, area, scroll_delta, seconds, mouse)) |file_index| self.pending_open_from_commit = file_index;
+                if (commit_view.draw(renderer, area, input.scroll_delta, seconds, mouse)) |file_index| self.pending_open_from_commit = file_index;
             },
             .results => |*results_view| {
-                if (results_view.draw(renderer, area, scroll_delta, seconds, mouse)) |id| self.pending_open_from_results = id;
+                if (results_view.draw(renderer, area, input.scroll_delta, seconds, mouse)) |id| self.pending_open_from_results = id;
             },
             .graph => |*graph_view| {
-                // Boxes fitting their functions or not: when that changes, every box is sized again.
+                // The graph settings; when fitting boxes changes, every box is sized again.
                 const fits = self.settings.get(graph_view_module.fit_boxes);
                 graph_view.opens_boxes = self.settings.get(graph_view_module.open_boxes);
-            if (graph_view.fits_boxes != fits) {
+                if (graph_view.fits_boxes != fits) {
                     graph_view.fits_boxes = fits;
                     graph_view.is_laid_out = false;
                 }
-                const pointer = graph_view.draw(renderer, self.code_font, self.title_font, area, scroll_delta_x, scroll_delta, seconds, mouse);
-                if (owns_pointer) app.setPointer(pointer);
+                const pointer = graph_view.draw(renderer, self.code_font, self.title_font, area, input.scroll_delta_x, input.scroll_delta, seconds, mouse);
+                if (mouse.is_in_window) app.setPointer(pointer);
                 if (graph_view.takeOpenRequest()) |function| self.call_links.pending_graph_open = .{ .graph_pane = pane, .function = function };
             },
             .directory => |*dired| {
-                const outcome = dired.draw(renderer, self.code_font, self.code_bold_font, area, self.home_path, scroll_delta, seconds, mouse, now_in_seconds);
+                const outcome = dired.draw(renderer, self.code_font, self.code_bold_font, area, self.home_path, input.scroll_delta, seconds, mouse, input.now_in_seconds);
                 if (outcome.clicked) self.afterClick();
                 if (outcome.open_selected) self.pending_open_from_dired = true;
             },
         }
+    }
+
+    /// How a pane's cursor looks: only the selected pane has a live, blinking cursor (and
+    /// not while the minibuffer has the keys); the others show where theirs is with an
+    /// outline.
+    fn cursorLookFor(self: *const Editor, pane: *const Pane, app: *const kit.App) CursorLook {
+        if (pane != self.selected or self.minibuffer != null) return .outline;
+        return self.cursorLook(app.window_is_focused);
+    }
+
+    /// A pane showing a file. Besides the text itself: the syntax tree panel on its right
+    /// (when it's open), the minimap over its right edge (when there's room; it gets the
+    /// mouse before the text), and with call links on, the dots beside calls (a click on
+    /// one opens the call in a graph beside, rather than clicking the text).
+    fn drawTextPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, text_view: *TextView, area: kit.Rect, input: PaneInput) void {
+        const seconds = app.seconds_since_last_frame;
+        const mouse = input.mouse;
+
+        // ---- Where everything goes ----
+
+        // With the tree panel open, it takes the right part of the pane.
+        var text_area = area;
+        var panel_area: ?kit.Rect = null;
+        if (text_view.tree_panel != null and text_view.file.syntax_tree != null) {
+            const panel_width = @round(area.width * 0.38);
+            text_area.width -= panel_width;
+            panel_area = .{ .x = text_area.x + text_area.width + 1, .y = area.y, .width = panel_width - 1, .height = area.height };
+        }
+        // The minimap lies over the text's right edge, in place of the scrollbar,
+        // when there's room for it. It gets the mouse before the text.
+        const shows_minimap = self.settings.get(minimap.shown_setting) and text_area.width > 6 * theme.minimap_width;
+        const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
+        text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
+        text_view.settings = &self.settings;
+        if (self.settings.get(text_view_module.git_gutter) and text_view.file.git_gutter.state == .unknown) self.fetchStagedCopy(text_view.file);
+        if (shows_minimap) {
+            const column = text_view.minimapColumn(self.minimap_font);
+            if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |map_row| text_view.centerOnLine(column.fileLine(map_row));
+        }
+        // The wheel scrolls whichever side the mouse is over.
+        const over_panel = panel_area != null and mouse.isOver(panel_area.?);
+        const text_scroll = if (over_panel) 0 else input.scroll_delta;
+        const text_scroll_x = if (over_panel) 0 else input.scroll_delta_x;
+
+        // ---- Call links: a click on a call's dot ----
+
+        // Only with call links on (and only then is the project indexed for them).
+        const index = if (self.settings.get(call_links_module.enabled) and text_view.file.language == .zig) self.projectIndexFor(text_view) else null;
+        var text_mouse = mouse;
+        if (index) |code| if (mouse.left_button_was_pressed) {
+            var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
+            const dots = call_links_module.dotsFor(code, text_view, self.call_links.links.items, pane, &dots_buffer);
+            if (call_links_module.dotAt(dots, mouse)) |hit| {
+                const call = dots[hit].call;
+                self.call_links.pending_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(call.start), .position = call.start };
+                // It's the dot's click, not the text's.
+                text_mouse.left_button_was_pressed = false;
+                text_mouse.left_button_is_down = false;
+            }
+        };
+
+        // ---- The text ----
+
+        renderer.setClip(text_area);
+        const clicked = text_view.draw(renderer, text_area, text_scroll, text_scroll_x, seconds, text_mouse, self.cursorLookFor(pane, app), if (self.selected_text) |*selected| selected else null);
+        renderer.setClip(null);
+
+        // ---- Call links: the dots, over the text ----
+
+        if (index) |code| {
+            var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
+            const dots = call_links_module.dotsFor(code, text_view, self.call_links.links.items, pane, &dots_buffer);
+            const hovered = call_links_module.dotAt(dots, mouse);
+            // Resting on a dot shows its function's code (see `updateCallPreview`).
+            if (hovered) |hit| self.call_links.hover = .{ .pane = pane, .index = code, .call = dots[hit].call, .x = dots[hit].x, .y = dots[hit].y };
+            renderer.setClip(text_area);
+            call_links_module.drawDots(renderer, dots, hovered);
+            // Which call a dot is for: its name's underlined while the dot's hovered.
+            if (hovered) |hit| call_links_module.drawUnderline(renderer, text_view, dots[hit].call);
+            // Cmd over a call underlines it: Cmd-click opens it beside.
+            if (mouse.command_held and text_view.wantsTextPointer(mouse, text_area)) {
+                if (CallLinks.callAt(code, text_view, text_view.positionUnderMouse(mouse, text_area))) |call| call_links_module.drawUnderline(renderer, text_view, call);
+            }
+            renderer.setClip(null);
+        }
+
+        // ---- A click in the text ----
+
+        if (clicked) self.afterClick();
+        if (clicked and mouse.command_held and mouse.click_count <= 1) {
+            // Cmd-click on a call into the project: it opens beside, joined to the
+            // call. On anything else: go to the definition.
+            const call = if (index) |code| CallLinks.callAt(code, text_view, text_view.cursor()) else null;
+            if (call) |found| {
+                self.call_links.pending_open = .{ .pane = pane, .line = text_view.file.buffer.lineOf(found.start), .position = found.start };
+            } else {
+                self.pending_go_to_definition = true;
+            }
+        }
+
+        // ---- The minimap and the tree panel ----
+
+        if (shows_minimap) {
+            const column = text_view.minimapColumn(self.minimap_font);
+            minimap.draw(renderer, minimap_area, &column, pane.minimap.isDragging());
+            // The lines go over it (see `draw`).
+            const links = &self.call_links;
+            if (links.minimap_area_count < links.minimap_areas.len) {
+                links.minimap_areas[links.minimap_area_count] = minimap_area;
+                links.minimap_area_count += 1;
+            }
+        }
+        if (panel_area) |panel| {
+            renderer.drawRect(.{ .x = panel.x - 1, .y = panel.y, .width = 1, .height = panel.height }, .{ .fill_color = theme.diff_divider });
+            if (text_view.tree_panel.?.draw(renderer, panel, self.code_font, &text_view.file.syntax_tree.?, &text_view.file.buffer, text_view.cursor(), input.scroll_delta, seconds, mouse)) |position| {
+                text_view.setCursor(position);
+            }
+        }
+        if (mouse.is_in_window) app.setPointer(if (text_view.wantsTextPointer(mouse, text_area)) .text else .arrow);
     }
 
     /// Like Emacs: an outline while the window isn't focused; otherwise on for half a
