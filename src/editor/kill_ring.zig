@@ -3,8 +3,8 @@
 //! copy and paste work with other apps in both directions.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 
 /// The kill ring: the last 60 pieces of text cut or copied, oldest first, and which one
 /// the last yank pasted (for M-y). There's one for the whole editor (`Editor.kill_ring`),

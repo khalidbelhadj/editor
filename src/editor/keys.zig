@@ -6,8 +6,8 @@
 //! are plain numbers at run time and a misspelt key name doesn't build.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 
 /// Which Mac key is Emacs's Meta (M-). With this on, Cmd is Meta and Option is Super (s-),
 /// the usual Emacs-on-a-Mac setup; with it off, Option is Meta and Cmd is Super.
@@ -36,14 +36,14 @@ pub const Key = struct {
     }
 };
 
-/// The kit's input event as a Key.
-pub fn fromInputEvent(event: kit.InputEvent) Key {
+/// The core's input event as a Key.
+pub fn fromInputEvent(event: core.InputEvent) Key {
     return switch (event) {
         .typed_character => |character| .{ .code = character },
         .key_press => |press| .{
             .code = shiftedPunctuation(press) orelse press.code,
             .ctrl = press.ctrl,
-            // The kit reports Option as meta and Cmd as super; swap them if Cmd is Meta.
+            // The core reports Option as meta and Cmd as super; swap them if Cmd is Meta.
             .meta = if (command_key_is_meta) press.super else press.meta,
             .super = if (command_key_is_meta) press.meta else press.super,
             // Shift only counts alongside another modifier: Shift+a arrives as typed "A".
@@ -56,7 +56,7 @@ pub fn fromInputEvent(event: kit.InputEvent) Key {
 
 /// With Shift on a punctuation or digit key, the character it types instead: Cmd+Shift+,
 /// is "M-<", as Emacs names it. Letters keep their Shift (C-S-f is shift-select).
-fn shiftedPunctuation(press: kit.Key) ?u32 {
+fn shiftedPunctuation(press: core.Key) ?u32 {
     if (!press.shift) return null;
     const is_letter = press.code >= 'a' and press.code <= 'z';
     if (is_letter or isSpecialCode(press.code)) return null;

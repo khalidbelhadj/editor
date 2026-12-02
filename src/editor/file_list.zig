@@ -2,7 +2,7 @@
 //! Emacs's project-find-file. Typing fuzzy-filters it; Return opens the selected file.
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const directory = @import("directory.zig");
 const files_under = @import("files_under.zig");
 const fuzzy = @import("fuzzy.zig");
@@ -35,11 +35,11 @@ pub const FileList = struct {
     }
 
     /// "Find file in ~/Developer/kit/: ", with the path shortened to fit `max_width`.
-    pub fn promptLabel(self: *const FileList, buffer: []u8, home_path: []const u8, font: *const kit.Font, max_width: f32) []const u8 {
+    pub fn promptLabel(self: *const FileList, buffer: []u8, home_path: []const u8, font: *const core.Font, max_width: f32) []const u8 {
         var path_buffer: [1024]u8 = undefined;
         const root_text = directory.formatPathForDisplay(&path_buffer, self.root_path, home_path, true);
         var fitted_buffer: [1024]u8 = undefined;
-        const fitted_root = kit.fitPath(&fitted_buffer, root_text, font, max_width - font.measureLineWidth("Find file in : "));
+        const fitted_root = core.fitPath(&fitted_buffer, root_text, font, max_width - font.measureLineWidth("Find file in : "));
         return std.fmt.bufPrint(buffer, "Find file in {s}: ", .{fitted_root}) catch "Find file: ";
     }
 

@@ -17,8 +17,8 @@
 //! type of the union's field it's named after.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const code_index = @import("code_index.zig");
 const Declarations = code_index.Declarations;
 const BodyReader = code_index.BodyReader;
@@ -384,7 +384,7 @@ fn isContainerDeclaration(kind: []const u8) bool {
 }
 
 /// The name of the type a type expression means, with pointers, optionals and error
-/// unions taken off: `*TextView`, `?TextView`, `!TextView` and `kit.Font` all give the
+/// unions taken off: `*TextView`, `?TextView`, `!TextView` and `core.Font` all give the
 /// last name. Slices, arrays and built-in types give none (nothing to call methods on).
 fn typeName(text: []const u8, node: c.TSNode) ?[]const u8 {
     if (c.ts_node_is_null(node)) return null;

@@ -359,7 +359,7 @@ fn captureOpenedFields(list: *std.ArrayList(usize), graph: *const GraphView, all
 
 /// The made-up sample graph (no project is read from this folder), with a few boxes in it.
 fn testGraph() !GraphView {
-    var graph = try GraphView.init(std.testing.allocator, "/nonexistent-kit-test", null);
+    var graph = try GraphView.init(std.testing.allocator, "/nonexistent-editor-test", null);
     for (graph.nodes.items[0..3], 0..) |*node, index| {
         node.is_visible = true;
         node.x = @floatFromInt(index * 200);

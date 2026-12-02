@@ -8,7 +8,7 @@
 //! (M-x toggle-auto-hide-scroll-bars turns that off, to always show it).
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 
 /// Whether scrollbars hide until they're needed (for every scrollbar).
@@ -29,7 +29,7 @@ pub const Axis = enum { vertical, horizontal };
 
 /// One scrollbar's state from frame to frame: which way it runs, whether it's being
 /// dragged (and where it was grabbed), whether the mouse is over it, and how long until
-/// it fades. It doesn't hold the scroll position itself; that's the `kit.Scroll` it's
+/// it fades. It doesn't hold the scroll position itself; that's the `core.Scroll` it's
 /// given each frame. Each scrollable view keeps its own (a `TextView` has two, one each
 /// way; dired, the git status and the others have one).
 pub const Scrollbar = struct {
@@ -47,7 +47,7 @@ pub const Scrollbar = struct {
     /// Call before `scroll.update` each frame. Starts, continues or ends a drag, and
     /// while dragging sets the scroll position directly (no gliding, so it tracks the mouse).
     /// `content_length` is the content's height (or width, for a horizontal one).
-    pub fn handleMouse(self: *Scrollbar, scroll: *kit.Scroll, area: kit.Rect, content_length: f32, mouse: kit.Mouse) void {
+    pub fn handleMouse(self: *Scrollbar, scroll: *core.Scroll, area: core.Rect, content_length: f32, mouse: core.Mouse) void {
         if (!mouse.left_button_is_down) self.grab_offset_in_points = null;
         self.is_hovered = self.isInTrack(area, mouse);
         const bar = self.barRect(area, content_length, scroll.offset_in_points) orelse return;
@@ -75,7 +75,7 @@ pub const Scrollbar = struct {
         return self.grab_offset_in_points != null;
     }
 
-    pub fn draw(self: *Scrollbar, renderer: *kit.Renderer, area: kit.Rect, content_length: f32, scroll_offset: f32) void {
+    pub fn draw(self: *Scrollbar, renderer: *core.Renderer, area: core.Rect, content_length: f32, scroll_offset: f32) void {
         // Shown while the content moves, the mouse is over it or it's dragged; then it
         // lingers a moment and fades.
         const moved = scroll_offset != self.last_offset;
@@ -94,7 +94,7 @@ pub const Scrollbar = struct {
     }
 
     /// Where the bar is drawn, or null when everything fits and there's nothing to scroll.
-    fn barRect(self: *const Scrollbar, area: kit.Rect, content_length: f32, scroll_offset: f32) ?kit.Rect {
+    fn barRect(self: *const Scrollbar, area: core.Rect, content_length: f32, scroll_offset: f32) ?core.Rect {
         const area_length = self.lengthOf(area);
         if (content_length <= area_length) return null;
         const bar_length = @max(area_length * area_length / content_length, theme.scrollbar_min_height);
@@ -107,8 +107,8 @@ pub const Scrollbar = struct {
     }
 
     /// The strip along the edge where the bar runs.
-    fn isInTrack(self: *const Scrollbar, area: kit.Rect, mouse: kit.Mouse) bool {
-        const track: kit.Rect = switch (self.axis) {
+    fn isInTrack(self: *const Scrollbar, area: core.Rect, mouse: core.Mouse) bool {
+        const track: core.Rect = switch (self.axis) {
             .vertical => .{ .x = area.x + area.width - theme.scrollbar_width, .y = area.y, .width = theme.scrollbar_width, .height = area.height },
             .horizontal => .{ .x = area.x, .y = area.y + area.height - theme.scrollbar_width, .width = area.width, .height = theme.scrollbar_width },
         };
@@ -120,7 +120,7 @@ pub const Scrollbar = struct {
         return if (self.axis == .vertical) y else x;
     }
 
-    fn lengthOf(self: *const Scrollbar, rect: kit.Rect) f32 {
+    fn lengthOf(self: *const Scrollbar, rect: core.Rect) f32 {
         return if (self.axis == .vertical) rect.height else rect.width;
     }
 };

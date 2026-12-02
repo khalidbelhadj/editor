@@ -1,13 +1,13 @@
 //! Dired: a directory shown as a list you can move through and open things from,
 //! laid out like `ls -l`.
 //!
-//!   ~/Developer/kit:
+//!   ~/Developer/editor:
 //!   drwxr-xr-x     96  Nov 22 10:15  ..
 //!   drwxr-xr-x    224  Nov 26 21:40  src
 //!   -rw-r--r--   2.1k  Nov 26 21:02  build.zig
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const directory = @import("directory.zig");
 const theme = @import("theme.zig");
 const draw_helpers = @import("draw_helpers.zig");
@@ -31,7 +31,7 @@ pub const Dired = struct {
     path: []u8,
     listing: directory.Listing,
     selected_index: usize = 0,
-    scroll: kit.Scroll = .{},
+    scroll: core.Scroll = .{},
     scrollbar: Scrollbar = .{},
     /// Set when the selection moves, so the next draw scrolls it into view.
     selection_moved: bool = false,
@@ -97,14 +97,14 @@ pub const Dired = struct {
 
     pub fn draw(
         self: *Dired,
-        renderer: *kit.Renderer,
-        font: *const kit.Font,
-        bold_font: *const kit.Font,
-        area: kit.Rect,
+        renderer: *core.Renderer,
+        font: *const core.Font,
+        bold_font: *const core.Font,
+        area: core.Rect,
         home_path: []const u8,
         scroll_delta_in_points: f32,
         seconds_since_last_frame: f32,
-        mouse: kit.Mouse,
+        mouse: core.Mouse,
         now_in_seconds: i64,
     ) MouseOutcome {
         const line_height = font.line_height_in_points;
@@ -127,13 +127,13 @@ pub const Dired = struct {
         self.scroll.update(scroll_delta_in_points, @max(0, content_height - area.height), seconds_since_last_frame);
         const content_top = area.y - self.scroll.offset_in_points;
 
-        // Header: the directory's path, like "~/Developer/kit:"
+        // Header: the directory's path, like "~/Developer/editor:"
         var path_buffer: [1024]u8 = undefined;
         const full_path_text = directory.formatPathForDisplay(&path_buffer, self.path, home_path, false);
         // Shortened to fit (folders abbreviated first), leaving room for the ":".
         var fitted_buffer: [1024]u8 = undefined;
         const colon_width = bold_font.measureLineWidth(":");
-        const path_text = kit.fitPath(&fitted_buffer, full_path_text, bold_font, area.width - 2 * theme.side_padding - colon_width);
+        const path_text = core.fitPath(&fitted_buffer, full_path_text, bold_font, area.width - 2 * theme.side_padding - colon_width);
         renderer.drawText(bold_font, path_text, left, content_top + theme.top_padding, theme.directory_name);
         renderer.drawText(bold_font, ":", left + bold_font.measureLineWidth(path_text), content_top + theme.top_padding, theme.directory_name);
 
@@ -145,7 +145,7 @@ pub const Dired = struct {
             const entry = self.listing.entries[row_index];
             const row_y = content_top + first_row_top + @as(f32, @floatFromInt(row_index)) * line_height;
 
-            const row_rect: kit.Rect = .{ .x = area.x, .y = row_y, .width = area.width, .height = line_height };
+            const row_rect: core.Rect = .{ .x = area.x, .y = row_y, .width = area.width, .height = line_height };
             if (row_index == self.selected_index) {
                 renderer.drawRect(row_rect, .{ .fill_color = theme.selection_background });
             } else if (mouse.isOver(row_rect) and mouse.isOver(area) and !self.scrollbar.isDragging()) {
@@ -164,7 +164,7 @@ pub const Dired = struct {
             // Long names are shortened in the middle, keeping their ends (and extensions).
             var name_buffer: [512]u8 = undefined;
             const room = area.x + area.width - name_x - theme.side_padding - theme.scrollbar_width;
-            renderer.drawText(font, kit.fitText(&name_buffer, entry.name, font, room, .middle), name_x, row_y, name_color);
+            renderer.drawText(font, core.fitText(&name_buffer, entry.name, font, room, .middle), name_x, row_y, name_color);
         }
 
         self.scrollbar.draw(renderer, area, content_height, self.scroll.offset_in_points);
@@ -172,7 +172,7 @@ pub const Dired = struct {
     }
 
     /// A click selects the entry under the mouse; a double click on it opens it (like RET).
-    fn handleClick(self: *Dired, mouse: kit.Mouse, area: kit.Rect, content_height: f32, first_row_top: f32, line_height: f32) MouseOutcome {
+    fn handleClick(self: *Dired, mouse: core.Mouse, area: core.Rect, content_height: f32, first_row_top: f32, line_height: f32) MouseOutcome {
         if (!mouse.left_button_was_pressed) return .{};
         const scrollbar_width: f32 = if (content_height > area.height) theme.scrollbar_width else 0;
         const inside = mouse.x_in_points >= area.x and mouse.x_in_points < area.x + area.width - scrollbar_width and

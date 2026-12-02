@@ -20,7 +20,7 @@
 //! one file: `GraphView` makes them methods again (`self.dragCallerRing(...)`).
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const code_index = @import("code_index.zig");
 const draw_helpers = @import("draw_helpers.zig");
@@ -207,9 +207,9 @@ pub const CallerRing = struct {
     /// Each frame: the bracket's moving end glides to the caller the ball is at, and each
     /// dot fills (or empties) towards whether it's caught.
     pub fn glide(self: *CallerRing, seconds: f32) void {
-        if (self.sweep) |sweep| self.shown_sweep_end = kit.glideTowards(self.shown_sweep_end, self.angles[sweep.to], ring_glide_speed, seconds);
+        if (self.sweep) |sweep| self.shown_sweep_end = core.glideTowards(self.shown_sweep_end, self.angles[sweep.to], ring_glide_speed, seconds);
         for (self.shown_caught, 0..) |*shown, position| {
-            shown.* = kit.glideTowards(shown.*, if (self.isCaught(position)) 1 else 0, ring_glide_speed, seconds);
+            shown.* = core.glideTowards(shown.*, if (self.isCaught(position)) 1 else 0, ring_glide_speed, seconds);
         }
     }
 
@@ -223,13 +223,13 @@ pub const CallerRing = struct {
 
 /// Where a box's left port is, in canvas points: on the middle of its header's left
 /// edge (where arrows into it arrive).
-pub fn leftPort(graph: *const GraphView, node_index: usize, code_font: *const kit.Font) struct { f32, f32 } {
+pub fn leftPort(graph: *const GraphView, node_index: usize, code_font: *const core.Font) struct { f32, f32 } {
     const node = &graph.nodes.items[node_index];
     return .{ node.x, node.y + headerHeight(code_font) / 2 };
 }
 
 /// The box whose left port is under the mouse, if any (only boxes with callers have one).
-pub fn leftPortAt(graph: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?usize {
+pub fn leftPortAt(graph: *const GraphView, view: View, code_font: *const core.Font, mouse: core.Mouse) ?usize {
     for (graph.nodes.items, 0..) |node, index| {
         if (!node.is_visible or (node.caller_count orelse 0) == 0) continue;
         const x, const y = leftPort(graph, index, code_font);
@@ -241,7 +241,7 @@ pub fn leftPortAt(graph: *const GraphView, view: View, code_font: *const kit.Fon
 }
 
 /// Hovering a left port: how many callers it has, just left of it.
-pub fn drawCallerCount(graph: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, node_index: usize) void {
+pub fn drawCallerCount(graph: *const GraphView, renderer: *core.Renderer, view: View, code_font: *const core.Font, node_index: usize) void {
     var buffer: [16]u8 = undefined;
     const text = std.fmt.bufPrint(&buffer, "{d}", .{graph.nodes.items[node_index].caller_count orelse 0}) catch return;
     const x, const y = leftPort(graph, node_index, code_font);
@@ -254,7 +254,7 @@ pub fn drawCallerCount(graph: *const GraphView, renderer: *kit.Renderer, view: V
 // ---- Dragging the ball ----
 
 /// A press on a left port: the ball comes out, and the box's callers go round it.
-pub fn startCallerRing(graph: *GraphView, node_index: usize, mouse: kit.Mouse) void {
+pub fn startCallerRing(graph: *GraphView, node_index: usize, mouse: core.Mouse) void {
     const index = graph.index orelse return;
     const function_id = graph.nodes.items[node_index].function_id orelse return;
     var ring = (CallerRing.init(graph.allocator, node_index, index, function_id) catch return) orelse return;
@@ -266,7 +266,7 @@ pub fn startCallerRing(graph: *GraphView, node_index: usize, mouse: kit.Mouse) v
 /// Each frame while the ball's out: it follows the mouse. Out past the ring, it
 /// catches from where it crossed to where it is; back in, that range stays caught.
 /// Letting go brings in what's caught (or, dropped back on the port, nothing).
-pub fn dragCallerRing(graph: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, mouse: kit.Mouse) void {
+pub fn dragCallerRing(graph: *GraphView, view: View, code_font: *const core.Font, title_font: *const core.Font, mouse: core.Mouse) void {
     const ring = &graph.caller_ring.?;
     ring.ball_x = mouse.x_in_points;
     ring.ball_y = mouse.y_in_points;
@@ -298,7 +298,7 @@ pub fn cancelCallerRing(graph: *GraphView) bool {
 /// already in it stay where they are; the rest come in closed, in a column on its left,
 /// in the ring's order (sliding down past any box in the way). Each is a starting
 /// point of its own, since nothing in the graph leads to it.
-fn bringInCallers(graph: *GraphView, ring: *const CallerRing, code_font: *const kit.Font, title_font: *const kit.Font) !void {
+fn bringInCallers(graph: *GraphView, ring: *const CallerRing, code_font: *const core.Font, title_font: *const core.Font) !void {
     const target = ring.node;
     const header_height = headerHeight(code_font);
     var coming: usize = 0;
@@ -338,7 +338,7 @@ fn bringInCallers(graph: *GraphView, ring: *const CallerRing, code_font: *const 
 /// Each frame while the ball's out: resting it on a caller inside the ring for a
 /// moment opens a preview of that caller's code beyond the ring, scrolled to the line
 /// making the call; moving to another caller (or out past the ring) closes it.
-pub fn updateRingPreview(graph: *GraphView, ring: *CallerRing, view: View, code_font: *const kit.Font, seconds: f32) void {
+pub fn updateRingPreview(graph: *GraphView, ring: *CallerRing, view: View, code_font: *const core.Font, seconds: f32) void {
     const port_x, const port_y = leftPort(graph, ring.node, code_font);
     const aim = ring.aim(view.x(port_x), view.y(port_y));
     const moved = @abs(ring.ball_x - ring.last_ball_x) + @abs(ring.ball_y - ring.last_ball_y) > rest_tolerance;
@@ -382,7 +382,7 @@ pub fn updateRingPreview(graph: *GraphView, ring: *CallerRing, view: View, code_
 /// them with the file's name outside, the ranges caught as brackets just outside the
 /// ring (the one being swept growing smoothly after the ball), the name of the caller
 /// pointed at inside, and the ball on its tether.
-pub fn drawCallerRing(graph: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, ring: *const CallerRing) void {
+pub fn drawCallerRing(graph: *const GraphView, renderer: *core.Renderer, view: View, code_font: *const core.Font, title_font: *const core.Font, ring: *const CallerRing) void {
     const index = graph.index orelse return;
     const port_x, const port_y = leftPort(graph, ring.node, code_font);
     const center_x = view.x(port_x);
@@ -403,7 +403,7 @@ pub fn drawCallerRing(graph: *const GraphView, renderer: *kit.Renderer, view: Vi
         const width = @min(std.math.clamp(gutterWidth(node, code_font) + codeWidthOf(node, code_font) + 2 * side_padding, popover_min_width, popover_max_width), @max(popover_min_width, room));
         const line_count: f32 = @floatFromInt(@min(node.lineCount(), ring_preview_lines));
         const height = headerHeight(code_font) + 2 * header_padding + line_count * code_font.line_height_in_points;
-        const rect: kit.Rect = .{
+        const rect: core.Rect = .{
             .x = @round(@max(area.x + 8, dot_x - ring_preview_gap - width)),
             .y = @round(std.math.clamp(dot_y - height / 2, area.y + 8, @max(area.y + 8, area.y + area.height - height - 8))),
             .width = width,

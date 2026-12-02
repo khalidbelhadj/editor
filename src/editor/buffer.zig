@@ -3,8 +3,8 @@
 //! never be forgotten, whoever does the editing (a command or anything else).
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const GapBuffer = @import("gap_buffer.zig").GapBuffer;
 const diff = @import("diff.zig");
 

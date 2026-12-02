@@ -6,13 +6,13 @@
 //!
 //!   Unstaged
 //!   src/editor/diff_view.zig  +12 -3
-//!   src/kit/input.zig  +5
+//!   src/core/input.zig  +5
 //!
 //!   Recent commits
 //!   dd184c0  Hover rows in dired and git status
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const git = @import("git.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
@@ -75,8 +75,8 @@ const Row = struct {
 pub const StatusView = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    font: *const kit.Font,
-    bold_font: *const kit.Font,
+    font: *const core.Font,
+    bold_font: *const core.Font,
     status: git.Status,
     selected: ?ItemId = null,
     /// Set when the selection moves, so the next draw scrolls it into view.
@@ -84,10 +84,10 @@ pub const StatusView = struct {
     /// Rebuilt whenever what's shown changes.
     rows: std.ArrayList(Row) = .empty,
     rows_are_stale: bool = true,
-    scroll: kit.Scroll = .{},
+    scroll: core.Scroll = .{},
     scrollbar: Scrollbar = .{},
 
-    pub fn open(allocator: std.mem.Allocator, io: std.Io, directory_path: []const u8, font: *const kit.Font, bold_font: *const kit.Font) !StatusView {
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, directory_path: []const u8, font: *const core.Font, bold_font: *const core.Font) !StatusView {
         var self: StatusView = .{
             .allocator = allocator,
             .io = io,
@@ -259,7 +259,7 @@ pub const StatusView = struct {
 
     // ---- Drawing ----
 
-    pub fn draw(self: *StatusView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, seconds: f32, mouse: kit.Mouse) ?OpenRequest {
+    pub fn draw(self: *StatusView, renderer: *core.Renderer, area: core.Rect, scroll_delta: f32, seconds: f32, mouse: core.Mouse) ?OpenRequest {
         if (self.rows_are_stale) self.layoutRows() catch {};
         const height = self.lineHeight();
         const content_height = self.contentHeight();
@@ -288,7 +288,7 @@ pub const StatusView = struct {
                 .item => {
                     const id: ItemId = .{ .section = row.section, .index = row.file_index };
                     const is_selected = if (selected) |current| current.section == id.section and current.index == id.index else false;
-                    const row_rect: kit.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = row.height };
+                    const row_rect: core.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = row.height };
                     if (is_selected) {
                         renderer.drawRect(row_rect, .{ .fill_color = theme.selection_background });
                     } else if (mouse.isOver(row_rect) and mouse.isOver(area) and !self.scrollbar.isDragging()) {
@@ -308,7 +308,7 @@ pub const StatusView = struct {
     }
 
     /// A click selects the file or commit it's on; a double click opens it.
-    fn handleClick(self: *StatusView, mouse: kit.Mouse, area: kit.Rect, content_height: f32) ?OpenRequest {
+    fn handleClick(self: *StatusView, mouse: core.Mouse, area: core.Rect, content_height: f32) ?OpenRequest {
         if (!mouse.left_button_was_pressed) return null;
         const scrollbar_width: f32 = if (content_height > area.height) theme.scrollbar_width else 0;
         const inside = mouse.x_in_points >= area.x and mouse.x_in_points < area.x + area.width - scrollbar_width and
@@ -329,7 +329,7 @@ pub const StatusView = struct {
 
 /// "src/editor/diff_view.zig  +12 -3": the folder dimmed, the name bright, then the
 /// lines added and removed. Shared with the commit view's file list.
-pub fn drawChangedFile(renderer: *kit.Renderer, font: *const kit.Font, changed_file: git.ChangedFile, name_x: f32, right_edge: f32, y: f32) void {
+pub fn drawChangedFile(renderer: *core.Renderer, font: *const core.Font, changed_file: git.ChangedFile, name_x: f32, right_edge: f32, y: f32) void {
     // The counts go right after the name; the name is shortened to leave room for them.
     var counts_buffer: [2][24]u8 = undefined;
     const added_text = if (changed_file.added_count > 0) std.fmt.bufPrint(&counts_buffer[0], "+{d}", .{changed_file.added_count}) catch "" else "";
@@ -338,7 +338,7 @@ pub fn drawChangedFile(renderer: *kit.Renderer, font: *const kit.Font, changed_f
     const counts_width = font.measureLineWidth(added_text) + font.measureLineWidth(removed_text) + 3 * space;
 
     var fitted_buffer: [1024]u8 = undefined;
-    const path = kit.fitPath(&fitted_buffer, changed_file.path, font, @max(0, right_edge - name_x - counts_width));
+    const path = core.fitPath(&fitted_buffer, changed_file.path, font, @max(0, right_edge - name_x - counts_width));
     const name_start = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0;
     renderer.drawText(font, path[0..name_start], name_x, y, theme.title_text);
     const base_x = name_x + font.measureLineWidth(path[0..name_start]);
@@ -353,11 +353,11 @@ pub fn drawChangedFile(renderer: *kit.Renderer, font: *const kit.Font, changed_f
 }
 
 /// "dd184c0  Hover rows in dired and git status": the hash dimmed, then the subject.
-fn drawCommitRow(renderer: *kit.Renderer, font: *const kit.Font, the_commit: git.Commit, x: f32, right_edge: f32, y: f32) void {
+fn drawCommitRow(renderer: *core.Renderer, font: *const core.Font, the_commit: git.Commit, x: f32, right_edge: f32, y: f32) void {
     renderer.drawText(font, the_commit.short_hash, x, y, theme.title_text);
     const subject_x = x + font.measureLineWidth(the_commit.short_hash) + 2 * font.measureLineWidth(" ");
     var fitted_buffer: [1024]u8 = undefined;
-    renderer.drawText(font, kit.fitText(&fitted_buffer, the_commit.subject, font, @max(0, right_edge - subject_x), .end), subject_x, y, theme.text);
+    renderer.drawText(font, core.fitText(&fitted_buffer, the_commit.subject, font, @max(0, right_edge - subject_x), .end), subject_x, y, theme.text);
 }
 
 /// The first line a change actually changes, on the new side (skipping its context).

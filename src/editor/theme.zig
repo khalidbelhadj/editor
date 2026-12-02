@@ -1,9 +1,9 @@
 //! Colours and spacing for the whole editor, in one place so they're easy to tweak.
 //! The colours come from Emacs's Wombat theme, with your own background, modeline and prompt.
 
-const kit = @import("kit");
+const core = @import("core");
 
-fn hex(comptime rgb: u24) kit.Color {
+fn hex(comptime rgb: u24) core.Color {
     return .{
         @as(f32, @floatFromInt((rgb >> 16) & 0xff)) / 255.0,
         @as(f32, @floatFromInt((rgb >> 8) & 0xff)) / 255.0,
@@ -46,9 +46,9 @@ pub const graph_selected_border = hex(0x7fa7d4);
 /// A struct's tray in the graph, behind its methods: a shade lighter than the canvas.
 pub const graph_tray_background = hex(0x1b1b1b);
 /// Over a box that doesn't use the struct whose tray is hovered.
-pub const graph_unfocused_veil = kit.Color{ 0.09, 0.09, 0.09, 0.7 };
-pub const graph_ring_backdrop = kit.Color{ 0.07, 0.07, 0.07, 0.6 };
-pub const graph_region_fill = kit.Color{ 0.498, 0.655, 0.831, 0.08 }; // the border colour, faint
+pub const graph_unfocused_veil = core.Color{ 0.09, 0.09, 0.09, 0.7 };
+pub const graph_ring_backdrop = core.Color{ 0.07, 0.07, 0.07, 0.6 };
+pub const graph_region_fill = core.Color{ 0.498, 0.655, 0.831, 0.08 }; // the border colour, faint
 /// The line between two panes.
 pub const pane_divider = hex(0x272727);
 /// The line between two panes while it's under the mouse or being dragged.
@@ -57,22 +57,22 @@ pub const pane_divider_active = hex(0x4a4a4a);
 /// minibuffer's path when it names something that exists.
 pub const selection_background = hex(0x444444);
 /// Behind the row under the mouse in lists (dired, git status): fainter than the selection.
-pub const hover_background = kit.Color{ 1, 1, 1, 0.06 };
+pub const hover_background = core.Color{ 1, 1, 1, 0.06 };
 /// How strong text outside the focus is in M-x toggle-focus-mode: its own colour, this opaque.
 pub const focus_dimmed_opacity = 0.45;
 /// A folded line's row, with M-x toggle-highlight-folded-lines: a faint blue.
-pub const folded_line = kit.Color{ 0.36, 0.6, 0.76, 0.12 };
+pub const folded_line = core.Color{ 0.36, 0.6, 0.76, 0.12 };
 /// A folded line in the minimap: the same faint blue as in the text.
 pub const minimap_folded_line = folded_line;
 /// A folded line's count of hidden lines: a faint pill.
-pub const fold_marker_background = kit.Color{ 1, 1, 1, 0.08 };
+pub const fold_marker_background = core.Color{ 1, 1, 1, 0.08 };
 /// The line under the lines pinned along the top while scrolling.
-pub const sticky_divider = kit.Color{ 1, 1, 1, 0.08 };
+pub const sticky_divider = core.Color{ 1, 1, 1, 0.08 };
 /// The line M-. lands on, lit up for a moment (fading from this).
-pub const definition_flash = kit.Color{ 0.36, 0.6, 0.76, 0.35 };
-pub const scrollbar = kit.Color{ 1, 1, 1, 0.18 };
+pub const definition_flash = core.Color{ 0.36, 0.6, 0.76, 0.35 };
+pub const scrollbar = core.Color{ 1, 1, 1, 0.18 };
 /// The scrollbar while you're dragging it.
-pub const scrollbar_dragging = kit.Color{ 1, 1, 1, 0.32 };
+pub const scrollbar_dragging = core.Color{ 1, 1, 1, 0.32 };
 
 // Text
 pub const text = hex(0xf6f3e8);
@@ -135,18 +135,18 @@ pub const diff_inserted_marker = hex(0x5cb46c);
 
 // Minimap: laid over the right edge of the view, in place of the scrollbar.
 pub const minimap_width: f32 = 110; // the text view's
-pub const minimap_background = kit.Color{ 0.09, 0.09, 0.09, 0.92 }; // the editor's background, nearly solid
-pub const minimap_visible_box = kit.Color{ 0.47, 0.47, 0.47, 0.18 }; // over the part that's on screen (like VS Code's slider)
-pub const minimap_visible_box_dragging = kit.Color{ 0.6, 0.6, 0.6, 0.28 };
+pub const minimap_background = core.Color{ 0.09, 0.09, 0.09, 0.92 }; // the editor's background, nearly solid
+pub const minimap_visible_box = core.Color{ 0.47, 0.47, 0.47, 0.18 }; // over the part that's on screen (like VS Code's slider)
+pub const minimap_visible_box_dragging = core.Color{ 0.6, 0.6, 0.6, 0.28 };
 pub const minimap_text_alpha = 0.75; // how faint the map's text is
 
 // The diff view's scrollbar: a lane per file, with its changes marked (like VS Code's).
 pub const lane_width: f32 = 10;
-pub const lane_track = kit.Color{ 1, 1, 1, 0.03 };
-pub const lane_removed = kit.Color{ 0.61, 0.25, 0.29, 0.9 };
-pub const lane_added = kit.Color{ 0.31, 0.56, 0.36, 0.9 };
-pub const lane_scrollbar_box = kit.Color{ 0.47, 0.47, 0.47, 0.3 }; // over the part on screen
-pub const lane_scrollbar_box_dragging = kit.Color{ 0.6, 0.6, 0.6, 0.45 };
+pub const lane_track = core.Color{ 1, 1, 1, 0.03 };
+pub const lane_removed = core.Color{ 0.61, 0.25, 0.29, 0.9 };
+pub const lane_added = core.Color{ 0.31, 0.56, 0.36, 0.9 };
+pub const lane_scrollbar_box = core.Color{ 0.47, 0.47, 0.47, 0.3 }; // over the part on screen
+pub const lane_scrollbar_box_dragging = core.Color{ 0.6, 0.6, 0.6, 0.45 };
 
 // The syntax tree panel (C-c t), a little darker than the file beside it.
 pub const tree_panel_background = hex(0x141414);
@@ -176,14 +176,14 @@ pub const scrollbar_width = 8;
 pub const scrollbar_min_height = 32;
 
 /// The profiler overlay (C-c p): its see-through square cards, and its chart lines.
-pub const profiler_card_background = kit.Color{ 0.06, 0.06, 0.06, 0.92 };
-pub const profiler_card_border = kit.Color{ 1, 1, 1, 0.1 };
+pub const profiler_card_background = core.Color{ 0.06, 0.06, 0.06, 0.92 };
+pub const profiler_card_border = core.Color{ 1, 1, 1, 0.1 };
 /// The frame chart's line for all the work done in a frame.
 pub const profiler_work_line = hex(0xd8d8d8);
 /// The dashed line at one display refresh: frames above it are late.
 pub const profiler_budget_line = hex(0xa85a5a);
 /// Each section's line on the frame chart, in turn, and the other charts' lines.
-pub const profiler_series = [_]kit.Color{
+pub const profiler_series = [_]core.Color{
     hex(0x7aa2c7), // blue
     hex(0x9b8ec4), // purple
     hex(0xc49a6c), // orange

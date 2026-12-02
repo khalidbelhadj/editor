@@ -4,7 +4,7 @@
 #import <Cocoa/Cocoa.h>
 #include "title_bar.h"
 
-KitTitleBarSize kit_extend_content_into_title_bar(void *ns_window) {
+CoreTitleBarSize core_extend_content_into_title_bar(void *ns_window) {
     NSWindow *window = (NSWindow *)ns_window;
 
     // 1. Our content fills the whole window, including the area behind the title bar.
@@ -19,7 +19,7 @@ KitTitleBarSize kit_extend_content_into_title_bar(void *ns_window) {
     NSRect below_title_bar = window.contentLayoutRect;
     NSButton *zoom_button = [window standardWindowButton:NSWindowZoomButton];
 
-    KitTitleBarSize size;
+    CoreTitleBarSize size;
     size.height_in_points = (float)(whole_window.size.height - below_title_bar.size.height);
     size.buttons_right_edge_in_points = (float)NSMaxX(zoom_button.frame);
     return size;

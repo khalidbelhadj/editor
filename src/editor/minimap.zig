@@ -14,7 +14,7 @@ const std = @import("std");
 const Variable = @import("variables.zig").Variable;
 
 pub const variable: Variable(bool) = .{ .name = "minimap", .description = "A minimap of the file down the right edge", .default = true };
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
 const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
@@ -27,7 +27,7 @@ pub const Band = struct {
     /// deleted, or will be inserted), drawn as a thin line.
     start_line: usize,
     end_line: usize,
-    color: kit.Color,
+    color: core.Color,
 };
 
 /// What one column shows.
@@ -37,7 +37,7 @@ pub const Column = struct {
     /// The file's syntax tree, to colour the lines (uncoloured without).
     syntax: ?struct { tree: *SyntaxTree, buffer: *const Buffer } = null,
     /// The tiny font the map's text is drawn in. Its line height is the map's.
-    font: *const kit.Font,
+    font: *const core.Font,
     bands: []const Band = &.{},
     /// The lines the map shows, in order, when some are folded away (null: all of them).
     /// Then everything else here counts map rows, not lines: row 3 is shown_lines[3].
@@ -101,7 +101,7 @@ pub const Column = struct {
         return self.font.line_height_in_points;
     }
 
-    fn mapOffset(self: *const Column, area: kit.Rect) f32 {
+    fn mapOffset(self: *const Column, area: core.Rect) f32 {
         const content_height = self.lineCount() * self.lineHeight();
         if (content_height <= area.height) return 0;
         const scrollable_lines = @max(1, self.lineCount() - self.view_line_count);
@@ -116,7 +116,7 @@ pub const Minimap = struct {
 
     /// Call before scrolling the view. While the mouse is pressed in the column (and
     /// dragged, even outside it), returns the line under the mouse, to centre the view on.
-    pub fn handleMouse(self: *Minimap, area: kit.Rect, column: *const Column, mouse: kit.Mouse) ?f32 {
+    pub fn handleMouse(self: *Minimap, area: core.Rect, column: *const Column, mouse: core.Mouse) ?f32 {
         if (!mouse.left_button_is_down) self.is_dragging = false;
         if (mouse.left_button_was_pressed and contains(area, mouse)) self.is_dragging = true;
         if (!self.is_dragging) return null;
@@ -135,17 +135,17 @@ pub const Minimap = struct {
     }
 };
 
-pub fn contains(area: kit.Rect, mouse: kit.Mouse) bool {
+pub fn contains(area: core.Rect, mouse: core.Mouse) bool {
     return mouse.x_in_points >= area.x and mouse.x_in_points < area.x + area.width and
         mouse.y_in_points >= area.y and mouse.y_in_points < area.y + area.height;
 }
 
 /// Draws the column over whatever is already there: a backing, bands, the visible
 /// lines, then the box over what's on screen (brighter while it's being dragged).
-pub fn draw(renderer: *kit.Renderer, area: kit.Rect, column: *const Column, is_dragging: bool) void {
-    const zone = kit.profiler.zone(@src());
+pub fn draw(renderer: *core.Renderer, area: core.Rect, column: *const Column, is_dragging: bool) void {
+    const zone = core.profiler.zone(@src());
     defer zone.end();
-    const section = kit.profiler.section("minimap");
+    const section = core.profiler.section("minimap");
     defer section.end();
     const map_offset = column.mapOffset(area);
     const line_height = column.lineHeight();
@@ -193,7 +193,7 @@ pub fn draw(renderer: *kit.Renderer, area: kit.Rect, column: *const Column, is_d
 }
 
 /// One line of tiny text in its syntax colours, made faint.
-fn drawLine(renderer: *kit.Renderer, column: *const Column, line: []const u8, kinds: ?[]const syntax.TokenKind, x: f32, y: f32) void {
+fn drawLine(renderer: *core.Renderer, column: *const Column, line: []const u8, kinds: ?[]const syntax.TokenKind, x: f32, y: f32) void {
     const colours = kinds orelse return renderer.drawText(column.font, line, x, y, faint(theme.text));
     // The font is monospaced, so each run starts its character count across.
     const character_width = column.font.measureLineWidth("m");
@@ -207,7 +207,7 @@ fn drawLine(renderer: *kit.Renderer, column: *const Column, line: []const u8, ki
     }
 }
 
-fn faint(color: kit.Color) kit.Color {
+fn faint(color: core.Color) core.Color {
     var result = color;
     result[3] = theme.minimap_text_alpha;
     return result;

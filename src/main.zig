@@ -9,7 +9,7 @@
 //! editor/session.zig.
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const Editor = @import("editor/editor.zig").Editor;
 const theme = @import("editor/theme.zig");
 const keys = @import("editor/keys.zig");
@@ -75,10 +75,10 @@ fn run(init: std.process.Init, arguments: *Arguments) !?[]u8 {
         break :loaded null;
     } else null;
     defer if (restoring) |*loaded| loaded.deinit();
-    const window: ?kit.WindowFrame = if (restoring) |loaded| loaded.session.window else null;
+    const window: ?core.WindowFrame = if (restoring) |loaded| loaded.session.window else null;
 
-    var app = try kit.App.init(.{
-        .title = "kit",
+    var app = try core.App.init(.{
+        .title = "editor",
         .width_in_points = if (window) |frame| frame.width else 1000,
         .height_in_points = if (window) |frame| frame.height else 900,
         .x_in_points = if (window) |frame| frame.x else null,

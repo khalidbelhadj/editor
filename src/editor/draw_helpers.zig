@@ -2,18 +2,18 @@
 //! minibuffer, dired), and shapes the canvas views draw with (the graph view, call links).
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const directory = @import("directory.zig");
 const theme = @import("theme.zig");
 
 /// The width of one character. Our code font is monospaced, so every character
 /// is this wide, and columns line up by counting characters.
-pub fn characterWidth(font: *const kit.Font) f32 {
+pub fn characterWidth(font: *const core.Font) f32 {
     return font.measureLineWidth("m");
 }
 
 /// "drwxr-xr-x" with each letter in its own colour: d blue, r yellow, w red, x green.
-pub fn drawPermissions(renderer: *kit.Renderer, font: *const kit.Font, x: f32, y: f32, entry: directory.Entry) void {
+pub fn drawPermissions(renderer: *core.Renderer, font: *const core.Font, x: f32, y: f32, entry: directory.Entry) void {
     var permissions_buffer: [10]u8 = undefined;
     const permissions = directory.formatPermissions(&permissions_buffer, entry);
     const character_width = characterWidth(font);
@@ -34,13 +34,13 @@ pub fn drawPermissions(renderer: *kit.Renderer, font: *const kit.Font, x: f32, y
 /// (positions past the end of `highlighted` aren't). Draws runs of same-coloured
 /// characters, one column per character, since the font is monospaced.
 pub fn drawTextWithHighlights(
-    renderer: *kit.Renderer,
-    font: *const kit.Font,
+    renderer: *core.Renderer,
+    font: *const core.Font,
     text: []const u8,
     x: f32,
     y: f32,
-    color: kit.Color,
-    highlight_color: kit.Color,
+    color: core.Color,
+    highlight_color: core.Color,
     highlighted: []const bool,
 ) void {
     const character_width = characterWidth(font);
@@ -59,7 +59,7 @@ pub fn drawTextWithHighlights(
 }
 
 /// Text right-aligned so it ends at column `x + column_count` characters.
-pub fn drawRightAligned(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8, x: f32, column_count: usize, y: f32, color: kit.Color) void {
+pub fn drawRightAligned(renderer: *core.Renderer, font: *const core.Font, text: []const u8, x: f32, column_count: usize, y: f32, color: core.Color) void {
     const padding_columns: f32 = @floatFromInt(column_count -| text.len);
     renderer.drawText(font, text, x + padding_columns * characterWidth(font), y, color);
 }
@@ -82,7 +82,7 @@ pub fn pointOnRing(center_x: f32, center_y: f32, radius: f32, degrees: f32) stru
 }
 
 /// Part of a circle, from one angle to another, drawn as short straight pieces.
-pub fn drawArc(renderer: *kit.Renderer, center_x: f32, center_y: f32, radius: f32, from_degrees: f32, to_degrees: f32, thickness: f32, color: kit.Color) void {
+pub fn drawArc(renderer: *core.Renderer, center_x: f32, center_y: f32, radius: f32, from_degrees: f32, to_degrees: f32, thickness: f32, color: core.Color) void {
     const pieces: usize = @intFromFloat(@max(2, @ceil(@abs(to_degrees - from_degrees) / 2)));
     var previous = pointOnRing(center_x, center_y, radius, from_degrees);
     for (1..pieces + 1) |piece| {
@@ -94,7 +94,7 @@ pub fn drawArc(renderer: *kit.Renderer, center_x: f32, center_y: f32, radius: f3
 }
 
 /// A line of short dashes, on screen.
-pub fn drawDashedLine(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: kit.Color) void {
+pub fn drawDashedLine(renderer: *core.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: core.Color) void {
     const dash = 3;
     const length = @sqrt((end_x - start_x) * (end_x - start_x) + (end_y - start_y) * (end_y - start_y));
     if (length < 1) return;
@@ -107,14 +107,14 @@ pub fn drawDashedLine(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x
 }
 
 /// Part way from one colour to another (0: all `from`, 1: all `to`).
-pub fn mixColors(from: kit.Color, to: kit.Color, amount: f32) kit.Color {
-    var mixed: kit.Color = undefined;
+pub fn mixColors(from: core.Color, to: core.Color, amount: f32) core.Color {
+    var mixed: core.Color = undefined;
     for (&mixed, from, to) |*channel, start, end| channel.* = start + (end - start) * amount;
     return mixed;
 }
 
 /// A round dot with a border, centred at (x, y) on screen.
-pub fn drawDot(renderer: *kit.Renderer, x: f32, y: f32, radius: f32, fill_color: kit.Color, border_color: kit.Color) void {
+pub fn drawDot(renderer: *core.Renderer, x: f32, y: f32, radius: f32, fill_color: core.Color, border_color: core.Color) void {
     renderer.drawRect(.{ .x = x - radius, .y = y - radius, .width = 2 * radius, .height = 2 * radius }, .{
         .fill_color = fill_color,
         .corner_radii = @splat(radius),
@@ -130,8 +130,8 @@ pub fn drawDot(renderer: *kit.Renderer, x: f32, y: f32, radius: f32, fill_color:
 ///
 ///   start ──╮
 ///           ╰── end
-pub fn drawCurveOfThickness(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, thickness: f32, color: kit.Color) void {
-    const zone = kit.profiler.zone(@src());
+pub fn drawCurveOfThickness(renderer: *core.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, thickness: f32, color: core.Color) void {
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     if (start_y == end_y and end_x >= start_x) return renderer.drawLine(start_x, start_y, end_x, end_y, thickness, color);
     const pull = @max(@abs(end_x - start_x) / 2, 20);

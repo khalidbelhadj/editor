@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
 
     // Translate the SDL3 headers into a Zig module named "c".
     const c_headers = b.addTranslateC(.{
-        .root_source_file = b.path("src/kit/c.h"),
+        .root_source_file = b.path("src/core/c.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -28,9 +28,9 @@ pub fn build(b: *std.Build) void {
     const tree_sitter = "deps/tree-sitter/lib";
     c_headers.addIncludePath(b.path(tree_sitter ++ "/include"));
 
-    // The reusable kit: window, GPU, drawing, animation. Apps import it as "kit".
-    const kit = b.addModule("kit", .{
-        .root_source_file = b.path("src/kit/root.zig"),
+    // The reusable core: window, GPU, drawing, animation. Apps import it as "core".
+    const core = b.addModule("core", .{
+        .root_source_file = b.path("src/core/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -39,59 +39,59 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options.createModule() },
         },
     });
-    kit.addLibraryPath(.{ .cwd_relative = sdl_lib });
-    kit.addRPath(.{ .cwd_relative = sdl_lib });
+    core.addLibraryPath(.{ .cwd_relative = sdl_lib });
+    core.addRPath(.{ .cwd_relative = sdl_lib });
     // Not via pkg-config, which would find Homebrew's SDL instead of ours.
-    kit.linkSystemLibrary("SDL3", .{ .use_pkg_config = .no });
+    core.linkSystemLibrary("SDL3", .{ .use_pkg_config = .no });
     // stb_truetype: turns .ttf fonts into letter images. Always optimized; it's not our code.
-    kit.addCSourceFile(.{
-        .file = b.path("src/kit/vendor/stb_truetype.c"),
+    core.addCSourceFile(.{
+        .file = b.path("src/core/vendor/stb_truetype.c"),
         .flags = &.{ "-O2", "-fno-sanitize=undefined" },
     });
     // tree-sitter's core, as one C file. Always optimized; it's not our code.
-    kit.addIncludePath(b.path(tree_sitter ++ "/include"));
-    kit.addIncludePath(b.path(tree_sitter ++ "/src"));
-    kit.addCSourceFile(.{
+    core.addIncludePath(b.path(tree_sitter ++ "/include"));
+    core.addIncludePath(b.path(tree_sitter ++ "/src"));
+    core.addCSourceFile(.{
         .file = b.path(tree_sitter ++ "/src/lib.c"),
         .flags = &.{ "-O2", "-std=c11", "-fno-sanitize=undefined" },
     });
     // A little Objective-C for window tweaks SDL doesn't offer (like the custom title bar).
-    kit.addCSourceFile(.{ .file = b.path("src/kit/macos/title_bar.m") });
-    kit.addCSourceFile(.{ .file = b.path("src/kit/macos/live_resize.m") });
-    kit.addCSourceFile(.{ .file = b.path("src/kit/macos/menu.m") });
-    kit.addCSourceFile(.{ .file = b.path("src/kit/macos/profiling.m") });
-    kit.linkFramework("Cocoa", .{});
-    kit.linkFramework("QuartzCore", .{});
-    kit.linkFramework("Metal", .{});
+    core.addCSourceFile(.{ .file = b.path("src/core/macos/title_bar.m") });
+    core.addCSourceFile(.{ .file = b.path("src/core/macos/live_resize.m") });
+    core.addCSourceFile(.{ .file = b.path("src/core/macos/menu.m") });
+    core.addCSourceFile(.{ .file = b.path("src/core/macos/profiling.m") });
+    core.linkFramework("Cocoa", .{});
+    core.linkFramework("QuartzCore", .{});
+    core.linkFramework("Metal", .{});
 
     // The demo app.
     const exe = b.addExecutable(.{
-        .name = "kit-demo",
+        .name = "editor",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{
-                .{ .name = "kit", .module = kit },
+                .{ .name = "core", .module = core },
             },
         }),
     });
     b.installArtifact(exe);
 
-    // `zig build test`: the editor's tests (see src/editor/tests.zig), and the kit's.
+    // `zig build test`: the editor's tests (see src/editor/tests.zig), and the core's.
     const editor_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/editor/tests.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "kit", .module = kit }},
+            .imports = &.{.{ .name = "core", .module = core }},
         }),
     });
-    // And the kit's own (layout, so far: src/kit/root.zig collects them).
-    const kit_tests = b.addTest(.{ .root_module = kit });
-    const test_step = b.step("test", "Run the editor's and the kit's tests");
+    // And the core's own (layout, so far: src/core/root.zig collects them).
+    const core_tests = b.addTest(.{ .root_module = core });
+    const test_step = b.step("test", "Run the editor's and the core's tests");
     test_step.dependOn(&b.addRunArtifact(editor_tests).step);
-    test_step.dependOn(&b.addRunArtifact(kit_tests).step);
+    test_step.dependOn(&b.addRunArtifact(core_tests).step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

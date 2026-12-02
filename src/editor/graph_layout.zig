@@ -29,7 +29,7 @@
 //! struct in one file: `GraphView` makes them methods again (`self.layOut(...)`).
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const graph_view = @import("graph_view.zig");
 const GraphView = graph_view.GraphView;
 
@@ -60,8 +60,8 @@ const Link = struct { from: usize, to: usize, offset: f32 };
 /// where two would overlap, the later one moves down. An arrow that skips columns
 /// gets a waypoint in each one it crosses, which takes a place there like a thin,
 /// invisible box: so the arrow gets a lane of its own, rather than running under a box.
-pub fn layOut(graph: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) !void {
-    const zone = kit.profiler.zone(@src());
+pub fn layOut(graph: *GraphView, code_font: *const core.Font, title_font: *const core.Font) !void {
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     for (graph.nodes.items) |*node| sizeNode(node, code_font, title_font, graph.fits_boxes);
     if (!graph.needs_arranging) return;
@@ -618,8 +618,8 @@ fn moveUnitTo(graph: *GraphView, unit: Unit, target: [2]f32) void {
 pub fn glideToLayout(graph: *GraphView, seconds: f32) void {
     for (graph.nodes.items, 0..) |*node, index| {
         const target = node.layout_target orelse continue;
-        node.x = kit.glideTowardsWithin(node.x, target[0], layout_glide_speed, seconds, 0.5);
-        node.y = kit.glideTowardsWithin(node.y, target[1], layout_glide_speed, seconds, 0.5);
+        node.x = core.glideTowardsWithin(node.x, target[0], layout_glide_speed, seconds, 0.5);
+        node.y = core.glideTowardsWithin(node.y, target[1], layout_glide_speed, seconds, 0.5);
         if (node.x == target[0] and node.y == target[1]) node.layout_target = null;
         for (graph.edges.items) |*edge| {
             if (edge.from == index or edge.to == index) edge.waypoint_count = 0;
@@ -636,14 +636,14 @@ const PushUnit = struct {
     node: ?usize = null,
     container: ?usize = null,
     /// Where it is at home, at the size it is now.
-    rect: kit.Rect,
+    rect: core.Rect,
     /// Where it is at home, as it would be closed: what it took up before it grew. A box
     /// already overlapping this isn't pushed (the overlap wasn't the opening's doing).
-    closed: kit.Rect,
+    closed: core.Rect,
     push_x: f32 = 0,
     push_y: f32 = 0,
 
-    fn pushedRect(self: PushUnit) kit.Rect {
+    fn pushedRect(self: PushUnit) core.Rect {
         return .{ .x = self.rect.x + self.push_x, .y = self.rect.y + self.push_y, .width = self.rect.width, .height = self.rect.height };
     }
 };
@@ -658,8 +658,8 @@ const PushUnit = struct {
 ///
 /// Worked out from the homes each time, so closing a box sends what it pushed home, and
 /// pushes never pile up.
-pub fn makeRoomForOpenBoxes(graph: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
-    const zone = kit.profiler.zone(@src());
+pub fn makeRoomForOpenBoxes(graph: *GraphView, code_font: *const core.Font, title_font: *const core.Font) void {
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     // ---- 1. Homes follow moves ----
     for (graph.nodes.items) |*node| {
@@ -711,7 +711,7 @@ fn pushSignature(graph: *const GraphView) u64 {
 /// Each box's push (zero for most): first methods inside each tray make room for each
 /// other, then trays and boxes on their own make room for each other, a tray moving
 /// as one. The caller frees the result (one push per box, hidden ones zero).
-fn workOutPushes(graph: *const GraphView, code_font: *const kit.Font, title_font: *const kit.Font) ![][2]f32 {
+fn workOutPushes(graph: *const GraphView, code_font: *const core.Font, title_font: *const core.Font) ![][2]f32 {
     const allocator = graph.allocator;
     const nodes = graph.nodes.items;
     const pushes = try allocator.alloc([2]f32, nodes.len);
@@ -744,12 +744,12 @@ fn workOutPushes(graph: *const GraphView, code_font: *const kit.Font, title_font
     for (containers.keys()) |container| {
         // The tray round its methods (as pushed inside it), and as it would be with them
         // all closed and at home.
-        var rect: ?kit.Rect = null;
-        var closed: ?kit.Rect = null;
+        var rect: ?core.Rect = null;
+        var closed: ?core.Rect = null;
         for (nodes, 0..) |node, index| {
             if (!node.is_visible or node.container != container) continue;
             const box = boxUnit(node, index, code_font, title_font);
-            const pushed: kit.Rect = .{ .x = box.rect.x + pushes[index][0], .y = box.rect.y + pushes[index][1], .width = box.rect.width, .height = box.rect.height };
+            const pushed: core.Rect = .{ .x = box.rect.x + pushes[index][0], .y = box.rect.y + pushes[index][1], .width = box.rect.width, .height = box.rect.height };
             rect = if (rect) |so_far| boundingRect(so_far, pushed) else pushed;
             closed = if (closed) |so_far| boundingRect(so_far, box.closed) else box.closed;
         }
@@ -775,7 +775,7 @@ fn workOutPushes(graph: *const GraphView, code_font: *const kit.Font, title_font
 }
 
 /// A box as something pushed: at home, at its size now, and closed.
-fn boxUnit(node: graph_view.Node, index: usize, code_font: *const kit.Font, title_font: *const kit.Font) PushUnit {
+fn boxUnit(node: graph_view.Node, index: usize, code_font: *const core.Font, title_font: *const core.Font) PushUnit {
     var closed_node = node;
     closed_node.is_open = false;
     sizeNode(&closed_node, code_font, title_font, false);
@@ -788,7 +788,7 @@ fn boxUnit(node: graph_view.Node, index: usize, code_font: *const kit.Font, titl
 
 /// A tray's rect round its methods' rect: room for its name and fields across the top,
 /// and padding round.
-fn trayAround(methods: kit.Rect, top: f32, fields_width: f32) kit.Rect {
+fn trayAround(methods: core.Rect, top: f32, fields_width: f32) core.Rect {
     return .{
         .x = methods.x - tray_padding,
         .y = methods.y - top,
@@ -797,7 +797,7 @@ fn trayAround(methods: kit.Rect, top: f32, fields_width: f32) kit.Rect {
     };
 }
 
-fn boundingRect(a: kit.Rect, b: kit.Rect) kit.Rect {
+fn boundingRect(a: core.Rect, b: core.Rect) core.Rect {
     const left = @min(a.x, b.x);
     const top = @min(a.y, b.y);
     return .{ .x = left, .y = top, .width = @max(a.x + a.width, b.x + b.width) - left, .height = @max(a.y + a.height, b.y + b.height) - top };

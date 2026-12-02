@@ -2,8 +2,8 @@
 //! Uses the C library (opendir, stat) because it gives us permissions and times directly.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 
 /// One file or directory in a `Listing`: its name (not its full path), and what stat
 /// says about it, for dired's columns and the file browser.

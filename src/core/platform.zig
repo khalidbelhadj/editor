@@ -17,7 +17,7 @@ pub fn reportSdlFailure(failed_function_name: []const u8) error{SdlFailure} {
 /// colour it's cleared to, and a couple of macOS choices (a custom title bar, freeing the
 /// Cmd keys from the menu).
 pub const AppOptions = struct {
-    title: [*:0]const u8 = "kit",
+    title: [*:0]const u8 = "editor",
     width_in_points: i32 = 960,
     height_in_points: i32 = 640,
     /// Where the window's top-left goes on screen. Null: wherever the system puts it.
@@ -119,8 +119,8 @@ pub const App = struct {
         // The NSWindow: macOS's own window object, for the tweaks SDL doesn't offer.
         const ns_window = c.SDL_GetPointerProperty(c.SDL_GetWindowProperties(window), c.SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, null) orelse
             return reportSdlFailure("SDL_GetPointerProperty(cocoa window)");
-        var title_bar_size: c.KitTitleBarSize = .{ .height_in_points = 0, .buttons_right_edge_in_points = 0 };
-        if (options.custom_title_bar) title_bar_size = c.kit_extend_content_into_title_bar(ns_window);
+        var title_bar_size: c.CoreTitleBarSize = .{ .height_in_points = 0, .buttons_right_edge_in_points = 0 };
+        if (options.custom_title_bar) title_bar_size = c.core_extend_content_into_title_bar(ns_window);
 
         // Our shaders are written in Metal's language, so SDL picks the Metal backend.
         const enable_gpu_debug_checks = true;
@@ -137,8 +137,8 @@ pub const App = struct {
 
         // Claiming the window created the Metal surface, so now we can stop it stretching on resize.
         const background = options.background_color;
-        c.kit_pin_window_contents_to_top_left(ns_window, background[0], background[1], background[2]);
-        if (options.remove_menu_shortcuts) c.kit_remove_menu_shortcuts();
+        c.core_pin_window_contents_to_top_left(ns_window, background[0], background[1], background[2]);
+        if (options.remove_menu_shortcuts) c.core_remove_menu_shortcuts();
 
         const swapchain_format = c.SDL_GetGPUSwapchainTextureFormat(gpu_device, window);
         const renderer = try draw.Renderer.init(gpu_device, swapchain_format);
@@ -231,7 +231,7 @@ pub const App = struct {
     /// window is closed or `drawFrame` returns false. `context` is a pointer to the
     /// app's own state, like `&editor`.
     ///
-    /// The kit owns the loop (rather than the app) so it can also draw while the window is
+    /// The core owns the loop (rather than the app) so it can also draw while the window is
     /// being resized. During a resize macOS runs its own loop and ours is paused; SDL
     /// then asks for redraws from inside that loop, and we call `drawFrame` from there.
     pub fn run(

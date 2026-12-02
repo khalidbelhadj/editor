@@ -27,8 +27,8 @@
 //! outside it there, even where the project has its own class by that name.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const code_index = @import("code_index.zig");
 const Declarations = code_index.Declarations;
 const BodyReader = code_index.BodyReader;
@@ -845,7 +845,7 @@ test "reading Java: methods, constructors, overloads, method references, lambdas
 
     // The files, in a folder outside any git repository (so it's walked, not asked of git).
     var folder_buffer: [64]u8 = undefined;
-    const folder = try std.fmt.bufPrintZ(&folder_buffer, "/tmp/kit-java-reader-{d}", .{c.SDL_GetTicksNS()});
+    const folder = try std.fmt.bufPrintZ(&folder_buffer, "/tmp/editor-java-reader-{d}", .{c.SDL_GetTicksNS()});
     if (!c.SDL_CreateDirectory(folder.ptr)) return error.SkipZigTest;
     defer {
         for (test_files) |file| {

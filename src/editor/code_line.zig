@@ -2,7 +2,7 @@
 //! (search matches) highlighted behind it. Used by the search results view, and anywhere
 //! else a line of a file is shown on its own.
 
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
 const text_view = @import("text_view.zig");
@@ -12,8 +12,8 @@ pub const Span = @import("project_search.zig").Span;
 /// Draws `text` with its top-left at (x, y), each byte in the colour `kinds` gives it (all
 /// plain without). Positions are measured with the font, so this works for proportional
 /// fonts too.
-pub fn draw(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, highlights: []const Span, highlight_color: kit.Color) void {
-    const zone = kit.profiler.zone(@src());
+pub fn draw(renderer: *core.Renderer, font: *const core.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, highlights: []const Span, highlight_color: core.Color) void {
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     for (highlights) |span| {
         if (span.end <= span.start or span.end > text.len) continue;

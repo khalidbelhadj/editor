@@ -10,8 +10,8 @@
 //!         parameter
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const theme = @import("theme.zig");
 const Buffer = @import("buffer.zig").Buffer;
 const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
@@ -55,7 +55,7 @@ pub const TreePanel = struct {
     cursor_range: ?ByteRange = null,
     ancestor_rows: std.ArrayList(usize) = .empty,
     found_for_cursor: ?usize = null,
-    scroll: kit.Scroll = .{},
+    scroll: core.Scroll = .{},
     scrollbar: Scrollbar = .{},
 
     pub fn init(allocator: std.mem.Allocator) TreePanel {
@@ -124,7 +124,7 @@ pub const TreePanel = struct {
     }
 
     /// Draws the panel. Returns a position to move the cursor to (from a click).
-    pub fn draw(self: *TreePanel, renderer: *kit.Renderer, area: kit.Rect, font: *const kit.Font, tree: *const SyntaxTree, buffer: *const Buffer, cursor: usize, scroll_delta: f32, seconds: f32, mouse: kit.Mouse) ?usize {
+    pub fn draw(self: *TreePanel, renderer: *core.Renderer, area: core.Rect, font: *const core.Font, tree: *const SyntaxTree, buffer: *const Buffer, cursor: usize, scroll_delta: f32, seconds: f32, mouse: core.Mouse) ?usize {
         self.rebuild(tree, buffer.edit_count);
         const previous_cursor_row = self.cursor_row;
         self.findCursor(tree, cursor);
@@ -152,7 +152,7 @@ pub const TreePanel = struct {
         for (first_row..last_row) |index| {
             const row = self.rows.items[index];
             const y = area.y + theme.top_padding + @as(f32, @floatFromInt(index)) * height - offset;
-            const row_rect: kit.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = height };
+            const row_rect: core.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = height };
             if (self.cursor_row == index) {
                 renderer.drawRect(row_rect, .{ .fill_color = theme.selection_background });
             } else if (std.mem.indexOfScalar(usize, self.ancestor_rows.items, index) != null) {
@@ -181,7 +181,7 @@ pub const TreePanel = struct {
     }
 
     /// A click on a row moves the cursor to the start of that node.
-    fn handleClick(self: *TreePanel, mouse: kit.Mouse, area: kit.Rect, height: f32) ?usize {
+    fn handleClick(self: *TreePanel, mouse: core.Mouse, area: core.Rect, height: f32) ?usize {
         if (!mouse.left_button_was_pressed or !mouse.isOver(area)) return null;
         const content_y = mouse.y_in_points - area.y + self.scroll.offset_in_points - theme.top_padding;
         if (content_y < 0) return null;

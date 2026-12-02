@@ -139,7 +139,7 @@ pub fn isUnder(path: []const u8, root: []const u8) bool {
 }
 
 test "a path is under a root only past a slash" {
-    try std.testing.expect(isUnder("/a/kit/src/main.zig", "/a/kit"));
-    try std.testing.expect(!isUnder("/a/kit2/src/main.zig", "/a/kit"));
-    try std.testing.expect(!isUnder("/a/kit", "/a/kit"));
+    try std.testing.expect(isUnder("/a/core/src/main.zig", "/a/core"));
+    try std.testing.expect(!isUnder("/a/core2/src/main.zig", "/a/core"));
+    try std.testing.expect(!isUnder("/a/core", "/a/core"));
 }

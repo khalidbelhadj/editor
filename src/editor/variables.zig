@@ -26,7 +26,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const c = @import("kit").c;
+const c = @import("core").c;
 const command = @import("command.zig");
 const Command = command.Command;
 const Context = command.Context;

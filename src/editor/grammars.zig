@@ -16,8 +16,8 @@
 //! than taken from the grammars, whose tags.scm and locals.scm differ in what they mark.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const syntax = @import("syntax.zig");
 const TokenKind = syntax.TokenKind;
 const Pattern = @import("pattern.zig").Pattern;

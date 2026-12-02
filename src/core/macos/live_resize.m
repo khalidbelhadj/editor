@@ -15,7 +15,7 @@ static NSView *find_metal_view(NSView *view) {
     return nil;
 }
 
-void kit_pin_window_contents_to_top_left(void *ns_window, float red, float green, float blue) {
+void core_pin_window_contents_to_top_left(void *ns_window, float red, float green, float blue) {
     NSWindow *window = (NSWindow *)ns_window;
     NSColor *background = [NSColor colorWithSRGBRed:red green:green blue:blue alpha:1];
     window.backgroundColor = background;

@@ -12,7 +12,7 @@ typedef struct {
     __unsafe_unretained id<MTLCommandBuffer> command_buffer;
 } SdlMetalFence;
 
-int64_t kit_gpu_fence_nanoseconds(SDL_GPUFence *fence) {
+int64_t core_gpu_fence_nanoseconds(SDL_GPUFence *fence) {
     id<MTLCommandBuffer> command_buffer = ((SdlMetalFence *)fence)->command_buffer;
     MTLCommandBufferStatus status = command_buffer.status;
     if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) return -1;
@@ -20,7 +20,7 @@ int64_t kit_gpu_fence_nanoseconds(SDL_GPUFence *fence) {
     return seconds > 0 ? (int64_t)(seconds * 1e9) : 0;
 }
 
-bool kit_process_usage(uint64_t *cpu_nanoseconds, uint64_t *footprint_bytes) {
+bool core_process_usage(uint64_t *cpu_nanoseconds, uint64_t *footprint_bytes) {
     struct rusage usage;
     if (getrusage(RUSAGE_SELF, &usage) != 0) return false;
     *cpu_nanoseconds = ((uint64_t)usage.ru_utime.tv_sec + (uint64_t)usage.ru_stime.tv_sec) * 1000000000ull +

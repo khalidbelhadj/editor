@@ -35,7 +35,7 @@ pub const Prompt = struct {
     }
 
     /// C-x p s's question: what to search `directory` for. It's called by its project's
-    /// name, if it has one ("Search kit: "), otherwise by its path.
+    /// name, if it has one ("Search editor: "), otherwise by its path.
     pub fn initProjectSearch(allocator: std.mem.Allocator, directory: []const u8, home_path: []const u8, project_name: ?[]const u8) !Prompt {
         var self: Prompt = .{ .question = .project_search, .allocator = allocator, .directory = try allocator.dupe(u8, directory) };
         var path_buffer: [512]u8 = undefined;

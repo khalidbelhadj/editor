@@ -21,7 +21,7 @@
 //! keeps a struct in one file: `GraphView` makes them methods again (`self.updateTrays()`).
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
 const code_index = @import("code_index.zig");
@@ -150,8 +150,8 @@ const max_type_columns = 22;
 // ---- Where trays are, and what's in them ----
 
 /// Works out each tray from where its methods are: round them all.
-pub fn updateTrays(graph: *GraphView, code_font: *const kit.Font) void {
-    const zone = kit.profiler.zone(@src());
+pub fn updateTrays(graph: *GraphView, code_font: *const core.Font) void {
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     graph.trays.clearRetainingCapacity();
     const index = graph.index orelse return;
@@ -219,7 +219,7 @@ pub fn updateTrays(graph: *GraphView, code_font: *const kit.Font) void {
 }
 
 /// How tall a tray's top is: its name, then its fields block.
-pub fn trayTopHeight(graph: *const GraphView, code_font: *const kit.Font, container: usize) f32 {
+pub fn trayTopHeight(graph: *const GraphView, code_font: *const core.Font, container: usize) f32 {
     const line_height = code_font.line_height_in_points;
     var height = tray_padding / 2 + line_height;
     const rows = fieldRowCount(graph, container);
@@ -239,7 +239,7 @@ fn fieldRowCount(graph: *const GraphView, container: usize) usize {
 
 /// The columns of a struct's fields block: how wide the names and types are, and the
 /// whole block (up to `max_fields_block_width`).
-pub fn fieldColumns(graph: *const GraphView, code_font: *const kit.Font, container: usize) struct { name: f32, type: f32, width: f32 } {
+pub fn fieldColumns(graph: *const GraphView, code_font: *const core.Font, container: usize) struct { name: f32, type: f32, width: f32 } {
     const index = graph.index orelse return .{ .name = 0, .type = 0, .width = 0 };
     const fields = index.containers.items[container].fields.items;
     const space = code_font.measureLineWidth(" ");
@@ -259,7 +259,7 @@ pub fn fieldColumns(graph: *const GraphView, code_font: *const kit.Font, contain
 
 /// A box that's just come in, whose struct already has a tray: it goes in at the
 /// bottom, and anything below the tray moves down to make room.
-pub fn joinTray(graph: *GraphView, node_index: usize, code_font: *const kit.Font) bool {
+pub fn joinTray(graph: *GraphView, node_index: usize, code_font: *const core.Font) bool {
     const node = &graph.nodes.items[node_index];
     const container = node.container orelse return false;
     var left: ?f32 = null;
@@ -280,7 +280,7 @@ pub fn joinTray(graph: *GraphView, node_index: usize, code_font: *const kit.Font
         node.x = pinned.x + tray_padding;
         node.y = pinned.y + tray_padding + trayTopHeight(graph, code_font, container);
     }
-    const room: kit.Rect = .{ .x = node.x - tray_padding - column_gap / 2, .y = node.y, .width = node.width + 2 * tray_padding + column_gap, .height = node.height + tray_padding + row_gap };
+    const room: core.Rect = .{ .x = node.x - tray_padding - column_gap / 2, .y = node.y, .width = node.width + 2 * tray_padding + column_gap, .height = node.height + tray_padding + row_gap };
     for (graph.nodes.items, 0..) |*other, other_index| {
         if (other_index == node_index or !other.is_visible or other.container == container) continue;
         if (!overlaps(room, .{ .x = other.x, .y = other.y, .width = other.width, .height = other.height })) continue;
@@ -346,7 +346,7 @@ pub fn movesWithSelection(graph: *const GraphView, index: usize) bool {
 }
 
 /// The tray whose top (name and fields) the mouse is on, by its struct.
-pub fn trayTopAt(graph: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?usize {
+pub fn trayTopAt(graph: *const GraphView, view: View, code_font: *const core.Font, mouse: core.Mouse) ?usize {
     if (!mouse.isOver(view.area)) return null;
     var found: ?usize = null;
     for (graph.trays.items) |tray| {
@@ -356,7 +356,7 @@ pub fn trayTopAt(graph: *const GraphView, view: View, code_font: *const kit.Font
 }
 
 /// The "+N more" (or "fewer") row of a tray's fields block under the mouse, by struct.
-pub fn fieldsToggleAt(graph: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?usize {
+pub fn fieldsToggleAt(graph: *const GraphView, view: View, code_font: *const core.Font, mouse: core.Mouse) ?usize {
     const index = graph.index orelse return null;
     const line_height = code_font.line_height_in_points;
     for (graph.trays.items) |tray| {
@@ -371,7 +371,7 @@ pub fn fieldsToggleAt(graph: *const GraphView, view: View, code_font: *const kit
 
 /// Shows all of a struct's fields, or just the first few again. Its methods move down
 /// (or up) with the block, and boxes the tray now covers move down out of its way.
-pub fn toggleFields(graph: *GraphView, code_font: *const kit.Font, container: usize) void {
+pub fn toggleFields(graph: *GraphView, code_font: *const core.Font, container: usize) void {
     const before = trayTopHeight(graph, code_font, container);
     if (graph.opened_fields.contains(container)) {
         _ = graph.opened_fields.remove(container);
@@ -390,7 +390,7 @@ pub fn toggleFields(graph: *GraphView, code_font: *const kit.Font, container: us
     const tray = for (graph.trays.items) |tray| {
         if (tray.container == container) break tray;
     } else return;
-    const covered: kit.Rect = .{ .x = tray.x - column_gap / 2, .y = tray.y, .width = tray.width + column_gap, .height = tray.height + row_gap };
+    const covered: core.Rect = .{ .x = tray.x - column_gap / 2, .y = tray.y, .width = tray.width + column_gap, .height = tray.height + row_gap };
     for (graph.nodes.items, 0..) |*other, other_index| {
         if (!other.is_visible or other.container == container) continue;
         if (!overlaps(covered, .{ .x = other.x, .y = other.y, .width = other.width, .height = other.height })) continue;
@@ -440,8 +440,8 @@ pub const TrayPart = enum { cards, tops };
 /// Each tray: a card like the boxes (`cards`), and over it (`tops`) the struct's name and
 /// its fields block (name, type, default), veiled when another struct's tray is hovered
 /// and nothing in it uses that one.
-pub fn drawTrays(graph: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, focus: ?usize, part: TrayPart) void {
-    const zone = kit.profiler.zone(@src());
+pub fn drawTrays(graph: *const GraphView, renderer: *core.Renderer, view: View, code_font: *const core.Font, focus: ?usize, part: TrayPart) void {
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     const index = graph.index orelse return;
     const zoom = view.zoom;

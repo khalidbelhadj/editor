@@ -6,8 +6,8 @@ typedef struct {
     float height_in_points;
     /// Distance from the window's left edge to just past the red/yellow/green buttons.
     float buttons_right_edge_in_points;
-} KitTitleBarSize;
+} CoreTitleBarSize;
 
 /// Lets the app draw under the title bar: hides the title bar's background and text,
 /// and keeps the close/minimise/zoom buttons. `ns_window` is the window's NSWindow.
-KitTitleBarSize kit_extend_content_into_title_bar(void *ns_window);
+CoreTitleBarSize core_extend_content_into_title_bar(void *ns_window);

@@ -5,7 +5,7 @@
 //!   M-x reload-editor
 //!     1. `zig build` (in the background; if it fails, you get the error and carry on)
 //!     2. save the session, and any unsaved text, to the temporary directory
-//!     3. replace this process with the new build:  kit-demo --restore <session file>
+//!     3. replace this process with the new build:  editor --restore <session file>
 //!     4. the new build opens the session's files and panes, and deletes the session
 //!
 //! The session is plain data, separate from the live structs (which are full of pointers
@@ -19,8 +19,8 @@
 //! tests check that every field is either saved or deliberately skipped (`expectEveryFieldDecided`).
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const panes = @import("panes.zig");
 
 /// Everything a saved session holds, the root of the file: the window's place and size,
@@ -30,7 +30,7 @@ const panes = @import("panes.zig");
 /// --restore. The editor itself never keeps one.
 pub const Session = struct {
     /// Where the window was, and its size.
-    window: ?kit.WindowFrame = null,
+    window: ?core.WindowFrame = null,
     /// The open buffers, most recently shown first.
     buffers: []const BufferSession = &.{},
     /// The pane tree, depth first: a split is followed by its first half, then its second.
@@ -136,7 +136,7 @@ pub const FollowedSession = struct { from: usize, to: usize, call: []const u8 };
 pub fn defaultPath(allocator: std.mem.Allocator) ![]u8 {
     const temporary = if (c.getenv("TMPDIR")) |directory| std.mem.span(directory) else "/tmp/";
     const separator = if (std.mem.endsWith(u8, temporary, "/")) "" else "/";
-    return std.fmt.allocPrint(allocator, "{s}{s}kit-session-{d}.zon", .{ temporary, separator, std.c.getpid() });
+    return std.fmt.allocPrint(allocator, "{s}{s}editor-session-{d}.zon", .{ temporary, separator, std.c.getpid() });
 }
 
 /// Where a buffer's unsaved text goes, next to the session. The caller frees it.
@@ -276,7 +276,7 @@ fn firstError(output: []const u8) []const u8 {
 test "a failed build's message is its first error" {
     const output =
         \\install
-        \\+- compile exe kit-demo Debug native 1 errors
+        \\+- compile exe editor Debug native 1 errors
         \\src/editor/editor.zig:12:5: error: use of undeclared identifier 'x'
         \\error: 1 compilation errors
     ;

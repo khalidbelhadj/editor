@@ -3,8 +3,8 @@
 //! big files). Highlighting asks it which colour each byte on screen is.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const buffer_module = @import("buffer.zig");
 const Buffer = buffer_module.Buffer;
 const grammars = @import("grammars.zig");
@@ -53,9 +53,9 @@ pub const SyntaxTree = struct {
     /// Brings the tree up to date with the buffer: tells it about each edit since last
     /// time, then reparses, reusing the parts the edits didn't touch.
     pub fn update(self: *SyntaxTree, buffer: *Buffer) void {
-        const zone = kit.profiler.zone(@src());
+        const zone = core.profiler.zone(@src());
         defer zone.end();
-        const section = kit.profiler.section("syntax");
+        const section = core.profiler.section("syntax");
         defer section.end();
         if (self.parsed_edit_count == buffer.edit_count and self.tree != null) return;
         if (self.tree) |tree| {
@@ -86,9 +86,9 @@ pub const SyntaxTree = struct {
     /// Each byte's colour in [start, end), by running the grammar's highlighting query
     /// over just that range. Valid until the next call.
     pub fn highlight(self: *SyntaxTree, buffer: *const Buffer, start: usize, end: usize) []const TokenKind {
-        const zone = kit.profiler.zone(@src());
+        const zone = core.profiler.zone(@src());
         defer zone.end();
-        const section = kit.profiler.section("syntax");
+        const section = core.profiler.section("syntax");
         defer section.end();
         const length = end - start;
         self.kinds.resize(self.allocator, length) catch return &.{};
@@ -166,7 +166,7 @@ fn colourRange(grammar: *const grammars.Grammar, cursor: *c.TSQueryCursor, tree:
 /// lines for C-s, a search result's lines): parsed once, coloured, and the tree thrown
 /// away. Null when `language` has no grammar installed. The caller frees the result.
 pub fn highlightText(allocator: std.mem.Allocator, language: @import("syntax.zig").Language, text: []const u8) ?[]TokenKind {
-    const zone = kit.profiler.zone(@src());
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     const registry = grammars.active orelse return null;
     const grammar = registry.forLanguage(language) orelse return null;

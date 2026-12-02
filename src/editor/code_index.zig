@@ -32,8 +32,8 @@
 //! `readers`, and its files are indexed wherever its grammar is installed.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const grammars = @import("grammars.zig");
 const syntax = @import("syntax.zig");
 const files_under = @import("files_under.zig");
@@ -144,7 +144,7 @@ pub const Import = union(enum) {
     project_file: []const u8,
     /// Something outside the project (Zig's std): calls through it aren't recorded.
     outside,
-    /// A module the index can't see into (one of Zig's build modules, like "kit").
+    /// A module the index can't see into (one of Zig's build modules, like "core").
     module,
     /// A class by its full name (Java's `import org.w3c.dom.Document`): the project's if
     /// its package is one of the project's, otherwise from outside it (so `Document`
@@ -539,7 +539,7 @@ pub const Index = struct {
     }
 
     /// The top-level container of a file imported as `imported` (like "text_view.zig" or
-    /// "../kit/draw.zig") from `from_file`: the file with that name, nearest first.
+    /// "../core/draw.zig") from `from_file`: the file with that name, nearest first.
     pub fn fileContainer(self: *const Index, imported: []const u8, from_file: usize) ?usize {
         const name = fileName(imported);
         const from_directory = directoryOf(self.files.items[from_file].path);

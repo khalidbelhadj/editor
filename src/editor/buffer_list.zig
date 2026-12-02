@@ -4,8 +4,8 @@
 //!
 //!   main.zig                 ~/Developer/kit/src
 //!   diff_view.zig            ~/Developer/kit/src/editor
-//!   status kit               ~/Developer/kit
-//!   search bonus_\w+         ~/Developer/kit
+//!   status core               ~/Developer/core
+//!   search bonus_\w+         ~/Developer/core
 
 const std = @import("std");
 const fuzzy = @import("fuzzy.zig");
@@ -17,7 +17,7 @@ const Minibuffer = minibuffer.Minibuffer;
 pub const Entry = struct {
     /// The buffer to show (an `*OpenBuffer`, which this file doesn't need to know about).
     buffer: *const anyopaque,
-    /// What it's listed as, like "main.zig" or "status kit".
+    /// What it's listed as, like "main.zig" or "status editor".
     name: []const u8,
     /// Shown after the name, dimmed: where it is.
     detail: []const u8,

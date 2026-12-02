@@ -1,7 +1,7 @@
 //! A minibuffer source listing the projects (project.zig), most recently used first, to
 //! pick which one a command works in. Typing fuzzy-filters by name or folder.
 //!
-//!   kit        ~/Developer/kit
+//!   core        ~/Developer/core
 //!   notes      ~/Documents/notes
 
 const std = @import("std");
@@ -31,7 +31,7 @@ pub const Then = enum {
 pub const Entry = struct {
     project: *Project,
     name: []const u8,
-    /// Its folder, as shown: "~/Developer/kit".
+    /// Its folder, as shown: "~/Developer/editor".
     detail: []const u8,
 };
 
@@ -81,7 +81,7 @@ pub const ProjectList = struct {
         const by_name = fuzzy.score(entry.name, input);
         const by_folder = fuzzy.score(entry.detail, input);
         if (by_name == null and by_folder == null) return null;
-        // The name counts for more, so "kit" puts kit above kit-old/kit.
+        // The name counts for more, so "editor" puts editor above editor-old/editor.
         return @max(if (by_name) |value| value *| 2 else 0, by_folder orelse 0);
     }
 

@@ -22,7 +22,7 @@
 //! Later sources: open buffers (C-x b).
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const directory = @import("directory.zig");
 const theme = @import("theme.zig");
 const draw_helpers = @import("draw_helpers.zig");
@@ -198,7 +198,7 @@ pub const Minibuffer = struct {
     first_visible_match: usize = 0,
 
     /// Takes ownership of `source`. `font` is what the input is drawn (and measured) in.
-    pub fn open(allocator: std.mem.Allocator, source: Source, font: *const kit.Font) !Minibuffer {
+    pub fn open(allocator: std.mem.Allocator, source: Source, font: *const core.Font) !Minibuffer {
         var source_to_own = source;
         errdefer source_to_own.deinit();
         // On the heap: the view points to it, and the minibuffer itself gets moved.
@@ -428,17 +428,17 @@ pub const Minibuffer = struct {
     ///   main.zig            -rw-r--r--    3.0k    5 minutes ago
     pub fn draw(
         self: *const Minibuffer,
-        renderer: *kit.Renderer,
-        font: *const kit.Font,
-        bold_font: *const kit.Font,
-        area: kit.Rect,
+        renderer: *core.Renderer,
+        font: *const core.Font,
+        bold_font: *const core.Font,
+        area: core.Rect,
         home_path: []const u8,
         now_in_seconds: i64,
         cursor_look: CursorLook,
         /// A message to show after what's typed, like "[No match]". Empty for none.
         message: []const u8,
     ) void {
-        const zone = kit.profiler.zone(@src());
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         self.drawPromptLine(renderer, font, bold_font, area, home_path, cursor_look, message);
         self.drawCandidates(renderer, font, area, now_in_seconds);
@@ -449,7 +449,7 @@ pub const Minibuffer = struct {
     /// The first line: how many candidates match ("3/11"), the prompt ("Find file: "),
     /// the folder being browsed (the file browser only), what's typed, a message in
     /// brackets after it, and the cursor.
-    fn drawPromptLine(self: *const Minibuffer, renderer: *kit.Renderer, font: *const kit.Font, bold_font: *const kit.Font, area: kit.Rect, home_path: []const u8, cursor_look: CursorLook, message: []const u8) void {
+    fn drawPromptLine(self: *const Minibuffer, renderer: *core.Renderer, font: *const core.Font, bold_font: *const core.Font, area: core.Rect, home_path: []const u8, cursor_look: CursorLook, message: []const u8) void {
         const line_height = font.line_height_in_points;
         const character_width = draw_helpers.characterWidth(font);
         const bold_character_width = draw_helpers.characterWidth(bold_font);
@@ -497,7 +497,7 @@ pub const Minibuffer = struct {
         var fitted_path_buffer: [1024]u8 = undefined;
         const input_width = bold_font.measureLineWidth(self.input());
         const room_for_path = @max(area.width / 4, area.x + area.width - theme.side_padding - path_x - input_width - 12 * bold_character_width);
-        const path_text = kit.fitPath(&fitted_path_buffer, full_path_text, bold_font, room_for_path);
+        const path_text = core.fitPath(&fitted_path_buffer, full_path_text, bold_font, room_for_path);
         const input_x = path_x + bold_font.measureLineWidth(path_text);
         const cursor_x = input_x + input_width;
         // Highlight the path while the prompt is selected.
@@ -538,7 +538,7 @@ pub const Minibuffer = struct {
         // The cursor sits where it is in what's typed (not always at the end).
         const cursor_index = @min(self.input_view.cursor(), typed.len);
         const text_cursor_x = input_x + bold_font.measureLineWidth(typed[0..cursor_index]);
-        const cursor: kit.Rect = .{ .x = text_cursor_x, .y = area.y, .width = bold_character_width, .height = line_height };
+        const cursor: core.Rect = .{ .x = text_cursor_x, .y = area.y, .width = bold_character_width, .height = line_height };
         switch (cursor_look) {
             .solid => {
                 renderer.drawRect(cursor, .{ .fill_color = theme.cursor });
@@ -575,7 +575,7 @@ pub const Minibuffer = struct {
     /// from the first one scrolled to. Each row is its name, with the characters that
     /// matched what's typed in blue, then its details (a file's permissions, size and age;
     /// a command's key and description; where a buffer, project or definition is).
-    fn drawCandidates(self: *const Minibuffer, renderer: *kit.Renderer, font: *const kit.Font, area: kit.Rect, now_in_seconds: i64) void {
+    fn drawCandidates(self: *const Minibuffer, renderer: *core.Renderer, font: *const core.Font, area: core.Rect, now_in_seconds: i64) void {
         const line_height = font.line_height_in_points;
         const character_width = draw_helpers.characterWidth(font);
         const left = theme.side_padding;
@@ -611,7 +611,7 @@ pub const Minibuffer = struct {
 
     /// A candidate's row, for the sources that don't draw their own: its name (shortened
     /// to fit the column), then its details.
-    fn drawCandidateRow(self: *const Minibuffer, renderer: *kit.Renderer, font: *const kit.Font, row: CandidateRow, now_in_seconds: i64) void {
+    fn drawCandidateRow(self: *const Minibuffer, renderer: *core.Renderer, font: *const core.Font, row: CandidateRow, now_in_seconds: i64) void {
         const character_width = draw_helpers.characterWidth(font);
         const full_name = self.source.name(row.index);
         // Long names are shortened to fit the column: file-list entries are paths, so
@@ -621,8 +621,8 @@ pub const Minibuffer = struct {
         const name_room = columns(row.name_column_count - 2) * character_width;
         var name_buffer: [512]u8 = undefined;
         const name = switch (self.source) {
-            .file_list => kit.fitPath(&name_buffer, full_name, font, name_room),
-            else => kit.fitText(&name_buffer, full_name, font, name_room, .middle),
+            .file_list => core.fitPath(&name_buffer, full_name, font, name_room),
+            else => core.fitText(&name_buffer, full_name, font, name_room, .middle),
         };
         // The characters that matched what you typed are drawn in blue, showing why
         // this candidate is in the list.
@@ -664,8 +664,8 @@ pub const Minibuffer = struct {
                 // then what it does.
                 const entry = list.entries[row.index];
                 renderer.drawText(font, entry.value, row.details_x, row.y, theme.match);
-                const icon_size = kit.IconSize.small.points();
-                if (entry.is_in_set) kit.drawIcon(renderer, .check, row.details_x, row.y + (font.line_height_in_points - icon_size) / 2, .small, theme.match);
+                const icon_size = core.IconSize.small.points();
+                if (entry.is_in_set) core.drawIcon(renderer, .check, row.details_x, row.y + (font.line_height_in_points - icon_size) / 2, .small, theme.match);
                 const value_columns: usize = if (list.mode == .members) 3 else if (entry.value.len > 0) @max(entry.value.len, 8) + 3 else 0;
                 const description_x = row.details_x + @as(f32, @floatFromInt(value_columns)) * character_width;
                 renderer.drawText(font, entry.description, description_x, row.y, theme.annotation);
@@ -690,9 +690,9 @@ pub const Minibuffer = struct {
     }
 
     /// A path in the details column, faint, shortened to fit (folders abbreviated first).
-    fn drawPathDetail(renderer: *kit.Renderer, font: *const kit.Font, path: []const u8, row: CandidateRow) void {
+    fn drawPathDetail(renderer: *core.Renderer, font: *const core.Font, path: []const u8, row: CandidateRow) void {
         var detail_buffer: [1024]u8 = undefined;
-        renderer.drawText(font, kit.fitPath(&detail_buffer, path, font, @max(0, row.right - row.details_x)), row.details_x, row.y, theme.annotation);
+        renderer.drawText(font, core.fitPath(&detail_buffer, path, font, @max(0, row.right - row.details_x)), row.details_x, row.y, theme.annotation);
     }
 
     /// Width of the name column, in characters: the longest name on screen plus a
@@ -743,7 +743,7 @@ pub const Minibuffer = struct {
 /// with every match behind a highlight (brighter on the selected line).
 ///
 ///     21   const bonus_consecutive = 8;
-fn drawSearchLine(renderer: *kit.Renderer, font: *const kit.Font, search: *const LineSearch, line_index: usize, is_selected: bool, left: f32, y: f32, right_edge: f32) void {
+fn drawSearchLine(renderer: *core.Renderer, font: *const core.Font, search: *const LineSearch, line_index: usize, is_selected: bool, left: f32, y: f32, right_edge: f32) void {
     var number_buffer: [16]u8 = undefined;
     const number_text = std.fmt.bufPrint(&number_buffer, "{d}", .{line_index + 1}) catch "";
     const character_width = draw_helpers.characterWidth(font);

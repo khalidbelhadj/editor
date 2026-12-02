@@ -2,8 +2,8 @@
 //! you'd want to search.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const directory = @import("directory.zig");
 
 /// Stop collecting after this many files, so a huge folder (like your home directory)

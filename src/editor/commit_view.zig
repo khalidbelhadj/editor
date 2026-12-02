@@ -11,7 +11,7 @@
 //!   src/editor/minibuffer.zig  +80 -20
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const git = @import("git.zig");
 const status_view = @import("status_view.zig");
@@ -32,8 +32,8 @@ const bind = command.bind;
 /// `commands` and `keymap` below.
 pub const CommitView = struct {
     allocator: std.mem.Allocator,
-    font: *const kit.Font,
-    bold_font: *const kit.Font,
+    font: *const core.Font,
+    bold_font: *const core.Font,
     /// The repository's top directory (owned).
     root: []u8,
     details: git.CommitDetails,
@@ -41,10 +41,10 @@ pub const CommitView = struct {
     selected: ?usize = null,
     /// Set when the selection moves, so the next draw scrolls it into view.
     selection_moved: bool = false,
-    scroll: kit.Scroll = .{},
+    scroll: core.Scroll = .{},
     scrollbar: Scrollbar = .{},
 
-    pub fn open(allocator: std.mem.Allocator, io: std.Io, root: []const u8, hash: []const u8, font: *const kit.Font, bold_font: *const kit.Font) !CommitView {
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, root: []const u8, hash: []const u8, font: *const core.Font, bold_font: *const core.Font) !CommitView {
         const owned_root = try allocator.dupe(u8, root);
         errdefer allocator.free(owned_root);
         const details = try git.CommitDetails.read(allocator, io, root, hash);
@@ -123,7 +123,7 @@ pub const CommitView = struct {
     // ---- Drawing ----
 
     /// Returns a file to open the diff of (from a double click).
-    pub fn draw(self: *CommitView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, seconds: f32, mouse: kit.Mouse) ?usize {
+    pub fn draw(self: *CommitView, renderer: *core.Renderer, area: core.Rect, scroll_delta: f32, seconds: f32, mouse: core.Mouse) ?usize {
         const height = self.lineHeight();
         const content_height = self.contentHeight();
         if (self.selection_moved) {
@@ -143,7 +143,7 @@ pub const CommitView = struct {
         renderer.setClip(area);
 
         // The subject, then "dd184c0  Khalid  2 hours ago", dimmed.
-        renderer.drawText(self.bold_font, kit.fitText(&fitted_buffer, self.subject(), self.bold_font, right_edge - left, .end), left, top, theme.text);
+        renderer.drawText(self.bold_font, core.fitText(&fitted_buffer, self.subject(), self.bold_font, right_edge - left, .end), left, top, theme.text);
         var x = left;
         const gap = 2 * self.font.measureLineWidth(" ");
         for ([_][]const u8{ self.details.short_hash, self.details.author, self.details.relative_date }) |part| {
@@ -158,14 +158,14 @@ pub const CommitView = struct {
             if (self.body().len == 0) break;
             const y = top + @as(f32, @floatFromInt(3 + line_index)) * height;
             if (y + height < area.y or y > area.y + area.height) continue;
-            renderer.drawText(self.font, kit.fitText(&fitted_buffer, line, self.font, right_edge - left, .end), left, y, theme.text);
+            renderer.drawText(self.font, core.fitText(&fitted_buffer, line, self.font, right_edge - left, .end), left, y, theme.text);
         }
 
         // The files: selected, hovered, or plain.
         for (self.details.files, 0..) |changed_file, index| {
             const y = area.y + self.fileRowTop(index) - offset;
             if (y + height < area.y or y > area.y + area.height) continue;
-            const row_rect: kit.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = height };
+            const row_rect: core.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = height };
             if (self.selected == index) {
                 renderer.drawRect(row_rect, .{ .fill_color = theme.selection_background });
             } else if (mouse.isOver(row_rect) and mouse.isOver(area) and !self.scrollbar.isDragging()) {
@@ -179,7 +179,7 @@ pub const CommitView = struct {
     }
 
     /// A click selects the file it's on; a double click asks to open its diff.
-    fn handleClick(self: *CommitView, mouse: kit.Mouse, area: kit.Rect) ?usize {
+    fn handleClick(self: *CommitView, mouse: core.Mouse, area: core.Rect) ?usize {
         if (!mouse.left_button_was_pressed or !mouse.isOver(area)) return null;
         const content_y = mouse.y_in_points - area.y + self.scroll.offset_in_points;
         for (0..self.details.files.len) |index| {

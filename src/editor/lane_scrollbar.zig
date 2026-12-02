@@ -7,14 +7,14 @@
 //! the scrolling.
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 
 /// A run of lines to mark: [start_line, end_line).
 pub const Mark = struct {
     start_line: usize,
     end_line: usize,
-    color: kit.Color,
+    color: core.Color,
 };
 
 /// What one lane shows.
@@ -27,7 +27,7 @@ pub const Lane = struct {
 
     /// The whole file fits the height, so a line is this tall. A file shorter than the
     /// view keeps the view's scale, so its marks sit level with its lines.
-    fn lineHeight(self: *const Lane, area: kit.Rect) f32 {
+    fn lineHeight(self: *const Lane, area: core.Rect) f32 {
         return area.height / @max(1, @as(f32, @floatFromInt(self.line_count)), self.view_line_count);
     }
 };
@@ -38,7 +38,7 @@ pub const LaneMouse = struct {
 
     /// Call before scrolling. While the mouse is pressed in the lane (and dragged, even
     /// outside it), returns the line under the mouse, to centre the view on.
-    pub fn handleMouse(self: *LaneMouse, area: kit.Rect, lane: *const Lane, mouse: kit.Mouse) ?f32 {
+    pub fn handleMouse(self: *LaneMouse, area: core.Rect, lane: *const Lane, mouse: core.Mouse) ?f32 {
         if (!mouse.left_button_is_down) self.is_dragging = false;
         const inside = mouse.x_in_points >= area.x and mouse.x_in_points < area.x + area.width and
             mouse.y_in_points >= area.y and mouse.y_in_points < area.y + area.height;
@@ -49,7 +49,7 @@ pub const LaneMouse = struct {
 };
 
 /// Draws one lane: its marks, then the box over what's on screen.
-pub fn drawLane(renderer: *kit.Renderer, area: kit.Rect, lane: *const Lane, is_dragging: bool) void {
+pub fn drawLane(renderer: *core.Renderer, area: core.Rect, lane: *const Lane, is_dragging: bool) void {
     const line_height = lane.lineHeight(area);
     // At least 2 points tall, so a one-line change in a long file still shows.
     const thinnest = 2;

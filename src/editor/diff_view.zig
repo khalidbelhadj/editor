@@ -19,7 +19,7 @@
 //! editable side they type, and the diff's keys are M-n, M-p, C-c s, C-c q, C-c C-o.
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const diff = @import("diff.zig");
 const directory = @import("directory.zig");
@@ -63,7 +63,7 @@ const DiffSide = struct {
     lane_mouse: lane_scrollbar.LaneMouse = .{},
     lane_marks: []lane_scrollbar.Mark = &.{},
 
-    fn init(allocator: std.mem.Allocator, version: Version, font: *const kit.Font) !DiffSide {
+    fn init(allocator: std.mem.Allocator, version: Version, font: *const core.Font) !DiffSide {
         const file = try allocator.create(FileBuffer);
         errdefer allocator.destroy(file);
         file.* = if (version.text) |text| try FileBuffer.initVersion(allocator, text, version.path) else try FileBuffer.open(allocator, version.path);
@@ -120,7 +120,7 @@ pub const Version = struct {
 /// shared by every diff buffer are `commands`, `keymap` and `edit_keymap` below.
 pub const DiffView = struct {
     allocator: std.mem.Allocator,
-    font: *const kit.Font,
+    font: *const core.Font,
     left: DiffSide,
     right: DiffSide,
     blocks: []diff.Block,
@@ -142,12 +142,12 @@ pub const DiffView = struct {
     side_variables: Variables = .{},
 
     /// Compares two files: the right one can be edited.
-    pub fn open(allocator: std.mem.Allocator, left_path: []const u8, right_path: []const u8, font: *const kit.Font) !DiffView {
+    pub fn open(allocator: std.mem.Allocator, left_path: []const u8, right_path: []const u8, font: *const core.Font) !DiffView {
         return openTexts(allocator, .{ .path = left_path, .label = left_path }, .{ .path = right_path, .label = right_path, .editable = true }, font);
     }
 
     /// Compares two versions, like a file's last commit and its current state.
-    pub fn openTexts(allocator: std.mem.Allocator, left_version: Version, right_version: Version, font: *const kit.Font) !DiffView {
+    pub fn openTexts(allocator: std.mem.Allocator, left_version: Version, right_version: Version, font: *const core.Font) !DiffView {
         var left = try DiffSide.init(allocator, left_version, font);
         errdefer left.deinit(allocator);
         var right = try DiffSide.init(allocator, right_version, font);
@@ -355,7 +355,7 @@ pub const DiffView = struct {
     /// the text and the text agree). The wheel scrolls the side under the mouse; moving a
     /// side's cursor makes it lead. When synced the other side is placed to match.
     /// Sideways they always move as one.
-    fn updateScrolling(self: *DiffView, left_area: kit.Rect, right_area: kit.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse) void {
+    fn updateScrolling(self: *DiffView, left_area: core.Rect, right_area: core.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: core.Mouse) void {
         if (scroll_delta != 0 or scroll_delta_x != 0) {
             self.leader = if (mouse.x_in_points >= right_area.x) .right else .left;
         } else if (self.sideOf(self.focus).view.cursor_moved) {
@@ -460,7 +460,7 @@ pub const DiffView = struct {
 
     /// A side's text view, drawn over its highlights. Its scrolling's already been done
     /// (`updateScrolling`), so it's given none; its cursor keeps the look it's given.
-    fn drawSide(self: *DiffView, renderer: *kit.Renderer, side: Side, area: kit.Rect, mouse: kit.Mouse, look: CursorLook, overlay_width: f32) void {
+    fn drawSide(self: *DiffView, renderer: *core.Renderer, side: Side, area: core.Rect, mouse: core.Mouse, look: CursorLook, overlay_width: f32) void {
         const the_side = self.sideOf(side);
         the_side.view.overlay_width = overlay_width;
         if (mouse.left_button_was_pressed and mouse.isOver(area)) self.focus = side;
@@ -468,10 +468,10 @@ pub const DiffView = struct {
         _ = the_side.view.draw(renderer, area, 0, 0, 0, mouse, side_look, null);
     }
 
-    fn drawOneSide(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, side: Side, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8, look: CursorLook) void {
+    fn drawOneSide(self: *DiffView, renderer: *core.Renderer, area: core.Rect, side: Side, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: core.Mouse, home_path: []const u8, look: CursorLook) void {
         const header_height = self.lineHeight() + 2 * header_padding;
         const bar_width = 3;
-        const content: kit.Rect = .{ .x = area.x + bar_width, .y = area.y + header_height, .width = area.width - bar_width, .height = area.height - header_height };
+        const content: core.Rect = .{ .x = area.x + bar_width, .y = area.y + header_height, .width = area.width - bar_width, .height = area.height - header_height };
         self.visible_height = content.height;
         self.focus = side;
         self.leader = side;
@@ -492,8 +492,8 @@ pub const DiffView = struct {
     /// Lays out the area: left side, gutter, right side, each side with a header naming
     /// its file, and the scrollbar over the right edge: two lanes, one per side. Each
     /// part is clipped to itself, so a long line stops at its side's edge.
-    pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8, variables: *const Variables, look: CursorLook) void {
-        const zone = kit.profiler.zone(@src());
+    pub fn draw(self: *DiffView, renderer: *core.Renderer, area: core.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: core.Mouse, home_path: []const u8, variables: *const Variables, look: CursorLook) void {
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         self.prepare(variables);
         if (self.onlySide()) |side| return self.drawOneSide(renderer, area, side, scroll_delta, scroll_delta_x, seconds, mouse, home_path, look);
@@ -503,12 +503,12 @@ pub const DiffView = struct {
         const pane_width = @round((area.width - gutter_width) / 2);
         const gutter_x = area.x + pane_width;
         const right_x = gutter_x + gutter_width;
-        const left_area: kit.Rect = .{ .x = area.x, .y = content_top, .width = pane_width, .height = content_height };
-        const gutter: kit.Rect = .{ .x = gutter_x, .y = content_top, .width = gutter_width, .height = content_height };
-        const right_area: kit.Rect = .{ .x = right_x, .y = content_top, .width = area.x + area.width - right_x, .height = content_height };
+        const left_area: core.Rect = .{ .x = area.x, .y = content_top, .width = pane_width, .height = content_height };
+        const gutter: core.Rect = .{ .x = gutter_x, .y = content_top, .width = gutter_width, .height = content_height };
+        const right_area: core.Rect = .{ .x = right_x, .y = content_top, .width = area.x + area.width - right_x, .height = content_height };
         // The scrollbar's lanes, side by side: the left file's, then the right file's.
         const lanes_x = area.x + area.width - 2 * theme.lane_width;
-        const lane_areas = [_]kit.Rect{
+        const lane_areas = [_]core.Rect{
             .{ .x = lanes_x, .y = content_top, .width = theme.lane_width, .height = content_height },
             .{ .x = lanes_x + theme.lane_width, .y = content_top, .width = theme.lane_width, .height = content_height },
         };
@@ -525,7 +525,7 @@ pub const DiffView = struct {
 
         renderer.drawRect(gutter, .{ .fill_color = theme.diff_gutter });
         // The lanes get the mouse before the right side's text.
-        const text_mouse: kit.Mouse = if (lane_has_mouse) .{} else mouse;
+        const text_mouse: core.Mouse = if (lane_has_mouse) .{} else mouse;
         renderer.setClip(left_area);
         self.drawHighlights(renderer, .left, left_area);
         self.drawSide(renderer, .left, left_area, text_mouse, look, 1);
@@ -570,11 +570,11 @@ pub const DiffView = struct {
 
     /// The side's name above it, shortened to fit (folders abbreviated first), with "**"
     /// after it once it's been edited and not saved.
-    fn drawHeader(self: *const DiffView, renderer: *kit.Renderer, file_path: []const u8, header: kit.Rect, home_path: []const u8, file: *const FileBuffer) void {
+    fn drawHeader(self: *const DiffView, renderer: *core.Renderer, file_path: []const u8, header: core.Rect, home_path: []const u8, file: *const FileBuffer) void {
         var path_buffer: [1024]u8 = undefined;
         const full = directory.formatPathForDisplay(&path_buffer, file_path, home_path, false);
         var fitted_buffer: [1024]u8 = undefined;
-        const fitted = kit.fitPath(&fitted_buffer, full, self.font, header.width - 2 * theme.side_padding - 4 * self.font.measureLineWidth("m"));
+        const fitted = core.fitPath(&fitted_buffer, full, self.font, header.width - 2 * theme.side_padding - 4 * self.font.measureLineWidth("m"));
         renderer.drawText(self.font, fitted, header.x + theme.side_padding, header.y + header_padding, theme.title_text);
         if (file.buffer.is_modified) {
             renderer.drawText(self.font, "**", header.x + theme.side_padding + self.font.measureLineWidth(fitted) + self.font.measureLineWidth(" "), header.y + header_padding, theme.text);
@@ -588,7 +588,7 @@ pub const DiffView = struct {
         };
     }
 
-    fn blockColor(kind: diff.BlockKind) kit.Color {
+    fn blockColor(kind: diff.BlockKind) core.Color {
         return switch (kind) {
             .equal => theme.background,
             .deleted => theme.diff_deleted,
@@ -600,7 +600,7 @@ pub const DiffView = struct {
     /// Highlights behind changed lines; a thin line where the other side's lines are
     /// missing from this one (where they used to be, or where they'll go). Drawn before
     /// the side's text view, which paints no background of its own.
-    fn drawHighlights(self: *DiffView, renderer: *kit.Renderer, side: Side, area: kit.Rect) void {
+    fn drawHighlights(self: *DiffView, renderer: *core.Renderer, side: Side, area: core.Rect) void {
         const offset = self.sideOf(side).view.scroll.offset_in_points;
         const height = self.lineHeight();
         const top_of_view = offset;
@@ -619,13 +619,13 @@ pub const DiffView = struct {
                 // the ribbon. It sits just below the gap, at whole pixels: its top edge is the
                 // same height as the ribbon's and the other side's lines, so they make one
                 // straight line.
-                const line: kit.Rect = .{ .x = area.x, .y = snapToPixel(renderer, y), .width = area.width, .height = thinnest_ribbon };
+                const line: core.Rect = .{ .x = area.x, .y = snapToPixel(renderer, y), .width = area.width, .height = thinnest_ribbon };
                 renderer.drawRect(line, .{ .fill_color = blockColor(block.kind) });
             }
         }
     }
 
-    fn drawRibbons(self: *DiffView, renderer: *kit.Renderer, gutter: kit.Rect) void {
+    fn drawRibbons(self: *DiffView, renderer: *core.Renderer, gutter: core.Rect) void {
         for (self.blocks) |block| {
             if (!isChange(block)) continue;
             // Each end at whole pixels, like the highlights and lines it joins. A side with
@@ -633,7 +633,7 @@ pub const DiffView = struct {
             // below the gap, so the ribbon's top edge carries straight on from the line's.
             const left_top = snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.left_start)) - self.left.view.scroll.offset_in_points);
             const right_top = snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.right_start)) - self.right.view.scroll.offset_in_points);
-            const edges: kit.Renderer.RibbonEdges = .{
+            const edges: core.Renderer.RibbonEdges = .{
                 .left_top = left_top,
                 .left_bottom = if (block.left_end > block.left_start)
                     snapToPixel(renderer, gutter.y + self.lineTop(@floatFromInt(block.left_end)) - self.left.view.scroll.offset_in_points)
@@ -652,7 +652,7 @@ pub const DiffView = struct {
 
 /// Rounds a height to the nearest whole screen pixel, so edges are crisp and things that
 /// should line up land on exactly the same pixel row.
-fn snapToPixel(renderer: *const kit.Renderer, value: f32) f32 {
+fn snapToPixel(renderer: *const core.Renderer, value: f32) f32 {
     return @round(value * renderer.pixels_per_point) / renderer.pixels_per_point;
 }
 

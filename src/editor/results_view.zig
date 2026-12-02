@@ -12,7 +12,7 @@
 //! again, q goes back.
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
 const code_line = @import("code_line.zig");
@@ -56,8 +56,8 @@ pub const ResultId = struct { file_index: usize, line_index: usize };
 pub const ResultsView = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    font: *const kit.Font,
-    bold_font: *const kit.Font,
+    font: *const core.Font,
+    bold_font: *const core.Font,
     results: project_search.Results,
     rows: std.ArrayList(Row) = .empty,
     /// Each result line's syntax colours (null without a grammar), by file then line. Each
@@ -68,11 +68,11 @@ pub const ResultsView = struct {
     /// The selected match (an index into `rows`, always a match line).
     selected_row: ?usize = null,
     selection_moved: bool = false,
-    scroll: kit.Scroll = .{},
+    scroll: core.Scroll = .{},
     scrollbar: Scrollbar = .{},
 
     /// Searches every file under `directory_to_search`, or just `only_file` in it.
-    pub fn open(allocator: std.mem.Allocator, io: std.Io, directory_to_search: []const u8, query_text: []const u8, only_file: ?[]const u8, font: *const kit.Font, bold_font: *const kit.Font) !ResultsView {
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, directory_to_search: []const u8, query_text: []const u8, only_file: ?[]const u8, font: *const core.Font, bold_font: *const core.Font) !ResultsView {
         var self: ResultsView = .{
             .allocator = allocator,
             .io = io,
@@ -223,7 +223,7 @@ pub const ResultsView = struct {
     // ---- Drawing ----
 
     /// Returns a match to open (from a double click).
-    pub fn draw(self: *ResultsView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, seconds: f32, mouse: kit.Mouse) ?ResultId {
+    pub fn draw(self: *ResultsView, renderer: *core.Renderer, area: core.Rect, scroll_delta: f32, seconds: f32, mouse: core.Mouse) ?ResultId {
         const height = self.lineHeight();
         const content_height = self.contentHeight();
         if (self.selection_moved) {
@@ -253,7 +253,7 @@ pub const ResultsView = struct {
             const y = area.y + row.top - offset;
             if (y + row.height < area.y or y > area.y + area.height) continue;
             const result_file = self.file(row.file_index);
-            const row_rect: kit.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = row.height };
+            const row_rect: core.Rect = .{ .x = area.x, .y = y, .width = area.width, .height = row.height };
             switch (row.kind) {
                 .header => {
                     renderer.drawRect(row_rect, .{ .fill_color = theme.results_header });
@@ -283,12 +283,12 @@ pub const ResultsView = struct {
     }
 
     /// "src/editor/diff_view.zig  3": the folder dimmed, the name bright, the count dimmed.
-    fn drawHeader(self: *const ResultsView, renderer: *kit.Renderer, result_file: project_search.FileResult, left: f32, right_edge: f32, y: f32) void {
+    fn drawHeader(self: *const ResultsView, renderer: *core.Renderer, result_file: project_search.FileResult, left: f32, right_edge: f32, y: f32) void {
         var count_buffer: [16]u8 = undefined;
         const count_text = std.fmt.bufPrint(&count_buffer, "{d}", .{result_file.match_count}) catch "";
         const count_width = self.font.measureLineWidth(count_text);
         var fitted_buffer: [1024]u8 = undefined;
-        const path = kit.fitPath(&fitted_buffer, result_file.path, self.bold_font, @max(0, right_edge - left - count_width - 2 * self.font.measureLineWidth(" ")));
+        const path = core.fitPath(&fitted_buffer, result_file.path, self.bold_font, @max(0, right_edge - left - count_width - 2 * self.font.measureLineWidth(" ")));
         const name_start = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0;
         renderer.drawText(self.font, path[0..name_start], left, y, theme.title_text);
         renderer.drawText(self.bold_font, path[name_start..], left + self.font.measureLineWidth(path[0..name_start]), y, theme.text);
@@ -296,7 +296,7 @@ pub const ResultsView = struct {
     }
 
     /// A click selects the match it's on; a double click opens it.
-    fn handleClick(self: *ResultsView, mouse: kit.Mouse, area: kit.Rect) ?ResultId {
+    fn handleClick(self: *ResultsView, mouse: core.Mouse, area: core.Rect) ?ResultId {
         if (!mouse.left_button_was_pressed or !mouse.isOver(area)) return null;
         const content_y = mouse.y_in_points - area.y + self.scroll.offset_in_points;
         for (self.rows.items, 0..) |row, row_index| {

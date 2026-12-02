@@ -1,4 +1,4 @@
-//! The kit: everything an app needs, re-exported from one place.
+//! The core: everything an app needs, re-exported from one place.
 
 pub const c = @import("c");
 pub const platform = @import("platform.zig");

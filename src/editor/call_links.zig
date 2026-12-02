@@ -21,7 +21,7 @@
 //! (editor.zig) keeps the links and decides what a click does.
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const code_index = @import("code_index.zig");
 const TextView = @import("text_view.zig").TextView;
@@ -166,7 +166,7 @@ pub fn dotsFor(index: *code_index.Index, text_view: *TextView, links: []const Ca
 }
 
 /// The dot under the mouse, if any (the nearest, if a few are close).
-pub fn dotAt(dots: []const Dot, mouse: kit.Mouse) ?usize {
+pub fn dotAt(dots: []const Dot, mouse: core.Mouse) ?usize {
     if (!mouse.is_in_window) return null;
     var nearest: ?usize = null;
     var nearest_distance: f32 = dot_reach;
@@ -180,7 +180,7 @@ pub fn dotAt(dots: []const Dot, mouse: kit.Mouse) ?usize {
     return nearest;
 }
 
-pub fn drawDots(renderer: *kit.Renderer, dots: []const Dot, hovered: ?usize) void {
+pub fn drawDots(renderer: *core.Renderer, dots: []const Dot, hovered: ?usize) void {
     for (dots, 0..) |dot, index| {
         const is_hovered = hovered == index;
         const radius: f32 = if (is_hovered) dot_radius + 1 else dot_radius;
@@ -196,7 +196,7 @@ pub fn drawDots(renderer: *kit.Renderer, dots: []const Dot, hovered: ?usize) voi
 }
 
 /// Underlines a call's name (Cmd over it: it can be clicked).
-pub fn drawUnderline(renderer: *kit.Renderer, text_view: *TextView, call: FoundCall) void {
+pub fn drawUnderline(renderer: *core.Renderer, text_view: *TextView, call: FoundCall) void {
     const spot = text_view.rowMiddleY(call.start);
     if (!spot.is_visible) return;
     const left = text_view.screenXOf(call.start);
@@ -208,7 +208,7 @@ pub fn drawUnderline(renderer: *kit.Renderer, text_view: *TextView, call: FoundC
 /// The line from a call's dot to its box's left edge: in the link colour while it's
 /// active (its box selected, or its dot under the mouse), grey otherwise; fainter while
 /// either end is out of view.
-pub fn drawLink(renderer: *kit.Renderer, from_x: f32, from_y: f32, to_x: f32, to_y: f32, is_active: bool, both_in_view: bool) void {
+pub fn drawLink(renderer: *core.Renderer, from_x: f32, from_y: f32, to_x: f32, to_y: f32, is_active: bool, both_in_view: bool) void {
     // Solid, mixed with the background rather than see-through: the curve is many short
     // pieces, and see-through pieces show darker dots where their ends overlap.
     const full = if (is_active) theme.call_link else theme.graph_edge_lit;
@@ -218,7 +218,7 @@ pub fn drawLink(renderer: *kit.Renderer, from_x: f32, from_y: f32, to_x: f32, to
 }
 
 /// `from` `amount` of the way to `to`, solid.
-fn mix(from: kit.Color, to: kit.Color, amount: f32) kit.Color {
+fn mix(from: core.Color, to: core.Color, amount: f32) core.Color {
     return .{ from[0] + (to[0] - from[0]) * amount, from[1] + (to[1] - from[1]) * amount, from[2] + (to[2] - from[2]) * amount, 1 };
 }
 
@@ -253,7 +253,7 @@ pub const CallPreview = struct {
     dot_y: f32,
     seconds: f32 = 0,
     size: ?[2]f32 = null,
-    rect: kit.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+    rect: core.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
 };
 /// The graph pane a file's calls open in.
 pub const LinkedGraph = struct { pane: *Pane, buffer: *OpenBuffer, is_new: bool };
@@ -277,7 +277,7 @@ pub const CallLinks = struct {
     hover: ?CallHover = null,
     preview: ?CallPreview = null,
     /// Where the minimaps were drawn this frame, for drawing the lines over them.
-    minimap_areas: [16]kit.Rect = undefined,
+    minimap_areas: [16]core.Rect = undefined,
     minimap_area_count: usize = 0,
 
     /// Call links turned off (the feature's `disable`, see features.zig), or the editor
@@ -338,7 +338,7 @@ pub const CallLinks = struct {
     /// The lines from calls to their boxes: the quiet ones (grey) before the panes, so
     /// they're behind the text and the boxes; the active ones (a box selected, or a dot
     /// under the mouse) after, over everything.
-    pub fn drawCallLinks(self: *CallLinks, editor: *Editor, renderer: *kit.Renderer, clip: kit.Rect, which: enum { quiet, active }) void {
+    pub fn drawCallLinks(self: *CallLinks, editor: *Editor, renderer: *core.Renderer, clip: core.Rect, which: enum { quiet, active }) void {
         if (self.links.items.len == 0) return;
         renderer.setClip(clip);
         defer renderer.setClip(null);
@@ -370,7 +370,7 @@ pub const CallLinks = struct {
 
     /// Resting the mouse on a call's dot for a moment shows the code of the function it
     /// calls, under the dot. It stays while the mouse is on the dot or the preview.
-    pub fn updateCallPreview(self: *CallLinks, editor: *Editor, renderer: *kit.Renderer, panes_area: kit.Rect, mouse: kit.Mouse, seconds: f32) void {
+    pub fn updateCallPreview(self: *CallLinks, editor: *Editor, renderer: *core.Renderer, panes_area: core.Rect, mouse: core.Mouse, seconds: f32) void {
         if (self.preview) |*shown| {
             const is_same = if (self.hover) |hover| hover.pane == shown.pane and hover.call.start == shown.call_start else false;
             const over_preview = shown.size != null and mouse.isOver(shown.rect);

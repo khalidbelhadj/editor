@@ -26,8 +26,8 @@
 //! to list.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const grammars = @import("grammars.zig");
 const syntax = @import("syntax.zig");
 const directory = @import("directory.zig");
@@ -143,7 +143,7 @@ pub const Request = struct {
 /// Works out where the name at the cursor is defined. Everything in the answer is
 /// allocated in `memory` (an arena: nothing is freed on its own).
 pub fn find(memory: std.mem.Allocator, request: Request) !Answer {
-    const zone = kit.profiler.zone(@src());
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     const parser = c.ts_parser_new() orelse return error.OutOfMemory;
     defer c.ts_parser_delete(parser);
@@ -757,7 +757,7 @@ fn optionalEql(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
-/// Takes out "." and "a/.." parts: "/p/src/editor/../kit/x.zig" is "/p/src/kit/x.zig".
+/// Takes out "." and "a/.." parts: "/p/src/editor/../core/x.zig" is "/p/src/core/x.zig".
 fn normalizePath(memory: std.mem.Allocator, path: []const u8) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var iterator = std.mem.splitScalar(u8, path, '/');
@@ -801,7 +801,7 @@ const TestProject = struct {
         var project: TestProject = .{ .arena = .init(testing.allocator), .registry = registry, .root = "" };
         // A folder of its own, away from the real project (a folder without .git
         // is walked file by file).
-        const root = try std.fmt.allocPrintSentinel(project.arena.allocator(), "/tmp/kit-definitions-test-{d}", .{c.SDL_GetTicksNS()}, 0);
+        const root = try std.fmt.allocPrintSentinel(project.arena.allocator(), "/tmp/editor-definitions-test-{d}", .{c.SDL_GetTicksNS()}, 0);
         if (!c.SDL_CreateDirectory(root.ptr)) return error.CantCreateDirectory;
         project.root = root;
         return project;
@@ -959,7 +959,7 @@ test "a type's name is its last name before any arguments" {
 test "paths lose their . and .. parts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqualStrings("/p/src/kit/x.zig", try normalizePath(arena.allocator(), "/p/src/editor/../kit/./x.zig"));
+    try testing.expectEqualStrings("/p/src/core/x.zig", try normalizePath(arena.allocator(), "/p/src/editor/../core/./x.zig"));
 }
 
 /// The names a language's definitions query finds in `text`, with their kinds, or null
@@ -998,7 +998,7 @@ test "definitions in Markdown, JSON, JavaScript, TypeScript and Java (with their
         try expectDefinition(found, "Part one", .heading);
         try expectDefinition(found, "Setext", .heading);
     }
-    if (try definitionsIn(memory, &registry, .json, "{ \"name\": \"kit\", \"compilerOptions\": { \"strict\": true } }\n")) |found| {
+    if (try definitionsIn(memory, &registry, .json, "{ \"name\": \"editor\", \"compilerOptions\": { \"strict\": true } }\n")) |found| {
         try expectDefinition(found, "name", .key);
         try expectDefinition(found, "strict", .key);
         for (found) |definition| if (std.mem.eql(u8, definition.name, "strict")) {

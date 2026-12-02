@@ -16,8 +16,8 @@
 //! "A thing" is a named node: tree-sitter's punctuation (`;`, `(`) is skipped over.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const grammars = @import("grammars.zig");
 const definitions = @import("definitions.zig");
 
@@ -169,7 +169,7 @@ pub fn down(root: c.TSNode, text: []const u8, position: usize) ?usize {
 
 /// Every function in the file (from the language's definitions query), in order.
 pub fn functions(memory: std.mem.Allocator, grammar: *const grammars.Grammar, text: []const u8, root: c.TSNode) ![]Range {
-    const zone = kit.profiler.zone(@src());
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     const all = try definitions.collect(memory, grammar, text, root);
     var list: std.ArrayList(Range) = .empty;
@@ -391,7 +391,7 @@ pub const FoldKind = enum {
 /// most one starting on any line (the biggest). They can sit inside each other (a class,
 /// and its methods). Allocated in `memory`.
 pub fn foldsOfKind(memory: std.mem.Allocator, grammar: *const grammars.Grammar, text: []const u8, root: c.TSNode, kind: FoldKind) ![]Range {
-    const zone = kit.profiler.zone(@src());
+    const zone = core.profiler.zone(@src());
     defer zone.end();
     var found: std.ArrayList(Range) = .empty;
     if (kind != .comments) {
@@ -696,7 +696,7 @@ test "C-c C-h folds by kind: functions, types, comments and imports, one fold pe
     const text =
         \\const std = @import("std");
         \\
-        \\const kit = @import("kit");
+        \\const core = @import("core");
         \\/// What it is,
         \\/// over two lines.
         \\const Editor = struct {

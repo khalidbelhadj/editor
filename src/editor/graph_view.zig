@@ -77,7 +77,7 @@
 //!   graph_sample.zig       the made-up graph shown where there's no project to read
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
 const highlightText = @import("syntax_tree.zig").highlightText;
@@ -329,14 +329,14 @@ const readable_zoom = 0.6;
 
 /// Where the canvas is on screen: canvas points to screen points.
 pub const View = struct {
-    area: kit.Rect,
+    area: core.Rect,
     /// Where the canvas's origin is on screen (on a whole point, so at zoom 1 the boxes'
     /// edges are crisp).
     origin_x: f32,
     origin_y: f32,
     zoom: f32,
 
-    pub fn of(graph: *const GraphView, area: kit.Rect) View {
+    pub fn of(graph: *const GraphView, area: core.Rect) View {
         return .{ .area = area, .origin_x = @round(area.x - graph.pan_x * graph.zoom), .origin_y = @round(area.y - graph.pan_y * graph.zoom), .zoom = graph.zoom };
     }
     pub fn x(self: View, canvas_x: f32) f32 {
@@ -348,7 +348,7 @@ pub const View = struct {
     pub fn size(self: View, length: f32) f32 {
         return length * self.zoom;
     }
-    pub fn rect(self: View, canvas_x: f32, canvas_y: f32, width: f32, height: f32) kit.Rect {
+    pub fn rect(self: View, canvas_x: f32, canvas_y: f32, width: f32, height: f32) core.Rect {
         return .{ .x = self.x(canvas_x), .y = self.y(canvas_y), .width = self.size(width), .height = self.size(height) };
     }
 };
@@ -465,7 +465,7 @@ pub const GraphView = struct {
     fits_boxes: bool = false,
     opens_boxes: bool = false,
     /// What was drawn into last frame: + puts things in the middle of it.
-    last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 },
+    last_area: core.Rect = .{ .x = 0, .y = 0, .width = 800, .height = 600 },
     /// Beside a file, showing the functions its calls lead to (see `initLinked`): boxes
     /// come in level with the call they're for, and double-clicking one (or RET) asks
     /// the editor to open it in the file's pane.
@@ -602,7 +602,7 @@ pub const GraphView = struct {
     /// Where a line from outside the graph meets `function_id`'s box, on screen as it was
     /// last drawn: the middle of its header's left edge, kept inside the graph (with
     /// whether it had to be). Null if the box isn't in the graph.
-    pub fn linkPoint(self: *const GraphView, function_id: usize, code_font: *const kit.Font) ?struct { x: f32, y: f32, is_inside: bool } {
+    pub fn linkPoint(self: *const GraphView, function_id: usize, code_font: *const core.Font) ?struct { x: f32, y: f32, is_inside: bool } {
         const node_index = self.node_of_function.get(function_id) orelse return null;
         const node = &self.nodes.items[node_index];
         if (!node.is_visible) return null;
@@ -624,7 +624,7 @@ pub const GraphView = struct {
     /// How big `function_id`'s card is: the one a popover shows (its title, numbered
     /// code, its calls' lines marked), for showing it outside the graph. Makes its box if
     /// there isn't one yet (it isn't shown in the graph).
-    pub fn cardSize(self: *GraphView, function_id: usize, code_font: *const kit.Font, title_font: *const kit.Font) ![2]f32 {
+    pub fn cardSize(self: *GraphView, function_id: usize, code_font: *const core.Font, title_font: *const core.Font) ![2]f32 {
         const node_index = try self.nodeForFunction(function_id);
         try self.addCallsOf(node_index);
         const target = &self.nodes.items[node_index];
@@ -635,7 +635,7 @@ pub const GraphView = struct {
 
     /// Draws `function_id`'s card (see `cardSize`) in `rect`, inside `clip`, scrolled like
     /// a popover opens: a line or two above the function.
-    pub fn drawCard(self: *const GraphView, renderer: *kit.Renderer, function_id: usize, rect: kit.Rect, clip: kit.Rect, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    pub fn drawCard(self: *const GraphView, renderer: *core.Renderer, function_id: usize, rect: core.Rect, clip: core.Rect, code_font: *const core.Font, title_font: *const core.Font) void {
         const node_index = self.node_of_function.get(function_id) orelse return;
         const target = &self.nodes.items[node_index];
         const scroll = @as(f32, @floatFromInt(target.function.first_line -| resting_context_lines)) * code_font.line_height_in_points;
@@ -1091,7 +1091,7 @@ pub const GraphView = struct {
 
     /// A port: follows every call leaving from it, or, if they're all followed already,
     /// folds them away.
-    fn togglePort(self: *GraphView, node_index: usize, port: ?usize, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn togglePort(self: *GraphView, node_index: usize, port: ?usize, code_font: *const core.Font, title_font: *const core.Font) void {
         var all_followed = true;
         for (self.edges.items) |edge| {
             if (edge.from == node_index and self.portOf(edge) == port) all_followed = all_followed and edge.is_followed;
@@ -1103,7 +1103,7 @@ pub const GraphView = struct {
     }
 
     /// Cmd-click on a call: follows it, and glides over to the function called.
-    fn followAndGoTo(self: *GraphView, edge_index: usize, area: kit.Rect, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn followAndGoTo(self: *GraphView, edge_index: usize, area: core.Rect, code_font: *const core.Font, title_font: *const core.Font) void {
         const edge = &self.edges.items[edge_index];
         edge.is_followed = true;
         self.updateVisibility(code_font, title_font);
@@ -1170,8 +1170,8 @@ pub const GraphView = struct {
     /// from it through followed calls. A box that's just come in is placed beside the
     /// call leading to it; one that's no longer reached leaves (its followed calls are
     /// remembered, so following it again brings back what was beyond it).
-    pub fn updateVisibility(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
-        const zone = kit.profiler.zone(@src());
+    pub fn updateVisibility(self: *GraphView, code_font: *const core.Font, title_font: *const core.Font) void {
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         // Boxes already in place: they're what a new box has to fit around. (More boxes
         // can be made along the way, as boxes coming in get their calls.)
@@ -1209,7 +1209,7 @@ pub const GraphView = struct {
 
     /// Puts a box that's just come in beside the line calling it, level with it; if a
     /// box is in the way, it slides down below it (the boxes there never move).
-    fn placeBeside(self: *GraphView, edge: Edge, settled: []const bool, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn placeBeside(self: *GraphView, edge: Edge, settled: []const bool, code_font: *const core.Font, title_font: *const core.Font) void {
         const node = &self.nodes.items[edge.to];
         const caller = &self.nodes.items[edge.from];
         sizeNode(node, code_font, title_font, self.fits_boxes);
@@ -1223,7 +1223,7 @@ pub const GraphView = struct {
             var in_the_way: ?*const Node = null;
             for (self.nodes.items, settled) |*other, is_settled| {
                 if (!is_settled or other == node) continue;
-                const other_with_gap: kit.Rect = .{ .x = other.x - column_gap / 2, .y = other.y - row_gap, .width = other.width + column_gap, .height = other.height + 2 * row_gap };
+                const other_with_gap: core.Rect = .{ .x = other.x - column_gap / 2, .y = other.y - row_gap, .width = other.width + column_gap, .height = other.height + 2 * row_gap };
                 if (overlaps(other_with_gap, .{ .x = node.x, .y = node.y, .width = node.width, .height = node.height })) in_the_way = other;
             }
             const other = in_the_way orelse break;
@@ -1233,7 +1233,7 @@ pub const GraphView = struct {
     }
 
     /// The call whose name is under the mouse in an open box's code, if any.
-    fn callUnderMouse(self: *const GraphView, view: View, code_font: *const kit.Font, node_index: usize, mouse: kit.Mouse) ?usize {
+    fn callUnderMouse(self: *const GraphView, view: View, code_font: *const core.Font, node_index: usize, mouse: core.Mouse) ?usize {
         const node = &self.nodes.items[node_index];
         if (!node.is_open) return null;
         const code = codeArea(node, code_font);
@@ -1264,7 +1264,7 @@ pub const GraphView = struct {
     }
 
     /// The region being dragged out with Shift, on screen, if one is.
-    fn selectionRegion(self: *const GraphView, mouse: kit.Mouse) ?kit.Rect {
+    fn selectionRegion(self: *const GraphView, mouse: core.Mouse) ?core.Rect {
         const press = self.press orelse return null;
         if (press.grabbed != .region or !press.is_drag) return null;
         return .{
@@ -1277,12 +1277,12 @@ pub const GraphView = struct {
 
     // ---- Box sizes ----
 
-    pub fn headerHeight(code_font: *const kit.Font) f32 {
+    pub fn headerHeight(code_font: *const core.Font) f32 {
         return code_font.line_height_in_points + 2 * header_padding;
     }
 
     /// How wide the line numbers are in a box's code.
-    pub fn gutterWidth(node: *const Node, code_font: *const kit.Font) f32 {
+    pub fn gutterWidth(node: *const Node, code_font: *const core.Font) f32 {
         const last_number = node.function.first_line_number + node.lineCount();
         const digits = std.math.log10_int(last_number) + 1;
         return @as(f32, @floatFromInt(digits + line_number_gap_columns)) * code_font.measureLineWidth("0");
@@ -1292,7 +1292,7 @@ pub const GraphView = struct {
     /// A box's size: its header, and when it's open, its code. With `fits` (the
     /// graph-fit-boxes variable), a box not sized by hand shows its whole function, every
     /// line at full width.
-    pub fn sizeNode(node: *Node, code_font: *const kit.Font, title_font: *const kit.Font, fits: bool) void {
+    pub fn sizeNode(node: *Node, code_font: *const core.Font, title_font: *const core.Font, fits: bool) void {
         node.fits = fits and node.custom_width == null and node.custom_line_count == null;
         const header_width = header_text_left + titleWidth(shownFunction(node), code_font, title_font) + side_padding;
         node.width = @max(node_min_width, @ceil(header_width));
@@ -1345,10 +1345,10 @@ pub const GraphView = struct {
     ///   4. what's under the mouse: the popover, the box, or a tray's name;
     ///   5. paints: trays, arrows, boxes, the region being dragged out, the callers'
     ///      ring, then the popover over everything.
-    pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_x: f32, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) kit.Pointer {
-        const zone = kit.profiler.zone(@src());
+    pub fn draw(self: *GraphView, renderer: *core.Renderer, code_font: *const core.Font, title_font: *const core.Font, area: core.Rect, scroll_delta_x: f32, scroll_delta_y: f32, seconds: f32, mouse: core.Mouse) core.Pointer {
+        const zone = core.profiler.zone(@src());
         defer zone.end();
-        const section = kit.profiler.section("graph");
+        const section = core.profiler.section("graph");
         defer section.end();
         const line_height = code_font.line_height_in_points;
 
@@ -1390,8 +1390,8 @@ pub const GraphView = struct {
         self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_x, scroll_delta_y, mouse);
         if (!self.is_laid_out) return .arrow; // a box opened or closed: drawn next frame
         if (self.pan_goal) |goal| {
-            self.pan_x = kit.glideTowards(self.pan_x, goal[0], glide_speed, seconds);
-            self.pan_y = kit.glideTowards(self.pan_y, goal[1], glide_speed, seconds);
+            self.pan_x = core.glideTowards(self.pan_x, goal[0], glide_speed, seconds);
+            self.pan_y = core.glideTowards(self.pan_y, goal[1], glide_speed, seconds);
             if (self.pan_x == goal[0] and self.pan_y == goal[1]) self.pan_goal = null;
         }
         self.glideZoom(area, seconds);
@@ -1466,7 +1466,7 @@ pub const GraphView = struct {
     ///   - a whole file: its boxes laid out together, the view gliding to them;
     ///   - boxes for calls (call links): moved down clear of the others, staying as near
     ///     their call as they can.
-    fn placeWhatWasWaiting(self: *GraphView, area: kit.Rect, code_font: *const kit.Font) void {
+    fn placeWhatWasWaiting(self: *GraphView, area: core.Rect, code_font: *const core.Font) void {
         const line_height = code_font.line_height_in_points;
         if (self.pending_placement) |node_index| {
             self.pending_placement = null;
@@ -1477,7 +1477,7 @@ pub const GraphView = struct {
                 // method (its top sits above the box).
                 const above: f32 = if (node.container) |container| tray_padding + self.trayTopHeight(code_font, container) else 0;
                 const around: f32 = if (node.container != null) tray_padding else 0;
-                const footprint: kit.Rect = .{ .x = node.x - around, .y = node.y - above, .width = node.width + 2 * around, .height = node.height + above + around };
+                const footprint: core.Rect = .{ .x = node.x - around, .y = node.y - above, .width = node.width + 2 * around, .height = node.height + above + around };
                 self.updateTrays(code_font);
                 node.y = @round(self.firstClearY(footprint, node.container) + above);
             }
@@ -1513,7 +1513,7 @@ pub const GraphView = struct {
     /// The arrows from calls to the boxes they call, under the boxes. Those of the
     /// hovered box go last, lit, on top of the others. Calls between methods in one tray
     /// are quieter (a big struct has many), unless one of the two is selected.
-    fn drawArrows(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, hovered: ?usize) void {
+    fn drawArrows(self: *const GraphView, renderer: *core.Renderer, view: View, code_font: *const core.Font, hovered: ?usize) void {
         for (0..2) |pass| {
             for (self.edges.items) |edge| {
                 if (!self.edgeIsShown(edge)) continue;
@@ -1542,7 +1542,7 @@ pub const GraphView = struct {
     /// Opens a popover once the mouse has rested on a port or a closed box for a moment;
     /// keeps it open while the mouse is on it (or on what opened it, or crossing the gap
     /// between); closes it a moment after the mouse leaves. None while dragging.
-    fn updatePopover(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, mouse: kit.Mouse, seconds: f32) void {
+    fn updatePopover(self: *GraphView, view: View, code_font: *const core.Font, title_font: *const core.Font, mouse: core.Mouse, seconds: f32) void {
         if (self.press != null or self.caller_ring != null) {
             self.popover_pending = null;
             return;
@@ -1579,7 +1579,7 @@ pub const GraphView = struct {
     }
 
     /// What the mouse is on that has a popover: a port, or a closed box.
-    fn popoverAnchorAt(self: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?PopoverAnchor {
+    fn popoverAnchorAt(self: *const GraphView, view: View, code_font: *const core.Font, mouse: core.Mouse) ?PopoverAnchor {
         if (self.portAt(view, code_font, mouse)) |port| return .{ .node = port.node, .kind = .{ .port = port.line } };
         const index = self.nodeAt(view, mouse) orelse return null;
         if (self.nodes.items[index].is_open or self.cornerAt(view, mouse) != null) return null;
@@ -1601,7 +1601,7 @@ pub const GraphView = struct {
     /// Where the popover goes on screen: for a port, just right of the box, level with the
     /// port (or left of it when there's no room); for a closed box, under it. It's drawn
     /// at full size, whatever the zoom, so it can be read when zoomed out.
-    fn popoverRect(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, popover: Popover) kit.Rect {
+    fn popoverRect(self: *const GraphView, view: View, code_font: *const core.Font, title_font: *const core.Font, popover: Popover) core.Rect {
         const node = &self.nodes.items[popover.anchor.node];
         const target = &self.nodes.items[popover.shows];
         const code_width = codeWidthOf(target, code_font);
@@ -1638,7 +1638,7 @@ pub const GraphView = struct {
     }
 
     /// How far a popover's code can scroll sideways: the widest line, less the room for it.
-    fn popoverMaxScrollX(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font) f32 {
+    fn popoverMaxScrollX(self: *const GraphView, view: View, code_font: *const core.Font, title_font: *const core.Font) f32 {
         const popover = self.popover orelse return 0;
         const target = &self.nodes.items[popover.shows];
         const rect = self.popoverRect(view, code_font, title_font, popover);
@@ -1654,19 +1654,19 @@ pub const GraphView = struct {
     }
 
     /// Whether the mouse is on the open popover, or in the gap between it and its box.
-    fn isOverPopover(self: *const GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, mouse: kit.Mouse) bool {
+    fn isOverPopover(self: *const GraphView, view: View, code_font: *const core.Font, title_font: *const core.Font, mouse: core.Mouse) bool {
         const popover = self.popover orelse return false;
         const rect = self.popoverRect(view, code_font, title_font, popover);
         // The gap is beside it for a port's popover, above and below it for a closed box's.
         const reach = popover_gap + port_reach;
-        const with_gap: kit.Rect = switch (popover.anchor.kind) {
+        const with_gap: core.Rect = switch (popover.anchor.kind) {
             .port => .{ .x = rect.x - reach, .y = rect.y, .width = rect.width + 2 * reach, .height = rect.height },
             .closed_box => .{ .x = rect.x, .y = rect.y - reach, .width = rect.width, .height = rect.height + 2 * reach },
         };
         return mouse.isOver(with_gap);
     }
 
-    fn clampPopoverScroll(self: *const GraphView, scroll: f32, code_font: *const kit.Font) f32 {
+    fn clampPopoverScroll(self: *const GraphView, scroll: f32, code_font: *const core.Font) f32 {
         const popover = self.popover orelse return 0;
         const target = &self.nodes.items[popover.shows];
         const line_height = code_font.line_height_in_points;
@@ -1676,7 +1676,7 @@ pub const GraphView = struct {
 
     /// A click on a port popover's header makes it real: follows the port's calls. (The
     /// closed box's popover has no header: its box's own opens it.) The popover closes.
-    fn clickPopoverHeader(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn clickPopoverHeader(self: *GraphView, code_font: *const core.Font, title_font: *const core.Font) void {
         const popover = self.popover orelse return;
         self.popover = null;
         switch (popover.anchor.kind) {
@@ -1695,7 +1695,7 @@ pub const GraphView = struct {
 
     /// The popover: the header ("Type.name" and the file), then the code, the function in
     /// colour and the lines around it greyed out, scrolled by the wheel.
-    fn drawPopover(self: *GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn drawPopover(self: *GraphView, renderer: *core.Renderer, view: View, code_font: *const core.Font, title_font: *const core.Font) void {
         const popover = self.popover orelse return;
         const rect = self.popoverRect(view, code_font, title_font, popover);
         const text_area = self.drawCodePanel(renderer, view, code_font, title_font, rect, popover.shows, popover.anchor.hasHeader(), popover.scroll, popover.scroll_x, null);
@@ -1707,8 +1707,8 @@ pub const GraphView = struct {
     /// ring's preview of a caller): with its title on top if `has_header`, scrolled
     /// `scroll` down and `scroll_x` across, its calls' lines marked, and `marked_line`
     /// brighter. Returns where the code's text is (for a scrollbar).
-    pub fn drawCodePanel(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, rect: kit.Rect, node_index: usize, has_header: bool, scroll: f32, scroll_x: f32, marked_line: ?usize) kit.Rect {
-        const zone = kit.profiler.zone(@src());
+    pub fn drawCodePanel(self: *const GraphView, renderer: *core.Renderer, view: View, code_font: *const core.Font, title_font: *const core.Font, rect: core.Rect, node_index: usize, has_header: bool, scroll: f32, scroll_x: f32, marked_line: ?usize) core.Rect {
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         const target = &self.nodes.items[node_index];
         renderer.setClip(view.area);
@@ -1724,7 +1724,7 @@ pub const GraphView = struct {
         }
 
         const line_height = code_font.line_height_in_points;
-        const code: kit.Rect = .{ .x = rect.x + 1, .y = rect.y + header_height + header_padding, .width = rect.width - 2, .height = rect.height - header_height - 2 * header_padding };
+        const code: core.Rect = .{ .x = rect.x + 1, .y = rect.y + header_height + header_padding, .width = rect.width - 2, .height = rect.height - header_height - 2 * header_padding };
         renderer.setClip(intersect(code, view.area));
         defer renderer.setClip(view.area);
         const gutter = gutterWidth(target, code_font);
@@ -1746,7 +1746,7 @@ pub const GraphView = struct {
             renderer.drawText(code_font, number, number_right - code_font.measureLineWidth(number), y, theme.line_number);
         }
         const text_left = rect.x + side_padding + gutter;
-        const text_area: kit.Rect = .{ .x = text_left, .y = code.y, .width = code.x + code.width - text_left, .height = code.height };
+        const text_area: core.Rect = .{ .x = text_left, .y = code.y, .width = code.x + code.width - text_left, .height = code.height };
         renderer.setClip(intersect(text_area, view.area));
         for (first_line..last_line) |line| {
             const y = code.y + @as(f32, @floatFromInt(line)) * line_height - scroll;
@@ -1782,7 +1782,7 @@ pub const GraphView = struct {
     }
 
     /// The box under the mouse, if any (the topmost: the last drawn).
-    fn nodeAt(self: *const GraphView, view: View, mouse: kit.Mouse) ?usize {
+    fn nodeAt(self: *const GraphView, view: View, mouse: core.Mouse) ?usize {
         if (!mouse.isOver(view.area)) return null;
         var found: ?usize = null;
         for (self.nodes.items, 0..) |node, index| {
@@ -1792,7 +1792,7 @@ pub const GraphView = struct {
     }
 
     /// Where an open box's code is, in canvas points.
-    fn codeArea(node: *const Node, code_font: *const kit.Font) kit.Rect {
+    fn codeArea(node: *const Node, code_font: *const core.Font) core.Rect {
         return .{
             .x = node.x,
             .y = node.y + headerHeight(code_font) + header_padding,
@@ -1803,14 +1803,14 @@ pub const GraphView = struct {
 
     /// Where an open box's code text is (right of its line numbers), in canvas points: it
     /// scrolls sideways under this.
-    fn codeTextArea(node: *const Node, code_font: *const kit.Font) kit.Rect {
+    fn codeTextArea(node: *const Node, code_font: *const core.Font) core.Rect {
         const code = codeArea(node, code_font);
         const left = node.x + side_padding + gutterWidth(node, code_font);
         return .{ .x = left, .y = code.y, .width = node.x + node.width - 1 - left, .height = code.height };
     }
 
     /// How far a box's code can scroll sideways.
-    fn maxScrollX(node: *const Node, code_font: *const kit.Font) f32 {
+    fn maxScrollX(node: *const Node, code_font: *const core.Font) f32 {
         return @max(0, node.code_width + side_padding - codeTextArea(node, code_font).width);
     }
 
@@ -1823,7 +1823,7 @@ pub const GraphView = struct {
     ///
     /// Who gets the mouse, first come first served: the callers' ring while it's out, then
     /// the popover, then the wheel and pinch, a press, and a press being dragged.
-    fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) void {
+    fn handleMouse(self: *GraphView, view: View, code_font: *const core.Font, title_font: *const core.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: core.Mouse) void {
         // While the ring's out, it has the mouse to itself.
         if (self.caller_ring != null) return self.dragCallerRing(view, code_font, title_font, mouse);
         if (self.handlePopoverMouse(view, code_font, title_font, scroll_delta_x, scroll_delta_y, mouse)) return;
@@ -1844,7 +1844,7 @@ pub const GraphView = struct {
     /// The popover gets the mouse first: the wheel scrolls it, and a click on its header
     /// makes it real (anywhere else on it, a click does nothing). Returns whether the
     /// mouse was the popover's (nothing under it gets the mouse then).
-    fn handlePopoverMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) bool {
+    fn handlePopoverMouse(self: *GraphView, view: View, code_font: *const core.Font, title_font: *const core.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: core.Mouse) bool {
         const popover = if (self.popover) |*open| open else return false;
         if (self.press != null or !self.isOverPopover(view, code_font, title_font, mouse)) return false;
         const rect = self.popoverRect(view, code_font, title_font, popover.*);
@@ -1865,7 +1865,7 @@ pub const GraphView = struct {
     /// The wheel scrolls a box's code once the box is clicked (selected); anywhere else,
     /// even over another box, it pans, or with Cmd, zooms. A pinch zooms around the
     /// mouse, by as much as the fingers moved.
-    fn scrollOrZoom(self: *GraphView, view: View, code_font: *const kit.Font, hovered: ?usize, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) void {
+    fn scrollOrZoom(self: *GraphView, view: View, code_font: *const core.Font, hovered: ?usize, scroll_delta_x: f32, scroll_delta_y: f32, mouse: core.Mouse) void {
         const line_height = code_font.line_height_in_points;
         if (scroll_delta_y != 0 or scroll_delta_x != 0) {
             self.pan_goal = null;
@@ -1898,7 +1898,7 @@ pub const GraphView = struct {
     /// comes out), a port (opens or closes its calls), Cmd on a call (follows it), and
     /// on empty canvas, a tray's fields toggle or a tray's top (a drag moves the tray).
     /// Returns whether the press was taken.
-    fn pressOnSomething(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, hovered: ?usize, mouse: kit.Mouse) bool {
+    fn pressOnSomething(self: *GraphView, view: View, code_font: *const core.Font, title_font: *const core.Font, hovered: ?usize, mouse: core.Mouse) bool {
         self.pan_goal = null;
         self.zoom_goal = null;
         self.popover = null;
@@ -1951,7 +1951,7 @@ pub const GraphView = struct {
 
     /// A press being dragged, `moved_x` and `moved_y` (screen points) from where it
     /// started: pans the canvas, moves the selection or a tray, or resizes a box.
-    fn dragPress(self: *GraphView, press: Press, moved_x: f32, moved_y: f32, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn dragPress(self: *GraphView, press: Press, moved_x: f32, moved_y: f32, code_font: *const core.Font, title_font: *const core.Font) void {
         switch (press.grabbed) {
             .canvas => |start| {
                 self.pan_x = start.pan_x - moved_x / self.zoom;
@@ -2006,7 +2006,7 @@ pub const GraphView = struct {
     /// A press: on a box, it selects the box (Shift adds it to the selection, or takes it
     /// out), ready to move the selection; on empty canvas, it grabs the canvas, or with
     /// Shift, starts a region.
-    fn startPress(self: *GraphView, view: View, code_font: *const kit.Font, hovered: ?usize, mouse: kit.Mouse) void {
+    fn startPress(self: *GraphView, view: View, code_font: *const core.Font, hovered: ?usize, mouse: core.Mouse) void {
         self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .canvas = .{ .pan_x = self.pan_x, .pan_y = self.pan_y } } };
         const index = hovered orelse {
             // Empty canvas: a drag draws a region to select (Shift adds to the selection),
@@ -2034,7 +2034,7 @@ pub const GraphView = struct {
     /// The button's up: a click on a chevron opens or closes that box, and a click
     /// elsewhere on a box selects just it; a region selects the boxes it touches; a
     /// click on empty canvas clears the selection.
-    fn endPress(self: *GraphView, view: View, mouse: kit.Mouse) void {
+    fn endPress(self: *GraphView, view: View, mouse: core.Mouse) void {
         const press = self.press orelse return;
         switch (press.grabbed) {
             .node => |grabbed| if (!press.is_drag and !mouse.shift_held and !grabbed.on_chevron) {
@@ -2081,14 +2081,14 @@ pub const GraphView = struct {
     ///           └──────────────────┘              │     ...                         │
     ///                                             │ }                               │
     ///                                             └─────────────────────────────────┘
-    fn toggleFullSize(self: *GraphView, index: usize, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn toggleFullSize(self: *GraphView, index: usize, code_font: *const core.Font, title_font: *const core.Font) void {
         const node = &self.nodes.items[index];
         self.setFullSize(index, node.custom_width == null and node.custom_line_count == null or !node.is_open, code_font, title_font);
     }
 
     /// e: the selected boxes grow to show their whole functions, or (when they all do
     /// already) go back to the usual size. Returns false with nothing selected.
-    pub fn fitSelection(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) bool {
+    pub fn fitSelection(self: *GraphView, code_font: *const core.Font, title_font: *const core.Font) bool {
         var any_selected = false;
         var all_full = true;
         for (self.nodes.items) |node| {
@@ -2105,7 +2105,7 @@ pub const GraphView = struct {
     }
 
     /// A box at its whole function's size (opening it), or back to the usual size.
-    fn setFullSize(self: *GraphView, index: usize, full: bool, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    fn setFullSize(self: *GraphView, index: usize, full: bool, code_font: *const core.Font, title_font: *const core.Font) void {
         const node = &self.nodes.items[index];
         const line_height = code_font.line_height_in_points;
         if (full) {
@@ -2129,7 +2129,7 @@ pub const GraphView = struct {
     }
 
     /// The box whose bottom-right corner is under the mouse, if any (the topmost).
-    fn cornerAt(self: *const GraphView, view: View, mouse: kit.Mouse) ?usize {
+    fn cornerAt(self: *const GraphView, view: View, mouse: core.Mouse) ?usize {
         if (!mouse.isOver(view.area)) return null;
         var found: ?usize = null;
         for (self.nodes.items, 0..) |node, index| {
@@ -2143,7 +2143,7 @@ pub const GraphView = struct {
 
     /// The pointer for where the mouse is: a resize arrow over a box's corner (or while
     /// resizing one).
-    fn pointerFor(self: *const GraphView, view: View, mouse: kit.Mouse) kit.Pointer {
+    fn pointerFor(self: *const GraphView, view: View, mouse: core.Mouse) core.Pointer {
         if (self.press) |press| if (press.grabbed == .corner) return .resize_diagonal;
         if (self.press == null and self.cornerAt(view, mouse) != null) return .resize_diagonal;
         return .arrow;
@@ -2166,11 +2166,11 @@ pub const GraphView = struct {
     /// Each frame: moves the zoom part of the way to where the wheel took it, fast at
     /// first then slowing, with the point that was under the mouse staying put. It glides
     /// in proportion (0.5 to 1 feels like 1 to 2), so it glides the zoom's logarithm.
-    fn glideZoom(self: *GraphView, area: kit.Rect, seconds: f32) void {
+    fn glideZoom(self: *GraphView, area: core.Rect, seconds: f32) void {
         if (self.zoom_goal == null) return;
         const goal = &self.zoom_goal.?;
         // Landing within 0.05% of it: closer than anyone could see the last step.
-        const log_zoom = kit.glideTowardsWithin(@log(self.zoom), @log(goal.zoom), zoom_glide_speed, seconds, 0.0005);
+        const log_zoom = core.glideTowardsWithin(@log(self.zoom), @log(goal.zoom), zoom_glide_speed, seconds, 0.0005);
         const arrived = log_zoom == @log(goal.zoom);
         self.zoom = if (arrived) goal.zoom else @exp(log_zoom);
         self.pan_x = goal.canvas_x - (goal.screen_x - area.x) / self.zoom;
@@ -2191,7 +2191,7 @@ pub const GraphView = struct {
 
     /// Where an arrow leaves its box, in canvas points: the calling line's right end, when
     /// the box is open (kept within the code that's in view), or the header's.
-    pub fn arrowStart(self: *const GraphView, edge: Edge, code_font: *const kit.Font) struct { f32, f32 } {
+    pub fn arrowStart(self: *const GraphView, edge: Edge, code_font: *const core.Font) struct { f32, f32 } {
         const node = &self.nodes.items[edge.from];
         const line_height = code_font.line_height_in_points;
         const x = node.x + node.width;
@@ -2203,8 +2203,8 @@ pub const GraphView = struct {
         return .{ x, std.math.clamp(line_middle, code.y + line_height / 2, code.y + code.height - line_height / 2) };
     }
 
-    fn drawNode(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, node: *Node, index: usize, hovered: ?usize, looks_selected: bool, mouse: kit.Mouse) void {
-        const zone = kit.profiler.zone(@src());
+    fn drawNode(self: *const GraphView, renderer: *core.Renderer, view: View, code_font: *const core.Font, title_font: *const core.Font, node: *Node, index: usize, hovered: ?usize, looks_selected: bool, mouse: core.Mouse) void {
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         const area = view.area;
         const box = view.rect(node.x, node.y, node.width, node.height);
@@ -2230,9 +2230,9 @@ pub const GraphView = struct {
             .fill_color = if (is_pressed) theme.selection_background else theme.hover_background,
             .corner_radii = @splat(view.size(chevron_button_radius)),
         });
-        const icon_size = kit.IconSize.small.points();
+        const icon_size = core.IconSize.small.points();
         const icon_inset = (chevron_button_size - icon_size) / 2;
-        kit.drawIconInPoints(renderer, if (node.is_open) .chevron_down else .chevron_right, view.x(button.x + icon_inset), view.y(button.y + icon_inset), view.size(icon_size), if (on_button) theme.text else theme.title_text);
+        core.drawIconInPoints(renderer, if (node.is_open) .chevron_down else .chevron_right, view.x(button.x + icon_inset), view.y(button.y + icon_inset), view.size(icon_size), if (on_button) theme.text else theme.title_text);
         drawFunctionTitle(renderer, view, code_font, title_font, shownFunction(node), node.x + header_text_left, node.x + node.width - side_padding, node.y);
         if (!node.is_open) return;
 
@@ -2290,7 +2290,7 @@ pub const GraphView = struct {
 
     /// The ports on a box's right edge: one per line making calls (or one on the header,
     /// when it's closed). Filled once its calls are followed, hollow until then.
-    fn drawPorts(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, node_index: usize, hovered: ?usize) void {
+    fn drawPorts(self: *const GraphView, renderer: *core.Renderer, view: View, code_font: *const core.Font, node_index: usize, hovered: ?usize) void {
         // The left port, when something calls it: filled while its ball is out.
         if ((self.nodes.items[node_index].caller_count orelse 0) > 0) {
             const x, const y = self.leftPort(node_index, code_font);
@@ -2324,11 +2324,11 @@ pub const GraphView = struct {
 
     /// How far down `rect` has to go (its new top) to be clear of every tray and every
     /// box outside a tray, other than `own_container`'s tray.
-    pub fn firstClearY(self: *const GraphView, start: kit.Rect, own_container: ?usize) f32 {
+    pub fn firstClearY(self: *const GraphView, start: core.Rect, own_container: ?usize) f32 {
         var rect = start;
         var tries: usize = 0;
         while (tries < self.nodes.items.len + self.trays.items.len + 1) : (tries += 1) {
-            const with_gap: kit.Rect = .{ .x = rect.x - column_gap / 2, .y = rect.y - row_gap, .width = rect.width + column_gap, .height = rect.height + 2 * row_gap };
+            const with_gap: core.Rect = .{ .x = rect.x - column_gap / 2, .y = rect.y - row_gap, .width = rect.width + column_gap, .height = rect.height + 2 * row_gap };
             var lowest_bottom: ?f32 = null;
             for (self.trays.items) |tray| {
                 if (own_container != null and tray.container == own_container.?) continue;
@@ -2352,7 +2352,7 @@ pub const GraphView = struct {
             var in_the_way: ?*const Node = null;
             for (self.nodes.items, 0..) |*other, other_index| {
                 if (!other.is_visible or other_index == node_index) continue;
-                const other_with_gap: kit.Rect = .{ .x = other.x - column_gap / 2, .y = other.y - row_gap, .width = other.width + column_gap, .height = other.height + 2 * row_gap };
+                const other_with_gap: core.Rect = .{ .x = other.x - column_gap / 2, .y = other.y - row_gap, .width = other.width + column_gap, .height = other.height + 2 * row_gap };
                 if (overlaps(other_with_gap, .{ .x = node.x, .y = node.y, .width = node.width, .height = node.height })) in_the_way = other;
             }
             const other = in_the_way orelse break;
@@ -2373,7 +2373,7 @@ pub const GraphView = struct {
     }
 
     /// The port under the mouse, if any: which box, and which line (null: the header).
-    fn portAt(self: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?struct { node: usize, line: ?usize } {
+    fn portAt(self: *const GraphView, view: View, code_font: *const core.Font, mouse: core.Mouse) ?struct { node: usize, line: ?usize } {
         for (self.edges.items, 0..) |edge, index| {
             if (!self.nodes.items[edge.from].is_visible or !self.isFirstOfPort(index)) continue;
             const x, const y = self.arrowStart(edge, code_font);
@@ -2403,7 +2403,7 @@ fn shownFunction(node: *const Node) Function {
     return function;
 }
 
-fn titleWidth(function: Function, code_font: *const kit.Font, title_font: *const kit.Font) f32 {
+fn titleWidth(function: Function, code_font: *const core.Font, title_font: *const core.Font) f32 {
     const type_width = if (function.type_name) |type_name| code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".") else 0;
     return type_width + code_font.measureLineWidth(function.name) + title_gap_columns * code_font.measureLineWidth(" ") + title_font.measureLineWidth(function.file);
 }
@@ -2412,11 +2412,11 @@ fn titleWidth(function: Function, code_font: *const kit.Font, title_font: *const
 /// between `left` and `right` (canvas points; `top` is the header's top). When there
 /// isn't room, the file gives way first (cut short, then gone), then the type, then the
 /// name is cut short: they never overlap.
-fn drawFunctionTitle(renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, function: Function, left: f32, right: f32, top: f32) void {
+fn drawFunctionTitle(renderer: *core.Renderer, view: View, code_font: *const core.Font, title_font: *const core.Font, function: Function, left: f32, right: f32, top: f32) void {
     const space = code_font.measureLineWidth(" ");
     const name_width = code_font.measureLineWidth(function.name);
     const type_width = if (function.type_name) |type_name| code_font.measureLineWidth(type_name) + code_font.measureLineWidth(".") else 0;
-    var items = [_]kit.layout.Item{
+    var items = [_]core.layout.Item{
         // "Type.name": shrinks last, to about four characters.
         .{ .size = type_width + name_width, .minimum = @min(name_width, 4 * space), .shrink_order = 1 },
         // The gap between: never less, and it takes any spare room.
@@ -2424,7 +2424,7 @@ fn drawFunctionTitle(renderer: *kit.Renderer, view: View, code_font: *const kit.
         // The file: shrinks first, all the way.
         .{ .size = title_font.measureLineWidth(function.file), .shrink_order = 2 },
     };
-    kit.layout.line(&items, right - left, 0);
+    core.layout.line(&items, right - left, 0);
 
     const zoom = view.zoom;
     const text_y = view.y(top + header_padding);
@@ -2441,14 +2441,14 @@ fn drawFunctionTitle(renderer: *kit.Renderer, view: View, code_font: *const kit.
         renderer.drawTextScaled(code_font, function.name, view.x(x), text_y, zoom, theme.syntax_function_name);
     } else {
         // No room for the type: the name alone, cut short if it must be.
-        const name = kit.fitText(&buffer, function.name, code_font, items[0].length, .end);
+        const name = core.fitText(&buffer, function.name, code_font, items[0].length, .end);
         renderer.drawTextScaled(code_font, name, view.x(x), text_y, zoom, theme.syntax_function_name);
     }
     // The file, right-aligned in its room; left out when there's hardly any.
     const file_item = items[2];
     if (file_item.length < 3 * space) return;
     var file_buffer: [256]u8 = undefined;
-    const file = kit.fitText(&file_buffer, function.file, title_font, file_item.length + 0.5, .end);
+    const file = core.fitText(&file_buffer, function.file, title_font, file_item.length + 0.5, .end);
     const file_x = left + file_item.start + file_item.length - title_font.measureLineWidth(file);
     const file_y = top + header_padding + (code_font.line_height_in_points - title_font.line_height_in_points) / 2;
     renderer.drawTextScaled(title_font, file, view.x(file_x), view.y(file_y), zoom, theme.title_text);
@@ -2456,7 +2456,7 @@ fn drawFunctionTitle(renderer: *kit.Renderer, view: View, code_font: *const kit.
 
 /// The chevron button at the start of a box's header (in canvas points): a square
 /// round the icon, which opens and closes the box.
-fn chevronButton(node: *const Node, code_font: *const kit.Font) kit.Rect {
+fn chevronButton(node: *const Node, code_font: *const core.Font) core.Rect {
     return .{
         .x = node.x + chevron_button_inset,
         .y = node.y + (GraphView.headerHeight(code_font) - chevron_button_size) / 2,
@@ -2465,19 +2465,19 @@ fn chevronButton(node: *const Node, code_font: *const kit.Font) kit.Rect {
     };
 }
 
-fn isOnChevron(view: View, code_font: *const kit.Font, node: *const Node, mouse: kit.Mouse) bool {
+fn isOnChevron(view: View, code_font: *const core.Font, node: *const Node, mouse: core.Mouse) bool {
     const button = chevronButton(node, code_font);
     return mouse.isOver(view.rect(button.x, button.y, button.width, button.height));
 }
 
 /// The widest line of a box's code, in points (at zoom 1).
-pub fn codeWidthOf(node: *const Node, code_font: *const kit.Font) f32 {
+pub fn codeWidthOf(node: *const Node, code_font: *const core.Font) f32 {
     var width: f32 = 0;
     for (node.lines.items) |line| width = @max(width, code_font.measureLineWidth(line));
     return width;
 }
 
-fn drawGrip(renderer: *kit.Renderer, corner_x: f32, corner_y: f32) void {
+fn drawGrip(renderer: *core.Renderer, corner_x: f32, corner_y: f32) void {
     const inset = 3;
     const x = corner_x - inset;
     const y = corner_y - inset;
@@ -2486,7 +2486,7 @@ fn drawGrip(renderer: *kit.Renderer, corner_x: f32, corner_y: f32) void {
 }
 
 /// One line of code, syntax-coloured, at a zoom.
-fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, zoom: f32) void {
+fn drawCodeLine(renderer: *core.Renderer, font: *const core.Font, kinds: ?[]const syntax.TokenKind, text: []const u8, x: f32, y: f32, zoom: f32) void {
     const colours = kinds orelse return renderer.drawTextScaled(font, text, x, y, zoom, theme.text);
     // One piece of text per run of bytes with the same colour.
     var run_start: usize = 0;
@@ -2501,10 +2501,10 @@ fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const 
 
 /// Code in its syntax colours, cut short with "..." if it's wider than `room` (canvas
 /// points; `x` is on screen).
-pub fn drawFittedCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, x: f32, y: f32, zoom: f32, room: f32) void {
+pub fn drawFittedCode(renderer: *core.Renderer, font: *const core.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, x: f32, y: f32, zoom: f32, room: f32) void {
     if (room <= 0) return;
     var buffer: [256]u8 = undefined;
-    const fitted = kit.fitText(&buffer, text, font, room, .end);
+    const fitted = core.fitText(&buffer, text, font, room, .end);
     if (fitted.len == text.len) return drawCodeLine(renderer, font, kinds, text, x, y, zoom);
     // Cut short: what's kept in its colours, then the dots.
     const ellipsis = "...";
@@ -2536,7 +2536,7 @@ fn indentationOf(line: []const u8) usize {
 
 /// An empty graph's hint, in the middle of the view: how to add something, with the key
 /// `add` is really bound to in the graph's keymap (so it stays right if the key changes).
-fn drawEmptyState(renderer: *kit.Renderer, font: *const kit.Font, area: kit.Rect) void {
+fn drawEmptyState(renderer: *core.Renderer, font: *const core.Font, area: core.Rect) void {
     var key_buffer: [32]u8 = undefined;
     var key_writer: std.Io.Writer = .fixed(&key_buffer);
     const add_keys = command.findBinding(&.{&keymap}, &commands.add);
@@ -2553,12 +2553,12 @@ fn drawEmptyState(renderer: *kit.Renderer, font: *const kit.Font, area: kit.Rect
 }
 
 /// Whether two rects share any area (touching edges don't count).
-pub fn overlaps(a: kit.Rect, b: kit.Rect) bool {
+pub fn overlaps(a: core.Rect, b: core.Rect) bool {
     return a.x < b.x + b.width and b.x < a.x + a.width and a.y < b.y + b.height and b.y < a.y + a.height;
 }
 
 /// The part two rects share (zero wide or tall if they don't overlap).
-pub fn intersect(a: kit.Rect, b: kit.Rect) kit.Rect {
+pub fn intersect(a: core.Rect, b: core.Rect) core.Rect {
     const left = @max(a.x, b.x);
     const top = @max(a.y, b.y);
     const right = @min(a.x + a.width, b.x + b.width);
@@ -2569,7 +2569,7 @@ pub fn intersect(a: kit.Rect, b: kit.Rect) kit.Rect {
 /// An arrow from (start_x, start_y) to the left end of a box's header, through its
 /// waypoints (all in canvas points): smooth S-curves between columns (each leaving and
 /// arriving level), level lines across the columns it skips, and an arrowhead at the end.
-fn drawArrow(renderer: *kit.Renderer, view: View, start_x: f32, start_y: f32, to: Node, waypoints: []const Waypoint, code_font: *const kit.Font, color: kit.Color) void {
+fn drawArrow(renderer: *core.Renderer, view: View, start_x: f32, start_y: f32, to: Node, waypoints: []const Waypoint, code_font: *const core.Font, color: core.Color) void {
     var x = view.x(start_x);
     var y = view.y(start_y);
     for (waypoints) |waypoint| {
@@ -2590,7 +2590,7 @@ fn drawArrow(renderer: *kit.Renderer, view: View, start_x: f32, start_y: f32, to
 
 /// An arrow's S-curve from one point to another (in screen points): see
 /// `draw_helpers.drawCurveOfThickness`.
-fn drawCurve(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: kit.Color) void {
+fn drawCurve(renderer: *core.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: core.Color) void {
     drawCurveOfThickness(renderer, start_x, start_y, end_x, end_y, edge_thickness, color);
 }
 

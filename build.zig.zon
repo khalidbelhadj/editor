@@ -1,7 +1,7 @@
 .{
-    .name = .kit,
+    .name = .editor,
     .version = "0.0.1",
     .minimum_zig_version = "0.16.0",
     .paths = .{""},
-    .fingerprint = 0x58949818ebd82cec,
+    .fingerprint = 0xccf1f1ba6880d4b6,
 }

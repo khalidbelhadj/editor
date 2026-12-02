@@ -7,8 +7,8 @@
 //! case-sensitive ("foo" finds "Foo", "Foo" doesn't find "foo").
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 
 /// Where a pattern matched in a text: byte offsets, end exclusive.
 pub const Match = struct { start: usize, end: usize };

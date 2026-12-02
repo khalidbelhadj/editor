@@ -13,7 +13,7 @@
 //! a diff, ...) are shared: two panes showing one move together.
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const editor_module = @import("editor.zig");
 const OpenBuffer = editor_module.OpenBuffer;
 const TextView = @import("text_view.zig").TextView;
@@ -36,7 +36,7 @@ pub const Pane = struct {
     /// This pane's minimap's mouse state.
     minimap: minimap.Minimap = .{},
 
-    pub fn create(allocator: std.mem.Allocator, shows: *OpenBuffer, font: *const kit.Font) !*Pane {
+    pub fn create(allocator: std.mem.Allocator, shows: *OpenBuffer, font: *const core.Font) !*Pane {
         const self = try allocator.create(Pane);
         errdefer allocator.destroy(self);
         self.* = .{ .allocator = allocator, .shows = shows };
@@ -51,7 +51,7 @@ pub const Pane = struct {
 
     /// Shows `buffer` here. A file gets this pane's own view of it, starting where the
     /// file was last left (by this pane or another).
-    pub fn show(self: *Pane, buffer: *OpenBuffer, font: *const kit.Font) !void {
+    pub fn show(self: *Pane, buffer: *OpenBuffer, font: *const core.Font) !void {
         if (self.text_view != null and self.shows == buffer) return;
         if (self.text_view) |*view| view.deinit();
         self.text_view = null;
@@ -118,18 +118,18 @@ pub fn panesInOrder(node: *const Layout, list: *std.ArrayList(*Pane), allocator:
 
 /// A pane and the rectangle it fills on screen, worked out by `place`. Made fresh each
 /// frame, for drawing the panes and sending the mouse to the right one.
-pub const Placed = struct { pane: *Pane, rect: kit.Rect };
+pub const Placed = struct { pane: *Pane, rect: core.Rect };
 
 /// The line between a split's two halves, which can be dragged to resize them.
 pub const Divider = struct {
-    rect: kit.Rect,
+    rect: core.Rect,
     /// The split it divides, and the space that split has.
     split_node: *Layout,
-    area: kit.Rect,
+    area: core.Rect,
 
     /// Where the mouse can grab it: a few points either side of the line, since it's
     /// only a point wide.
-    pub fn grabRect(self: Divider) kit.Rect {
+    pub fn grabRect(self: Divider) core.Rect {
         const reach = 3;
         return switch (self.split_node.split.direction) {
             .side_by_side => .{ .x = self.rect.x - reach, .y = self.rect.y, .width = self.rect.width + 2 * reach, .height = self.rect.height },
@@ -153,7 +153,7 @@ pub const Divider = struct {
 };
 
 /// Where each pane goes in `area`, with a divider between the halves of each split.
-pub fn place(node: *Layout, area: kit.Rect, list: *std.ArrayList(Placed), dividers: *std.ArrayList(Divider), allocator: std.mem.Allocator) !void {
+pub fn place(node: *Layout, area: core.Rect, list: *std.ArrayList(Placed), dividers: *std.ArrayList(Divider), allocator: std.mem.Allocator) !void {
     switch (node.*) {
         .pane => |pane| try list.append(allocator, .{ .pane = pane, .rect = area }),
         .split => |split_node| {
@@ -167,7 +167,7 @@ pub fn place(node: *Layout, area: kit.Rect, list: *std.ArrayList(Placed), divide
 
 /// Splits `area` in two at `ratio`, with a divider between (on whole points, so edges are
 /// crisp).
-fn divide(area: kit.Rect, direction: Direction, ratio: f32) struct { kit.Rect, kit.Rect, kit.Rect } {
+fn divide(area: core.Rect, direction: Direction, ratio: f32) struct { core.Rect, core.Rect, core.Rect } {
     switch (direction) {
         .side_by_side => {
             const first_width = @round((area.width - divider_width) * ratio);

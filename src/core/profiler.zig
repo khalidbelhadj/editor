@@ -262,7 +262,7 @@ pub fn init(gpu_device: *c.SDL_GPUDevice) void {
     frame_start = ticks();
     last_sample_ticks = frame_start;
     var footprint: u64 = 0;
-    _ = c.kit_process_usage(&last_cpu_ns, &footprint);
+    _ = c.core_process_usage(&last_cpu_ns, &footprint);
 }
 
 /// What the renderer sent to the GPU this frame. The first call each frame counts, so the
@@ -388,7 +388,7 @@ pub fn collectGpuTimes() void {
     if (!enabled) return;
     var kept: usize = 0;
     for (pending_fences[0..pending_count]) |pending| {
-        const nanoseconds = c.kit_gpu_fence_nanoseconds(pending.fence);
+        const nanoseconds = c.core_gpu_fence_nanoseconds(pending.fence);
         if (nanoseconds < 0) {
             pending_fences[kept] = pending;
             kept += 1;
@@ -431,7 +431,7 @@ fn takeSample(now: u64) void {
     const elapsed_ns: f32 = @floatFromInt(@max(1, ticksToNanoseconds(now -% last_sample_ticks)));
     var cpu_ns: u64 = 0;
     var footprint: u64 = 0;
-    if (!c.kit_process_usage(&cpu_ns, &footprint)) return;
+    if (!c.core_process_usage(&cpu_ns, &footprint)) return;
     samples[samples_taken % sample_history_length] = .{
         .cpu_percent = @as(f32, @floatFromInt(cpu_ns -| last_cpu_ns)) / elapsed_ns * 100,
         .memory_bytes = footprint,

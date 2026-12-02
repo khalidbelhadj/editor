@@ -4,22 +4,22 @@
 //! runs, most recently used first, so C-x p p (and C-x p f, s and i, from outside any
 //! project) can offer the others:
 //!
-//!   kit        ~/Developer/kit
+//!   core        ~/Developer/core
 //!   notes      ~/Documents/notes
 //!
 //! Kept in ~/Library/Application Support/kit/projects, one folder per line.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const directory = @import("directory.zig");
 const files_under = @import("files_under.zig");
 const code_index = @import("code_index.zig");
 const project_index = @import("project_index.zig");
 const ProjectIndex = project_index.ProjectIndex;
 
-/// One project: one folder you work in (like ~/Developer/kit), and its code index. There's
+/// One project: one folder you work in (like ~/Developer/core), and its code index. There's
 /// one per folder, made the first time a file or folder in it is opened (or when the
 /// remembered list is read at start-up), and owned by `Projects`; others point to it.
 pub const Project = struct {

@@ -9,7 +9,7 @@
 //!   function   suggestSearchDirectory(path: []const u8) []const u8  files_under.zig:25
 
 const std = @import("std");
-const kit = @import("kit");
+const core = @import("core");
 const fuzzy = @import("fuzzy.zig");
 const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
@@ -73,7 +73,7 @@ pub const SymbolList = struct {
     purpose: Purpose = .add_to_graph,
     /// The index the names point into, held while the list is open.
     index: ?*code_index.Index = null,
-    /// The prompt: "Find symbol in kit: ".
+    /// The prompt: "Find symbol in editor: ".
     label: []const u8 = "Add to graph: ",
     /// The entry to start on (the one the cursor's in), if any.
     preferred: ?usize = null,
@@ -302,7 +302,7 @@ pub const SymbolList = struct {
 
     /// One row: its kind (faint), its name in its colours with what's typed marked, the
     /// rest of its signature in its colours (cut off at `name_right`), then where it is.
-    pub fn drawRow(self: *const SymbolList, renderer: *kit.Renderer, font: *const kit.Font, index: usize, input: []const u8, left: f32, y: f32, name_right: f32, details_x: f32, right: f32) void {
+    pub fn drawRow(self: *const SymbolList, renderer: *core.Renderer, font: *const core.Font, index: usize, input: []const u8, left: f32, y: f32, name_right: f32, details_x: f32, right: f32) void {
         const entry = self.entries[index];
         const character_width = font.measureLineWidth("m");
         renderer.drawText(font, entry.kind, left, y, theme.annotation);
@@ -318,7 +318,7 @@ pub const SymbolList = struct {
 
 /// Monospaced code in its syntax colours (plain without `kinds`), with `matched`
 /// characters in the match colour, stopping at `right`.
-pub fn drawCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, matched: []const bool, x: f32, y: f32, right: f32) void {
+pub fn drawCode(renderer: *core.Renderer, font: *const core.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, matched: []const bool, x: f32, y: f32, right: f32) void {
     const character_width = font.measureLineWidth("m");
     const fits: usize = @intFromFloat(@max(0, (right - x) / character_width));
     const shown = text[0..@min(text.len, fits)];
@@ -332,7 +332,7 @@ pub fn drawCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8
     }
 }
 
-fn colorAt(kinds: ?[]const syntax.TokenKind, matched: []const bool, at: usize) kit.Color {
+fn colorAt(kinds: ?[]const syntax.TokenKind, matched: []const bool, at: usize) core.Color {
     if (at < matched.len and matched[at]) return theme.match;
     const all = kinds orelse return theme.text;
     return colorFor(all[at]);

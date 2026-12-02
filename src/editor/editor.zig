@@ -13,8 +13,8 @@
 //! keymap next to its code: text_view.zig, dired.zig, minibuffer.zig.
 
 const std = @import("std");
-const kit = @import("kit");
-const c = kit.c;
+const core = @import("core");
+const c = core.c;
 const theme = @import("theme.zig");
 const keys = @import("keys.zig");
 const command = @import("command.zig");
@@ -340,7 +340,7 @@ pub const commands = struct {
 
     /// C-c p: show or hide the profiler's charts. Only Debug builds record timings.
     fn toggleProfiler(context: *Context) !void {
-        if (!kit.profiler.enabled) {
+        if (!core.profiler.enabled) {
             context.editor.showMessage("This build has no profiler (zig build -Dprofiling=true)", .{});
             return;
         }
@@ -525,16 +525,16 @@ fn copyInto(buffer: []u8, text: []const u8) []const u8 {
 /// The fonts the editor draws with.
 pub const Fonts = struct {
     /// JetBrains Mono: file contents, lists, the minibuffer.
-    code: *const kit.Font,
+    code: *const core.Font,
     /// JetBrains Mono Bold: paths and names, which Emacs shows in bold.
-    code_bold: *const kit.Font,
+    code_bold: *const core.Font,
     /// DM Sans: the title bar.
-    title: *const kit.Font,
+    title: *const core.Font,
     /// JetBrains Mono, tiny: the minimap's text.
-    minimap: *const kit.Font,
+    minimap: *const core.Font,
 };
 
-/// How fast the minibuffer slides open and closed. See `kit.glideTowards`.
+/// How fast the minibuffer slides open and closed. See `core.glideTowards`.
 const minibuffer_slide_speed = 25;
 /// Longer than any binding; a longer run of unbound keys just starts over.
 const max_sequence_length = 8;
@@ -566,10 +566,10 @@ pub const Editor = struct {
     allocator: std.mem.Allocator,
     /// For running programs (git).
     io: std.Io,
-    code_font: *const kit.Font,
-    code_bold_font: *const kit.Font,
-    title_font: *const kit.Font,
-    minimap_font: *const kit.Font,
+    code_font: *const core.Font,
+    code_bold_font: *const core.Font,
+    title_font: *const core.Font,
+    minimap_font: *const core.Font,
     /// Shown as "~" in paths. Empty if $HOME isn't set.
     home_path: []const u8,
 
@@ -749,8 +749,8 @@ pub const Editor = struct {
     }
 
     /// One frame: handle this frame's input, then draw. Returns false to quit.
-    /// The kit calls this every frame, including while the window is being resized.
-    pub fn frame(self: *Editor, renderer: *kit.Renderer, app: *kit.App) bool {
+    /// The core calls this every frame, including while the window is being resized.
+    pub fn frame(self: *Editor, renderer: *core.Renderer, app: *core.App) bool {
         // Typing shows the cursor straight away and restarts the blinking.
         self.seconds_since_last_key_press += app.seconds_since_last_frame;
         scrollbar_module.auto_hide = self.variables.get(scrollbar_module.auto_hide_variable);
@@ -769,7 +769,7 @@ pub const Editor = struct {
         self.window_was_focused = app.window_is_focused;
         if (app.inputEvents().len > 0) self.seconds_since_last_key_press = 0;
         {
-            const input = kit.profiler.section("input");
+            const input = core.profiler.section("input");
             defer input.end();
             self.handleInput(app.inputEvents());
         }
@@ -788,7 +788,7 @@ pub const Editor = struct {
             app.scroll_delta_x_in_points = 0;
         }
         {
-            const drawing = kit.profiler.section("drawing");
+            const drawing = core.profiler.section("drawing");
             defer drawing.end();
             self.draw(renderer, app);
         }
@@ -796,7 +796,7 @@ pub const Editor = struct {
         app.scroll_delta_y_in_points = scroll_y;
         app.scroll_delta_x_in_points = scroll_x;
         if (self.variables.get(profiler_overlay.variable)) {
-            const overlay = kit.profiler.section("overlay");
+            const overlay = core.profiler.section("overlay");
             defer overlay.end();
             self.profiler_overlay.draw(renderer, overlay_fonts, overlay_area, mouse, app.display_refresh_rate);
             if (overlay_has_mouse) app.setPointer(.arrow);
@@ -805,14 +805,14 @@ pub const Editor = struct {
     }
 
     /// Where the profiler's cards go: between the title bar and the minibuffer.
-    fn profilerArea(self: *const Editor, app: *const kit.App) kit.Rect {
+    fn profilerArea(self: *const Editor, app: *const core.App) core.Rect {
         const top = app.title_bar_height_in_points;
         return .{ .x = 0, .y = top, .width = app.window_width_in_points, .height = @max(0, app.window_height_in_points - top - self.minibuffer_height_in_points) };
     }
 
     // ---- Key presses ----
 
-    pub fn handleInput(self: *Editor, events: []const kit.InputEvent) void {
+    pub fn handleInput(self: *Editor, events: []const core.InputEvent) void {
         for (events) |event| self.handleKey(keys.fromInputEvent(event));
     }
 
@@ -902,7 +902,7 @@ pub const Editor = struct {
     const RunOptions = struct { typed_character: ?u8 = null, shift_selected: bool = false };
 
     fn runCommandWithOptions(self: *Editor, to_run: *const Command, options: RunOptions) void {
-        const zone = kit.profiler.zone(@src());
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         var context: Context = .{
             .editor = self,
@@ -1496,7 +1496,7 @@ pub const Editor = struct {
 
     /// Each frame, while M-x reload-editor is building: once it has, saves the session
     /// and quits, for main.zig to start the new build in its place.
-    fn checkReloadBuild(self: *Editor, app: *const kit.App) void {
+    fn checkReloadBuild(self: *Editor, app: *const core.App) void {
         const build = self.reload_build orelse return;
         if (!build.isDone()) return;
         defer {
@@ -1514,7 +1514,7 @@ pub const Editor = struct {
     }
 
     /// Saves what's open to `path` (and unsaved text next to it).
-    pub fn saveSession(self: *Editor, path: []const u8, window: ?kit.WindowFrame) !void {
+    pub fn saveSession(self: *Editor, path: []const u8, window: ?core.WindowFrame) !void {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const saved = try self.snapshot(arena.allocator(), path, window);
@@ -1524,7 +1524,7 @@ pub const Editor = struct {
     /// What's open, as a session: the buffers, the panes and the modes. A file with unsaved
     /// changes has its text written next to `session_path`. The session's strings point
     /// into the editor (and `memory`), so save it before anything changes.
-    pub fn snapshot(self: *Editor, memory: std.mem.Allocator, session_path: []const u8, window: ?kit.WindowFrame) !session.Session {
+    pub fn snapshot(self: *Editor, memory: std.mem.Allocator, session_path: []const u8, window: ?core.WindowFrame) !session.Session {
         var buffers: std.ArrayList(session.BufferSession) = .empty;
         // Each buffer's place in the session's list (null: not saved).
         const buffer_numbers = try memory.alloc(?usize, self.buffers.items.len);
@@ -1640,7 +1640,7 @@ pub const Editor = struct {
             const index = variables_module.indexOf(saved_variable.name) orelse continue;
             self.variables.setText(index, saved_variable.value) catch {};
         }
-        if (!kit.profiler.enabled) self.variables.set(profiler_overlay.variable, false);
+        if (!core.profiler.enabled) self.variables.set(profiler_overlay.variable, false);
         self.command_history.clearRetainingCapacity();
         for (saved.command_history) |name| {
             const used = commandNamed(name) orelse continue;
@@ -2131,7 +2131,7 @@ pub const Editor = struct {
     ///      call's code;
     ///   6. the title bar, then the minibuffer or the echo area;
     ///   7. what this frame's clicks asked for (`actOnFrameRequests`).
-    pub fn draw(self: *Editor, renderer: *kit.Renderer, app: *kit.App) void {
+    pub fn draw(self: *Editor, renderer: *core.Renderer, app: *core.App) void {
         scrollbar_module.seconds_since_last_frame = app.seconds_since_last_frame;
         const font = self.code_font;
         const line_height = font.line_height_in_points;
@@ -2145,13 +2145,13 @@ pub const Editor = struct {
         // the modeline up as it slides open.
         const shows_list = if (self.minibuffer) |*open| open.showsCandidates() else false;
         const minibuffer_line_count: f32 = if (shows_list) 1 + visible_candidate_rows else 1;
-        self.minibuffer_height_in_points = kit.glideTowards(self.minibuffer_height_in_points, minibuffer_line_count * line_height, minibuffer_slide_speed, app.seconds_since_last_frame);
-        const minibuffer: kit.Rect = .{ .x = 0, .y = window_height - self.minibuffer_height_in_points, .width = window_width, .height = self.minibuffer_height_in_points };
+        self.minibuffer_height_in_points = core.glideTowards(self.minibuffer_height_in_points, minibuffer_line_count * line_height, minibuffer_slide_speed, app.seconds_since_last_frame);
+        const minibuffer: core.Rect = .{ .x = 0, .y = window_height - self.minibuffer_height_in_points, .width = window_width, .height = self.minibuffer_height_in_points };
         const modeline_height = line_height + 2 * theme.modeline_vertical_padding;
         const title_bar_height = app.title_bar_height_in_points;
         // The panes fill the space between the title bar and the minibuffer, each with
         // its modeline at its bottom.
-        const panes_area: kit.Rect = .{ .x = 0, .y = title_bar_height, .width = window_width, .height = minibuffer.y - title_bar_height };
+        const panes_area: core.Rect = .{ .x = 0, .y = title_bar_height, .width = window_width, .height = minibuffer.y - title_bar_height };
         var placed: std.ArrayList(panes.Placed) = .empty;
         defer placed.deinit(self.allocator);
         var dividers: std.ArrayList(panes.Divider) = .empty;
@@ -2173,7 +2173,7 @@ pub const Editor = struct {
         // ---- 3. The dividers between panes ----
 
         const active_divider = self.dragDividers(app, panes_area, modeline_height, &placed, &dividers);
-        const panes_mouse: kit.Mouse = if (active_divider != null) .{} else mouse;
+        const panes_mouse: core.Mouse = if (active_divider != null) .{} else mouse;
 
         // ---- 4. The panes ----
 
@@ -2195,7 +2195,7 @@ pub const Editor = struct {
         self.selected_text = if (self.mainTextView()) |text_view| text_view.selectedText() else null;
 
         for (placed.items) |item| {
-            const area: kit.Rect = .{ .x = item.rect.x, .y = item.rect.y, .width = item.rect.width, .height = item.rect.height - modeline_height };
+            const area: core.Rect = .{ .x = item.rect.x, .y = item.rect.y, .width = item.rect.width, .height = item.rect.height - modeline_height };
             const has_mouse = item.pane == pane_with_mouse;
             if (item.pane == self.selected) self.main_area_height = area.height;
             const input: PaneInput = if (has_mouse) .{
@@ -2245,7 +2245,7 @@ pub const Editor = struct {
     /// and not the panes, and the pointer shows which way it moves. Returns the divider
     /// that has the mouse, if one does; `placed` and `dividers` are worked out again when
     /// a drag moves them.
-    fn dragDividers(self: *Editor, app: *kit.App, panes_area: kit.Rect, modeline_height: f32, placed: *std.ArrayList(panes.Placed), dividers: *std.ArrayList(panes.Divider)) ?panes.Divider {
+    fn dragDividers(self: *Editor, app: *core.App, panes_area: core.Rect, modeline_height: f32, placed: *std.ArrayList(panes.Placed), dividers: *std.ArrayList(panes.Divider)) ?panes.Divider {
         const mouse = app.mouse;
         const line_height = self.code_font.line_height_in_points;
         if (!mouse.left_button_is_down) self.dragged_divider = null;
@@ -2328,7 +2328,7 @@ pub const Editor = struct {
     /// What a pane gets from this frame's input. Only the pane under the mouse gets the
     /// mouse and the wheel; the others get nothing (a mouse that's nowhere, no scrolling).
     const PaneInput = struct {
-        mouse: kit.Mouse = .{},
+        mouse: core.Mouse = .{},
         scroll_delta: f32 = 0,
         scroll_delta_x: f32 = 0,
         now_in_seconds: i64,
@@ -2338,8 +2338,8 @@ pub const Editor = struct {
     /// drawing (`drawTextPane`); everything else is one view's own `draw`. Clicks that
     /// open something are kept for the end of the frame (`actOnFrameRequests`), since
     /// opening replaces what this pane shows.
-    fn drawPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, area: kit.Rect, input: PaneInput) void {
-        const zone = kit.profiler.zone(@src());
+    fn drawPane(self: *Editor, renderer: *core.Renderer, app: *core.App, pane: *Pane, area: core.Rect, input: PaneInput) void {
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         if (pane.text_view) |*text_view| return self.drawTextPane(renderer, app, pane, text_view, area, input);
         const seconds = app.seconds_since_last_frame;
@@ -2386,7 +2386,7 @@ pub const Editor = struct {
     /// How a pane's cursor looks: only the selected pane has a live, blinking cursor (and
     /// not while the minibuffer has the keys); the others show where theirs is with an
     /// outline.
-    fn cursorLookFor(self: *const Editor, pane: *const Pane, app: *const kit.App) CursorLook {
+    fn cursorLookFor(self: *const Editor, pane: *const Pane, app: *const core.App) CursorLook {
         if (pane != self.selected or self.minibuffer != null) return .outline;
         return self.cursorLook(app.window_is_focused);
     }
@@ -2395,7 +2395,7 @@ pub const Editor = struct {
     /// (when it's open), the minimap over its right edge (when there's room; it gets the
     /// mouse before the text), and with call links on, the dots beside calls (a click on
     /// one opens the call in a graph beside, rather than clicking the text).
-    fn drawTextPane(self: *Editor, renderer: *kit.Renderer, app: *kit.App, pane: *Pane, text_view: *TextView, area: kit.Rect, input: PaneInput) void {
+    fn drawTextPane(self: *Editor, renderer: *core.Renderer, app: *core.App, pane: *Pane, text_view: *TextView, area: core.Rect, input: PaneInput) void {
         const seconds = app.seconds_since_last_frame;
         const mouse = input.mouse;
 
@@ -2403,7 +2403,7 @@ pub const Editor = struct {
 
         // With the tree panel open, it takes the right part of the pane.
         var text_area = area;
-        var panel_area: ?kit.Rect = null;
+        var panel_area: ?core.Rect = null;
         if (text_view.tree_panel != null and text_view.file.syntax_tree != null) {
             const panel_width = @round(area.width * 0.38);
             text_area.width -= panel_width;
@@ -2412,7 +2412,7 @@ pub const Editor = struct {
         // The minimap lies over the text's right edge, in place of the scrollbar,
         // when there's room for it. It gets the mouse before the text.
         const shows_minimap = self.variables.get(minimap.variable) and text_area.width > 6 * theme.minimap_width;
-        const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
+        const minimap_area: core.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
         text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
         text_view.variables = &self.variables;
         if (self.variables.get(text_view_module.git_gutter) and text_view.file.git_gutter.state == .unknown) self.fetchStagedCopy(text_view.file);
@@ -2524,8 +2524,8 @@ pub const Editor = struct {
     /// The path of what's shown, centred, like "~/Developer/kit/src/main.zig".
     /// Shortened to fit between the close/minimise/zoom buttons and the same gap on the
     /// right (it's centred), with folders abbreviated first.
-    fn drawTitleBar(self: *const Editor, renderer: *kit.Renderer, window_width: f32, title_bar_height: f32, buttons_right_edge: f32) void {
-        const zone = kit.profiler.zone(@src());
+    fn drawTitleBar(self: *const Editor, renderer: *core.Renderer, window_width: f32, title_bar_height: f32, buttons_right_edge: f32) void {
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         renderer.drawRect(.{ .x = 0, .y = 0, .width = window_width, .height = title_bar_height }, .{ .fill_color = theme.background });
         var path_buffer: [1024]u8 = undefined;
@@ -2544,7 +2544,7 @@ pub const Editor = struct {
         };
         var fitted_buffer: [1024]u8 = undefined;
         const side_margin = buttons_right_edge + 16;
-        const title = kit.fitPath(&fitted_buffer, full_title, self.title_font, window_width - 2 * side_margin);
+        const title = core.fitPath(&fitted_buffer, full_title, self.title_font, window_width - 2 * side_margin);
         const title_width = self.title_font.measureLineWidth(title);
         const title_left = @round((window_width - title_width) / 2);
         const title_top = @round((title_bar_height - self.title_font.line_height_in_points) / 2);
@@ -2553,10 +2553,10 @@ pub const Editor = struct {
 
     /// "**  main.zig ..... L42  Zig" (unsaved changes), "--" (saved), or "%%  src/" for a
     /// directory (read-only), like Emacs's modeline; the selected pane's stands out. Laid
-    /// out with kit.layout: when the pane's narrow, the line number gives way first, then
+    /// out with core.layout: when the pane's narrow, the line number gives way first, then
     /// the language, then the name is shortened in the middle.
-    fn drawModeline(self: *const Editor, renderer: *kit.Renderer, pane: *const Pane, modeline: kit.Rect) void {
-        const zone = kit.profiler.zone(@src());
+    fn drawModeline(self: *const Editor, renderer: *core.Renderer, pane: *const Pane, modeline: core.Rect) void {
+        const zone = core.profiler.zone(@src());
         defer zone.end();
         const is_selected = pane == self.selected;
         renderer.drawRect(modeline, .{ .fill_color = if (is_selected) theme.modeline_background else theme.modeline_inactive_background });
@@ -2592,7 +2592,7 @@ pub const Editor = struct {
         const bold = self.code_bold_font;
         const space = font.measureLineWidth(" ");
         const name_width = bold.measureLineWidth(name);
-        var items = [_]kit.layout.Item{
+        var items = [_]core.layout.Item{
             .{ .size = font.measureLineWidth(status) },
             .{ .size = name_width, .minimum = @min(name_width, 8 * space), .shrink_order = 1 },
             .{ .size = font.measureLineWidth(disk_note), .shrink_order = 4 },
@@ -2600,13 +2600,13 @@ pub const Editor = struct {
             .{ .size = font.measureLineWidth(line), .shrink_order = 3 },
             .{ .size = font.measureLineWidth(language), .shrink_order = 2 },
         };
-        kit.layout.line(&items, modeline.width - 2 * theme.side_padding, 2 * space);
+        core.layout.line(&items, modeline.width - 2 * theme.side_padding, 2 * space);
 
         const left = modeline.x + theme.side_padding;
         const text_top = modeline.y + theme.modeline_vertical_padding;
         renderer.drawText(font, status, left + items[0].start, text_top, text_color);
         var fitted_buffer: [512]u8 = undefined;
-        const fitted_name = kit.fitText(&fitted_buffer, name, bold, items[1].length + 0.5, .middle);
+        const fitted_name = core.fitText(&fitted_buffer, name, bold, items[1].length + 0.5, .middle);
         renderer.drawText(bold, fitted_name, left + items[1].start, text_top, text_color);
         // The disk note, line and language go whole or not at all.
         if (disk_note.len > 0 and items[2].isShown() and items[2].length + 0.5 >= items[2].size) {
@@ -2621,7 +2621,7 @@ pub const Editor = struct {
 
     /// The minibuffer's one line while closed: a half-typed key sequence ("C-x-"), the
     /// search being typed ("Search: foo"), or the last message.
-    fn drawEchoArea(self: *Editor, renderer: *kit.Renderer, area: kit.Rect) void {
+    fn drawEchoArea(self: *Editor, renderer: *core.Renderer, area: core.Rect) void {
         if (self.pending_key_count > 0) {
             var echo_buffer: [160]u8 = undefined;
             var writer: std.Io.Writer = .fixed(&echo_buffer);
@@ -2637,7 +2637,7 @@ pub const Editor = struct {
             }
         }
         var fitted_buffer: [300]u8 = undefined;
-        const message = kit.fitText(&fitted_buffer, self.message_buffer[0..self.message_length], self.code_font, area.width - 2 * theme.side_padding, .end);
+        const message = core.fitText(&fitted_buffer, self.message_buffer[0..self.message_length], self.code_font, area.width - 2 * theme.side_padding, .end);
         renderer.drawText(self.code_font, message, theme.side_padding, area.y, theme.text);
     }
 };

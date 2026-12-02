@@ -1,5 +1,5 @@
 //! The profiler overlay (C-c p): see-through square cards in the top-right corner, showing what
-//! the profiler (kit.profiler) recorded. Two rows of numbers, then the cards in one column:
+//! the profiler (core.profiler) recorded. Two rows of numbers, then the cards in one column:
 //!
 //!   fps   frame   gpu
 //!   cpu   memory  glyphs
@@ -21,8 +21,8 @@
 const std = @import("std");
 
 pub const variable: @import("variables.zig").Variable(bool) = .{ .name = "profiler", .description = "The profiler's charts (Debug builds only)", .default = false };
-const kit = @import("kit");
-const profiler = kit.profiler;
+const core = @import("core");
+const profiler = core.profiler;
 const theme = @import("theme.zig");
 
 const margin = 12;
@@ -43,14 +43,14 @@ const points_per_frame = 2;
 /// The live numbers and lists average this many frames, so they don't flicker.
 const averaged_frames = 60;
 const line_thickness = 1.5;
-const icon_size = kit.IconSize.small;
+const icon_size = core.IconSize.small;
 /// How far around an icon a click still counts.
 const icon_reach = 4;
 
 /// The editor's fonts the overlay draws with, passed in each frame (it owns none).
 pub const Fonts = struct {
-    code: *const kit.Font,
-    bold: *const kit.Font,
+    code: *const core.Font,
+    bold: *const core.Font,
 };
 
 /// The cards below the numbers, top to bottom.
@@ -61,7 +61,7 @@ const card_count = @typeInfo(Card).@"enum".fields.len;
 /// drawn over everything while the "profiler" variable is on (C-c p).
 ///
 /// It holds only what the mouse has done to it: which frame is picked on a chart and
-/// which card is expanded. The numbers and charts come from kit.profiler, read again
+/// which card is expanded. The numbers and charts come from core.profiler, read again
 /// each frame; where each card goes is worked out each frame too (`Layout`).
 pub const ProfilerOverlay = struct {
     /// The frame under the mouse on a per-frame chart, as frames back from the newest.
@@ -73,17 +73,17 @@ pub const ProfilerOverlay = struct {
     /// window's size each time it's needed (drawing, and checking the mouse).
     const Layout = struct {
         /// The numbers, unless a card is expanded.
-        metrics: ?[6]kit.Rect = null,
+        metrics: ?[6]core.Rect = null,
         /// Each card's place, if it's shown.
-        cards: [card_count]?kit.Rect = @splat(null),
+        cards: [card_count]?core.Rect = @splat(null),
 
-        fn of(self: *const Layout, card: Card) ?kit.Rect {
+        fn of(self: *const Layout, card: Card) ?core.Rect {
             return self.cards[@intFromEnum(card)];
         }
 
         fn contains(self: *const Layout, point_x: f32, point_y: f32) bool {
             const over = struct {
-                fn rect(r: kit.Rect, x: f32, y: f32) bool {
+                fn rect(r: core.Rect, x: f32, y: f32) bool {
                     return x >= r.x and x < r.x + r.width and y >= r.y and y < r.y + r.height;
                 }
             }.rect;
@@ -93,7 +93,7 @@ pub const ProfilerOverlay = struct {
         }
     };
 
-    fn layOut(self: *const ProfilerOverlay, area: kit.Rect, fonts: Fonts) Layout {
+    fn layOut(self: *const ProfilerOverlay, area: core.Rect, fonts: Fonts) Layout {
         var layout: Layout = .{};
         if (self.expanded) |card| {
             const width = @min(expanded_width, area.width * expanded_share);
@@ -102,12 +102,12 @@ pub const ProfilerOverlay = struct {
             return layout;
         }
         const shown_width = @min(panel_width, area.width - 2 * margin);
-        const inner: kit.Rect = .{ .x = area.x + area.width - margin - shown_width, .y = area.y + margin, .width = shown_width, .height = area.height - 2 * margin };
+        const inner: core.Rect = .{ .x = area.x + area.width - margin - shown_width, .y = area.y + margin, .width = shown_width, .height = area.height - 2 * margin };
         const line_height = fonts.code.line_height_in_points;
         const metric_height = 2 * padding + line_height * metric_scale + line_height;
         // Numbers in two rows of three, then the cards in one column.
         const metric_width = (inner.width - 2 * gap) / 3;
-        var metrics: [6]kit.Rect = undefined;
+        var metrics: [6]core.Rect = undefined;
         for (&metrics, 0..) |*metric, index| {
             const column: f32 = @floatFromInt(index % 3);
             const row: f32 = @floatFromInt(index / 3);
@@ -124,12 +124,12 @@ pub const ProfilerOverlay = struct {
     }
 
     /// Whether the mouse is over a card: then it's the overlay's, not the editor's.
-    pub fn hasMouse(self: *const ProfilerOverlay, area: kit.Rect, fonts: Fonts, mouse: kit.Mouse) bool {
+    pub fn hasMouse(self: *const ProfilerOverlay, area: core.Rect, fonts: Fonts, mouse: core.Mouse) bool {
         if (!mouse.is_in_window) return false;
         return self.layOut(area, fonts).contains(mouse.x_in_points, mouse.y_in_points);
     }
 
-    pub fn draw(self: *ProfilerOverlay, renderer: *kit.Renderer, fonts: Fonts, area: kit.Rect, mouse: kit.Mouse, display_refresh_rate: f32) void {
+    pub fn draw(self: *ProfilerOverlay, renderer: *core.Renderer, fonts: Fonts, area: core.Rect, mouse: core.Mouse, display_refresh_rate: f32) void {
         // What the editor drew, before the overlay adds its own.
         profiler.noteDrawCounts(renderer.drawCounts());
 
@@ -179,13 +179,13 @@ pub const ProfilerOverlay = struct {
                 .memory => drawMemoryChart(renderer, fonts, rect),
             }
             const hovered = mouse.is_in_window and mouse.isOver(iconReach(rect, fonts));
-            const icon: kit.Icon = if (self.expanded == card) .minimize else .maximize;
+            const icon: core.Icon = if (self.expanded == card) .minimize else .maximize;
             const place = iconPlace(rect, fonts);
-            kit.drawIcon(renderer, icon, place.x, place.y, icon_size, if (hovered) theme.text else theme.annotation);
+            core.drawIcon(renderer, icon, place.x, place.y, icon_size, if (hovered) theme.text else theme.annotation);
         }
     }
 
-    fn drawFrameChart(self: *const ProfilerOverlay, renderer: *kit.Renderer, fonts: Fonts, card: kit.Rect, display_refresh_rate: f32) void {
+    fn drawFrameChart(self: *const ProfilerOverlay, renderer: *core.Renderer, fonts: Fonts, card: core.Rect, display_refresh_rate: f32) void {
         const plot = framePlotArea(card, fonts);
         const shown = @min(profiler.frameCount(), framesThatFit(plot));
         const entries = profiler.allEntries();
@@ -221,7 +221,7 @@ pub const ProfilerOverlay = struct {
 
     /// The slowest functions (by their own time, and how often they ran) or sections (by
     /// all their time, in their line's colour): in the picked frame, or averaged lately.
-    fn drawRanking(self: *const ProfilerOverlay, renderer: *kit.Renderer, fonts: Fonts, card: kit.Rect, kind: profiler.Kind) void {
+    fn drawRanking(self: *const ProfilerOverlay, renderer: *core.Renderer, fonts: Fonts, card: core.Rect, kind: profiler.Kind) void {
         const picked = self.pickedFrame();
         var header = Header.start(renderer, fonts, card, if (kind == .zone) "functions" else "sections");
         var buffer: [48]u8 = undefined;
@@ -276,7 +276,7 @@ pub const ProfilerOverlay = struct {
         }
     }
 
-    fn drawGpuChart(self: *const ProfilerOverlay, renderer: *kit.Renderer, fonts: Fonts, card: kit.Rect) void {
+    fn drawGpuChart(self: *const ProfilerOverlay, renderer: *core.Renderer, fonts: Fonts, card: core.Rect) void {
         const plot = plotArea(card, fonts);
         const shown = @min(profiler.frameCount(), framesThatFit(plot));
         var header = Header.start(renderer, fonts, card, "gpu");
@@ -301,7 +301,7 @@ pub const ProfilerOverlay = struct {
         self.drawPickedFrame(renderer, plot, shown);
     }
 
-    fn drawGpuWorkChart(self: *const ProfilerOverlay, renderer: *kit.Renderer, fonts: Fonts, card: kit.Rect) void {
+    fn drawGpuWorkChart(self: *const ProfilerOverlay, renderer: *core.Renderer, fonts: Fonts, card: core.Rect) void {
         const plot = plotArea(card, fonts);
         const shown = @min(profiler.frameCount(), framesThatFit(plot));
         const counts = profiler.frameAt(self.pickedFrame() orelse 0).draw_counts;
@@ -333,7 +333,7 @@ pub const ProfilerOverlay = struct {
         return if (age < profiler.frameCount()) age else null;
     }
 
-    fn drawPickedFrame(self: *const ProfilerOverlay, renderer: *kit.Renderer, plot: kit.Rect, shown: usize) void {
+    fn drawPickedFrame(self: *const ProfilerOverlay, renderer: *core.Renderer, plot: core.Rect, shown: usize) void {
         const age = self.pickedFrame() orelse return;
         if (age >= shown) return;
         const x = plot.x + plot.width - @as(f32, @floatFromInt(age)) * points_per_frame;
@@ -341,7 +341,7 @@ pub const ProfilerOverlay = struct {
     }
 };
 
-fn drawMetrics(renderer: *kit.Renderer, fonts: Fonts, cards: [6]kit.Rect) void {
+fn drawMetrics(renderer: *core.Renderer, fonts: Fonts, cards: [6]core.Rect) void {
     var buffers: [6][32]u8 = undefined;
     const newest_sample: ?*const profiler.Sample = if (profiler.sampleCount() > 0) profiler.sampleAt(0) else null;
     const averages = recentAverages();
@@ -363,7 +363,7 @@ fn drawMetrics(renderer: *kit.Renderer, fonts: Fonts, cards: [6]kit.Rect) void {
     renderer.setClip(null);
 }
 
-fn drawCpuChart(renderer: *kit.Renderer, fonts: Fonts, card: kit.Rect) void {
+fn drawCpuChart(renderer: *core.Renderer, fonts: Fonts, card: core.Rect) void {
     const plot = plotArea(card, fonts);
     const shown = profiler.sampleCount();
     var header = Header.start(renderer, fonts, card, "cpu");
@@ -381,7 +381,7 @@ fn drawCpuChart(renderer: *kit.Renderer, fonts: Fonts, card: kit.Rect) void {
     drawSamples(renderer, plot, values[0..shown], 0, top, theme.profiler_series[0]);
 }
 
-fn drawMemoryChart(renderer: *kit.Renderer, fonts: Fonts, card: kit.Rect) void {
+fn drawMemoryChart(renderer: *core.Renderer, fonts: Fonts, card: core.Rect) void {
     const plot = plotArea(card, fonts);
     const shown = profiler.sampleCount();
     var header = Header.start(renderer, fonts, card, "memory");
@@ -413,7 +413,7 @@ fn drawMemoryChart(renderer: *kit.Renderer, fonts: Fonts, card: kit.Rect) void {
 
 // ---- Drawing pieces ----
 
-fn drawCard(renderer: *kit.Renderer, card: kit.Rect) void {
+fn drawCard(renderer: *core.Renderer, card: core.Rect) void {
     renderer.drawRect(card, .{ .fill_color = theme.profiler_card_background, .border_color = theme.profiler_card_border, .border_width = 1 });
 }
 
@@ -421,15 +421,15 @@ fn drawCard(renderer: *kit.Renderer, card: kit.Rect) void {
 /// Names that don't fit on the line go on to the next, lined up after the title.
 /// Without a renderer it only measures (for where the chart goes).
 const Header = struct {
-    renderer: ?*kit.Renderer,
-    font: *const kit.Font,
+    renderer: ?*core.Renderer,
+    font: *const core.Font,
     /// Where names start, after the title.
     names_left: f32,
     x: f32,
     right: f32,
     y: f32,
 
-    fn start(renderer: ?*kit.Renderer, fonts: Fonts, card: kit.Rect, title: []const u8) Header {
+    fn start(renderer: ?*core.Renderer, fonts: Fonts, card: core.Rect, title: []const u8) Header {
         const y = card.y + padding;
         if (renderer) |to| to.drawText(fonts.code, title, card.x + padding, y, theme.annotation);
         const names_left = card.x + padding + fonts.code.measureLineWidth(title) + 16;
@@ -437,7 +437,7 @@ const Header = struct {
         return .{ .renderer = renderer, .font = fonts.code, .names_left = names_left, .x = names_left, .right = right, .y = y };
     }
 
-    fn add(self: *Header, text: []const u8, color: kit.Color) void {
+    fn add(self: *Header, text: []const u8, color: core.Color) void {
         const width = self.font.measureLineWidth(text);
         if (self.x > self.names_left and self.x + width > self.right) {
             self.x = self.names_left;
@@ -447,7 +447,7 @@ const Header = struct {
         self.x += width + 12;
     }
 
-    fn addRight(self: *Header, text: []const u8, color: kit.Color) void {
+    fn addRight(self: *Header, text: []const u8, color: core.Color) void {
         self.right -= self.font.measureLineWidth(text);
         if (self.renderer) |to| to.drawText(self.font, text, self.right, self.y, color);
         self.right -= 12;
@@ -460,24 +460,24 @@ const Header = struct {
 };
 
 /// Where a card's expand icon goes: its top-right corner, level with the title.
-fn iconPlace(card: kit.Rect, fonts: Fonts) struct { x: f32, y: f32 } {
+fn iconPlace(card: core.Rect, fonts: Fonts) struct { x: f32, y: f32 } {
     const size = icon_size.points();
     return .{ .x = card.x + card.width - padding - size, .y = card.y + padding + (fonts.code.line_height_in_points - size) / 2 };
 }
 
 /// Where a click counts as on a card's icon.
-fn iconReach(card: kit.Rect, fonts: Fonts) kit.Rect {
+fn iconReach(card: core.Rect, fonts: Fonts) core.Rect {
     const place = iconPlace(card, fonts);
     const size = icon_size.points();
     return .{ .x = place.x - icon_reach, .y = place.y - icon_reach, .width = size + 2 * icon_reach, .height = size + 2 * icon_reach };
 }
 
 /// The frame chart's header: the pause sign while paused, then each line's name.
-fn frameHeader(renderer: ?*kit.Renderer, fonts: Fonts, card: kit.Rect) Header {
+fn frameHeader(renderer: ?*core.Renderer, fonts: Fonts, card: core.Rect) Header {
     var header = Header.start(renderer, fonts, card, "frame");
     if (profiler.paused) {
         const size = icon_size.points();
-        if (renderer) |to| kit.drawIcon(to, .pause, header.x, header.y + (fonts.code.line_height_in_points - size) / 2, icon_size, theme.text);
+        if (renderer) |to| core.drawIcon(to, .pause, header.x, header.y + (fonts.code.line_height_in_points - size) / 2, icon_size, theme.text);
         header.x += size + 8;
     }
     header.add("work", theme.profiler_work_line);
@@ -486,26 +486,26 @@ fn frameHeader(renderer: ?*kit.Renderer, fonts: Fonts, card: kit.Rect) Header {
 }
 
 /// Where a card's chart goes: below its header (one line of it, if not said).
-fn plotArea(card: kit.Rect, fonts: Fonts) kit.Rect {
+fn plotArea(card: core.Rect, fonts: Fonts) core.Rect {
     return plotBelow(card, card.y + padding + fonts.code.line_height_in_points);
 }
 
-fn plotBelow(card: kit.Rect, header_bottom: f32) kit.Rect {
+fn plotBelow(card: core.Rect, header_bottom: f32) core.Rect {
     const top = header_bottom + 8;
     return .{ .x = card.x + padding, .y = top, .width = card.width - 2 * padding, .height = @max(1, card.y + card.height - padding - top) };
 }
 
-fn framePlotArea(card: kit.Rect, fonts: Fonts) kit.Rect {
+fn framePlotArea(card: core.Rect, fonts: Fonts) core.Rect {
     return plotBelow(card, frameHeader(null, fonts, card).bottom());
 }
 
-fn framesThatFit(plot: kit.Rect) usize {
+fn framesThatFit(plot: core.Rect) usize {
     return @min(profiler.history_length, @as(usize, @intFromFloat(plot.width / points_per_frame)) + 1);
 }
 
 /// One line through `values` (newest first), each `points_per_frame` apart from the
 /// right edge, scaled so `top` is the plot's top.
-fn drawSeries(renderer: *kit.Renderer, plot: kit.Rect, values: []const f32, top: f32, color: kit.Color) void {
+fn drawSeries(renderer: *core.Renderer, plot: core.Rect, values: []const f32, top: f32, color: core.Color) void {
     if (values.len < 2) return;
     var previous_x = plot.x + plot.width;
     var previous_y = levelY(plot, values[0], 0, top);
@@ -520,7 +520,7 @@ fn drawSeries(renderer: *kit.Renderer, plot: kit.Rect, values: []const f32, top:
 
 /// Like `drawSeries`, but spread over the plot's whole width (for the five-minute charts),
 /// scaled from `bottom` to `top`.
-fn drawSamples(renderer: *kit.Renderer, plot: kit.Rect, values: []const f32, bottom: f32, top: f32, color: kit.Color) void {
+fn drawSamples(renderer: *core.Renderer, plot: core.Rect, values: []const f32, bottom: f32, top: f32, color: core.Color) void {
     if (values.len < 2) return;
     const step = plot.width / @as(f32, profiler.sample_history_length - 1);
     var previous_x = plot.x + plot.width;
@@ -534,13 +534,13 @@ fn drawSamples(renderer: *kit.Renderer, plot: kit.Rect, values: []const f32, bot
     }
 }
 
-fn levelY(plot: kit.Rect, value: f32, bottom: f32, top: f32) f32 {
+fn levelY(plot: core.Rect, value: f32, bottom: f32, top: f32) f32 {
     const fraction = std.math.clamp((value - bottom) / @max(top - bottom, 1e-6), 0, 1);
     return plot.y + plot.height - fraction * plot.height;
 }
 
 /// A dashed line across the plot, `fraction` of the way up.
-fn drawDashedLevel(renderer: *kit.Renderer, plot: kit.Rect, fraction: f32, color: kit.Color) void {
+fn drawDashedLevel(renderer: *core.Renderer, plot: core.Rect, fraction: f32, color: core.Color) void {
     const y = plot.y + plot.height - fraction * plot.height;
     var x = plot.x;
     while (x < plot.x + plot.width) : (x += 8) {
@@ -549,7 +549,7 @@ fn drawDashedLevel(renderer: *kit.Renderer, plot: kit.Rect, fraction: f32, color
 }
 
 /// The value at the plot's top, faintly, in its top right corner.
-fn drawScaleLabel(renderer: *kit.Renderer, fonts: Fonts, plot: kit.Rect, top: f32, unit: []const u8) void {
+fn drawScaleLabel(renderer: *core.Renderer, fonts: Fonts, plot: core.Rect, top: f32, unit: []const u8) void {
     var buffer: [24]u8 = undefined;
     const text = if (unit.len == 0) formatCount(&buffer, @intFromFloat(top)) else print(&buffer, "{d} {s}", .{ trimmed(top), unit });
     const width = fonts.code.measureLineWidth(text);
@@ -564,7 +564,7 @@ fn charted(entry: profiler.Entry) bool {
     return entry.kind == .section and !std.mem.eql(u8, entry.name, "waiting") and !std.mem.eql(u8, entry.name, "overlay");
 }
 
-fn seriesColor(id: usize) kit.Color {
+fn seriesColor(id: usize) core.Color {
     return theme.profiler_series[id % theme.profiler_series.len];
 }
 

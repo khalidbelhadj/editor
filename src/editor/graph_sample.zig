@@ -17,7 +17,7 @@ pub const functions = [_]Function{
     .{ .type_name = "Editor", .name = "handleInput", .file = "editor.zig", .first_line_number = 598, .first_line = 2, .last_line = 12, .source =
     \\    }
     \\
-    \\    pub fn handleInput(self: *Editor, events: []const kit.InputEvent) void {
+    \\    pub fn handleInput(self: *Editor, events: []const core.InputEvent) void {
     \\        for (events) |event| switch (event) {
     \\            .typed_character => |character| {
     \\                self.runCommand(&text_view.commands.self_insert, character);
@@ -33,7 +33,7 @@ pub const functions = [_]Function{
     },
     .{ .type_name = "Editor", .name = "lookUpKey", .file = "editor.zig", .first_line_number = 640, .first_line = 1, .last_line = 7, .source =
     \\
-    \\    fn lookUpKey(self: *Editor, key: kit.Key) ?command.Binding {
+    \\    fn lookUpKey(self: *Editor, key: core.Key) ?command.Binding {
     \\        const focus = self.focus();
     \\        for (focus.keymap) |binding| {
     \\            if (binding.matches(key)) return binding;

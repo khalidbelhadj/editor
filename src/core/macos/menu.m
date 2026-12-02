@@ -10,6 +10,6 @@ static void remove_shortcuts(NSMenu *menu) {
     }
 }
 
-void kit_remove_menu_shortcuts(void) {
+void core_remove_menu_shortcuts(void) {
     remove_shortcuts(NSApp.mainMenu);
 }

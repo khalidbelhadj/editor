@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetches tree-sitter's core library into deps/tree-sitter, which build.zig compiles into
-# the kit (it's plain C, so there's nothing to build separately). It parses files into
+# the core (it's plain C, so there's nothing to build separately). It parses files into
 # syntax trees, reparses them as they're edited, and runs queries over them.
 #
 # Grammars (one per language) aren't fetched here: the editor downloads and builds them
