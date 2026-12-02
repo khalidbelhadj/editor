@@ -4,11 +4,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // SDL3, built from source into deps/sdl by scripts/build-sdl.sh (it has a resize fix
-    // that's not in a release yet). For Homebrew's SDL: zig build -Dsdl-prefix=/opt/homebrew
-    const sdl_prefix = b.option([]const u8, "sdl-prefix", "SDL3 install prefix") orelse b.pathFromRoot("deps/sdl");
-    const sdl_include = b.pathJoin(&.{ sdl_prefix, "include" });
-    const sdl_lib = b.pathJoin(&.{ sdl_prefix, "lib" });
+    // SDL3, compiled from vendor/sdl into a static library (see `addSdl`).
+    const sdl = addSdl(b, target);
 
     // The profiler (C-c p shows it): on in Debug builds, compiled out entirely otherwise.
     // zig build -Dprofiling=true (or false) to choose.
@@ -22,10 +19,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    c_headers.addIncludePath(.{ .cwd_relative = sdl_include });
-    // tree-sitter's core library, fetched into deps/tree-sitter by scripts/fetch-tree-sitter.sh.
+    c_headers.addIncludePath(b.path(sdl_folder ++ "/include"));
+    c_headers.addIncludePath(b.path("vendor/stb"));
+    // tree-sitter v0.27.2, the core library only (lib/ from its repository), in vendor/tree-sitter.
     // Grammars aren't built in: they're installed at runtime (see src/editor/grammars.zig).
-    const tree_sitter = "deps/tree-sitter/lib";
+    const tree_sitter = "vendor/tree-sitter";
     c_headers.addIncludePath(b.path(tree_sitter ++ "/include"));
 
     // The reusable core: window, GPU, drawing, animation. Apps import it as "core".
@@ -39,13 +37,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options.createModule() },
         },
     });
-    core.addLibraryPath(.{ .cwd_relative = sdl_lib });
-    core.addRPath(.{ .cwd_relative = sdl_lib });
-    // Not via pkg-config, which would find Homebrew's SDL instead of ours.
-    core.linkSystemLibrary("SDL3", .{ .use_pkg_config = .no });
+    core.linkLibrary(sdl);
     // stb_truetype: turns .ttf fonts into letter images. Always optimized; it's not our code.
     core.addCSourceFile(.{
-        .file = b.path("src/core/vendor/stb_truetype.c"),
+        .file = b.path("vendor/stb/stb_truetype.c"),
         .flags = &.{ "-O2", "-fno-sanitize=undefined" },
     });
     // tree-sitter's core, as one C file. Always optimized; it's not our code.
@@ -98,3 +93,53 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_cmd.addArgs(args);
     b.step("run", "Run the demo").dependOn(&run_cmd.step);
 }
+
+/// Where SDL's sources were copied in: main as of 2026-11-25 (commit 3ebae2a704f9), for a
+/// live-resize fix on macOS that isn't in a release yet. Folders for other platforms
+/// (Windows, Linux, consoles, ...) and SDL's tests weren't copied.
+const sdl_folder = "vendor/sdl";
+
+/// SDL3 as a static library, compiled from `sdl_folder` with SDL's own macOS config
+/// (include/build_config/SDL_build_config_macos.h), the same one its Xcode project uses.
+/// The file list is in vendor/sdl/files.zig.
+fn addSdl(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const sdl_files = @import("vendor/sdl/files.zig");
+    const sdl = b.addLibrary(.{
+        .name = "SDL3",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            // Always optimized; it's not our code.
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+    const module = sdl.root_module;
+    module.addIncludePath(b.path(sdl_folder ++ "/include"));
+    module.addIncludePath(b.path(sdl_folder ++ "/include/build_config"));
+    module.addIncludePath(b.path(sdl_folder ++ "/src"));
+    module.addIncludePath(b.path(sdl_folder ++ "/src/video/khronos"));
+    module.addCSourceFiles(.{
+        .root = b.path(sdl_folder),
+        .files = &sdl_files.c_files,
+        .flags = &.{ "-fno-sanitize=undefined", "-fvisibility=hidden", "-Wno-deprecated-declarations" },
+    });
+    module.addCSourceFiles(.{
+        .root = b.path(sdl_folder),
+        .files = &sdl_files.objc_files,
+        .flags = &.{ "-fobjc-arc", "-fno-sanitize=undefined", "-fvisibility=hidden", "-Wno-deprecated-declarations" },
+    });
+    for (sdl_frameworks) |framework| module.linkFramework(framework, .{});
+    module.linkFramework("GameController", .{ .weak = true });
+    module.linkFramework("CoreHaptics", .{ .weak = true });
+    module.linkFramework("UniformTypeIdentifiers", .{ .weak = true });
+    module.linkFramework("UserNotifications", .{ .weak = true });
+    return sdl;
+}
+
+/// The macOS frameworks SDL's drivers call into.
+const sdl_frameworks = [_][]const u8{
+    "AudioToolbox",   "AVFoundation", "Carbon",     "Cocoa",         "CoreAudio",
+    "CoreFoundation", "CoreMedia",    "CoreVideo",  "ForceFeedback", "Foundation",
+    "IOKit",          "Metal",        "QuartzCore", "Security",
+};

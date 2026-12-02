@@ -1,5 +1,5 @@
 #include <SDL3/SDL.h>
-#include "vendor/stb_truetype.h"
+#include <stb_truetype.h>
 #include "macos/title_bar.h"
 #include "macos/live_resize.h"
 #include "macos/menu.h"
