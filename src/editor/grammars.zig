@@ -59,6 +59,7 @@ pub const installable = [_]Installable{
     .{ .name = "tsx", .repository = "https://github.com/tree-sitter/tree-sitter-typescript", .version = "v0.23.2", .path = "tsx", .queries_path = "", .inherits = &.{"javascript"} },
     .{ .name = "html", .repository = "https://github.com/tree-sitter/tree-sitter-html", .version = "v0.23.2" },
     .{ .name = "css", .repository = "https://github.com/tree-sitter/tree-sitter-css", .version = "v0.25.0" },
+    .{ .name = "java", .repository = "https://github.com/tree-sitter/tree-sitter-java", .version = "v0.23.5" },
 };
 
 /// Which grammar colours each language, and patterns to add after the grammar's own
@@ -100,7 +101,62 @@ pub const language_grammars = [_]LanguageGrammar{
     .{ .language = .tsx, .grammar = "tsx", .extra_highlights = jsx_highlights, .definitions = typescript_definitions },
     .{ .language = .html, .grammar = "html" },
     .{ .language = .css, .grammar = "css" },
+    .{ .language = .java, .grammar = "java", .extra_highlights = java_highlights, .definitions = java_definitions },
 };
+
+// Java's own highlighting names classes, interfaces and enums where they're declared;
+// these add the newer declarations it leaves out: records, and annotation types.
+const java_highlights =
+    \\(record_declaration name: (identifier) @type)
+    \\(annotation_type_declaration name: (identifier) @type)
+    \\
+;
+
+// Java's definitions: classes, interfaces, enums, records and annotation types; their
+// methods and constructors, fields and enum constants; and in a method, its parameters
+// and local variables (a lambda's and a catch's too). An import names a class defined
+// elsewhere, by the last part of its name (`Element` in `org.jsoup.nodes.Element`).
+//
+// A class body is a scope anyone can reach (`Element.text` from outside); a method, a
+// lambda and a block keep their locals to themselves.
+const java_definitions =
+    \\(program) @scope
+    \\(class_body) @scope
+    \\(interface_body) @scope
+    \\(enum_body) @scope
+    \\(annotation_type_body) @scope
+    \\(method_declaration) @scope.local
+    \\(constructor_declaration) @scope.local
+    \\(compact_constructor_declaration) @scope.local
+    \\(lambda_expression) @scope.local
+    \\(block) @scope.local
+    \\(for_statement) @scope.local
+    \\(enhanced_for_statement) @scope.local
+    \\(catch_clause) @scope.local
+    \\(try_with_resources_statement) @scope.local
+    \\(class_declaration name: (identifier) @name) @definition.type
+    \\(interface_declaration name: (identifier) @name) @definition.type
+    \\(enum_declaration name: (identifier) @name) @definition.type
+    \\(record_declaration name: (identifier) @name) @definition.type
+    \\(annotation_type_declaration name: (identifier) @name) @definition.type
+    \\(method_declaration name: (identifier) @name) @definition.function
+    \\(constructor_declaration name: (identifier) @name) @definition.function
+    \\(annotation_type_element_declaration name: (identifier) @name) @definition.function
+    \\(field_declaration declarator: (variable_declarator name: (identifier) @name)) @definition.field
+    \\; An interface's fields are constants (implicitly static final).
+    \\(constant_declaration declarator: (variable_declarator name: (identifier) @name)) @definition.constant
+    \\(enum_constant name: (identifier) @name) @definition.constant
+    \\(local_variable_declaration declarator: (variable_declarator name: (identifier) @name)) @definition.variable
+    \\(enhanced_for_statement name: (identifier) @name) @definition.variable
+    \\(catch_formal_parameter name: (identifier) @name) @definition.variable
+    \\(resource name: (identifier) @name) @definition.variable
+    \\(formal_parameter name: (identifier) @name) @definition.parameter
+    \\(spread_parameter (variable_declarator name: (identifier) @name)) @definition.parameter
+    \\(lambda_expression parameters: (identifier) @name) @definition.parameter
+    \\(inferred_parameters (identifier) @name) @definition.parameter
+    \\(import_declaration (scoped_identifier name: (identifier) @name)) @definition.import
+    \\
+;
 
 // JavaScript's definitions: functions (a function kept in a const counts), classes,
 // methods, variables and parameters. Imports name things defined elsewhere.

@@ -16,6 +16,9 @@
 
 const std = @import("std");
 
+/// One thing in a line being laid out: what it asks for (its size, minimum, grow and
+/// shrink order), and where `line` put it (`start`, `length`). The caller makes an array
+/// of these for each line, each time it lays one out.
 pub const Item = struct {
     /// The size it would like.
     size: f32,

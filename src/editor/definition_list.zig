@@ -16,6 +16,8 @@ const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
 const definitions = @import("definitions.zig");
 
+/// One row of the list: one place the name might be defined, with its line ready to
+/// draw in colour and where to jump to if it's picked.
 pub const Entry = struct {
     /// The definition's line, trimmed, and each byte's colour (null without a grammar).
     name: []const u8,
@@ -27,6 +29,12 @@ pub const Entry = struct {
     position: usize,
 };
 
+/// The list M-. opens in the minibuffer when it finds several places a name might be
+/// defined: one of the minibuffer's sources (`Minibuffer.Source.definition_list`), made
+/// fresh by the editor each time and gone when the minibuffer closes.
+///
+/// It holds the name being looked for and one `Entry` per place, all copied into its own
+/// arena. Picking one jumps there.
 pub const DefinitionList = struct {
     arena: std.heap.ArenaAllocator,
     /// The name being looked for, for the prompt.

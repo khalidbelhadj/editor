@@ -9,6 +9,9 @@
 
 const std = @import("std");
 
+/// The bytes of one buffer's text, stored with a gap (see above): one allocation, with
+/// the gap between `gap_start` and `gap_end`. It knows nothing about lines, undo or
+/// files; it lives inside a `Buffer` (one each), which does all of that on top.
 pub const GapBuffer = struct {
     bytes: []u8 = &.{},
     gap_start: usize = 0,

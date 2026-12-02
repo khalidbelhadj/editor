@@ -23,6 +23,13 @@ pub const Glyph = struct {
     advance_in_pixels: f32,
 };
 
+/// One font file loaded at one size (`App.loadFont`): the same .ttf at another size, or
+/// in bold, is another `Font`. Whoever loads it owns it and frees it with `App.freeFont`;
+/// the editor loads a handful at start-up (code, bold code, titles, the minimap).
+///
+/// It holds the glyph atlas (every printable ASCII letter drawn once into one GPU
+/// texture), where each letter sits in it and how to place it, the line's measurements,
+/// and the font file itself, kept for kerning between letters.
 pub const Font = struct {
     atlas: draw.Image,
     glyphs: [baked_character_count]Glyph,

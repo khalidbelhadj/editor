@@ -32,6 +32,9 @@ const run_gap = 8;
 /// How many columns the line numbers take.
 const line_number_columns = 6;
 
+/// One row as laid out on screen: a file's header or one of its result lines, with where
+/// it sits (top and height, in points) and which file and line it is. Laid out again
+/// whenever the results change.
 const Row = struct {
     kind: enum { header, line },
     top: f32,
@@ -43,6 +46,13 @@ const Row = struct {
 /// Which result line to open.
 pub const ResultId = struct { file_index: usize, line_index: usize };
 
+/// The search results buffer: a buffer in the buffer list (C-x b) showing one project
+/// search (C-x p s, or C-c C-o from C-s for one file). There's at most one: a new search
+/// replaces it.
+///
+/// It holds the search's results (`results`, run again with g), each line's syntax
+/// colours, the rows they're laid out in, which match is selected, and how far it's
+/// scrolled. The keys shared by every results buffer are `commands` and `keymap` below.
 pub const ResultsView = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -301,6 +311,7 @@ pub const ResultsView = struct {
 
 // ---- Commands ----
 
+/// The commands for the search results buffer (bound in `keymap` below, and in M-x).
 pub const commands = struct {
     pub const next_match = Command{ .name = "search-results-next", .description = "Move to the next match", .run = nextMatch };
     pub const previous_match = Command{ .name = "search-results-previous", .description = "Move to the previous match", .run = previousMatch };

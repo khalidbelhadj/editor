@@ -21,6 +21,15 @@ const Command = command.Command;
 const Context = command.Context;
 const bind = command.bind;
 
+/// One commit open as a buffer: a buffer in the buffer list (C-x b) showing a single
+/// commit, opened with RET on a commit under the git status's "Recent commits". Each
+/// commit opened makes another `CommitView`; opening the same commit again finds the
+/// existing one.
+///
+/// It holds the repository's top directory, the commit's details as read from git once
+/// when it's opened (`details`: message, author, date and changed files), which file is
+/// selected, and how far it's scrolled. The keys shared by every commit buffer are
+/// `commands` and `keymap` below.
 pub const CommitView = struct {
     allocator: std.mem.Allocator,
     font: *const kit.Font,
@@ -185,6 +194,7 @@ pub const CommitView = struct {
 
 // ---- Commands ----
 
+/// The commands for a commit buffer (bound in `keymap` below, and in M-x).
 pub const commands = struct {
     pub const next_file = Command{ .name = "commit-next-file", .description = "Move to the next file", .run = nextFile };
     pub const previous_file = Command{ .name = "commit-previous-file", .description = "Move to the previous file", .run = previousFile };

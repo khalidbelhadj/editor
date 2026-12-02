@@ -13,6 +13,11 @@ const directory = @import("directory.zig");
 const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
 
+/// The minibuffer's list for C-x C-f (and for picking a directory to find files under),
+/// as a minibuffer source: one directory's entries, which typing filters. It holds the
+/// directory being browsed and its listing, both replaced as "/" and Backspace move
+/// between directories, so one browser lasts the whole time the minibuffer is open. Made
+/// fresh each time; it belongs to the minibuffer, which frees it when it closes.
 pub const FileBrowser = struct {
     allocator: std.mem.Allocator,
     purpose: Purpose,
@@ -20,6 +25,8 @@ pub const FileBrowser = struct {
     directory_path: []u8,
     listing: directory.Listing,
 
+    /// What the browser is for, which decides what it lists and what Return does: opening
+    /// a file (C-x C-f), or picking a directory to find files under.
     pub const Purpose = enum { find_file, pick_directory };
 
     pub fn init(allocator: std.mem.Allocator, directory_path: []const u8, purpose: Purpose) !FileBrowser {

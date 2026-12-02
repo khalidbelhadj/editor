@@ -17,19 +17,32 @@ const directory = @import("directory.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const buffer_module = @import("buffer.zig");
 const Buffer = buffer_module.Buffer;
-const settings_module = @import("settings.zig");
-const Setting = settings_module.Setting;
-const Settings = settings_module.Settings;
+const variables_module = @import("variables.zig");
+const Variable = variables_module.Variable;
+const Variables = variables_module.Variables;
 const Marker = buffer_module.Marker;
 const command = @import("command.zig");
 const Command = command.Command;
 const Context = command.Context;
 const bind = command.bind;
 const CursorLook = @import("editor.zig").CursorLook;
+const FoldList = @import("fold_list.zig").FoldList;
 const session = @import("session.zig");
 const structure = @import("structure.zig");
 const definitions = @import("definitions.zig");
 
+/// One view of a file on screen, for editing: where the cursor and mark are, how far it's
+/// scrolled, and what's worked out to draw it. (Emacs calls this a window showing a
+/// buffer.) The text itself is the `FileBuffer` it points at (`file`), shared with every
+/// other view of that file; the cursor and mark are markers in that file's `Buffer`, so
+/// they stay in place through edits made from any view.
+///
+/// There's one per pane showing a file (`Pane.text_view`), made when the pane shows the
+/// file and freed when it shows something else; the minibuffer's input and each side of
+/// a diff have one too. Besides the cursor, mark and scroll, it holds this view's own
+/// state: an incremental search in progress, its folds, focus mode's fade, the flash
+/// where M-. landed, the syntax tree panel (C-c t), and what the last draw worked out
+/// (rows, sticky lines, where the fold markers are) for the mouse and the next frame.
 pub const TextView = struct {
     allocator: std.mem.Allocator,
     /// The file this is a view of, shared with any other pane showing it.
@@ -71,9 +84,9 @@ pub const TextView = struct {
     /// Where it was last drawn (zero until it has been): for working out where its text
     /// is on screen between draws (the lines from calls to a graph beside it).
     last_area: kit.Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
-    /// The settings it's drawn with (line numbers, wrapping, guides, ...). Set by the
+    /// The variables it's drawn with (line numbers, wrapping, guides, ...). Set by the
     /// editor before each draw; the defaults until then.
-    settings: *const Settings = &settings_module.defaults,
+    variables: *const Variables = &variables_module.defaults,
     focus: Focus = .{},
     /// The screen rows the lines are drawn as (see "Rows" below).
     rows: Rows = .{},
@@ -104,6 +117,9 @@ pub const TextView = struct {
     folds: std.ArrayList(Fold) = .empty,
     /// Changed whenever a fold is added or removed, so the rows are worked out again.
     folds_version: u64 = 0,
+    /// Set when a pane starts showing the file: on the first draw with a syntax tree, what
+    /// `fold-on-open` names gets folded (see `foldOnOpen`).
+    folds_on_open_pending: bool = false,
     /// What the minimap shows while lines are folded: the lines still showing, and a
     /// band on each folded one (see `minimapColumn`).
     minimap_lines: std.ArrayList(usize) = .empty,
@@ -122,6 +138,8 @@ pub const TextView = struct {
     sticky_lines: [max_sticky_lines]usize = undefined,
     sticky_line_count: usize = 0,
 
+    /// One folded part of this view (C-c C-f): the lines from `start`'s down to `end`'s,
+    /// shown as just the first. Markers, so it moves with edits. Kept in `folds`.
     const Fold = struct { start: Marker, end: Marker };
 
     /// What focus mode keeps lit, and the fade from what it lit before (see `updateFocus`).
@@ -164,9 +182,12 @@ pub const TextView = struct {
             return self.current != null or self.previous != null;
         }
     };
+    /// Something drawn that a click folds or unfolds (a folded line's pill, or the chevron
+    /// beside a line): where it is on screen, and which line it's for. Made each draw.
     const FoldMarker = struct { rect: kit.Rect, line: usize };
     const max_sticky_lines = 4;
 
+    /// A line lit up for a moment (`flashLine`, after M-.), and how long until it fades.
     const Flash = struct { line: usize, seconds_left: f32 };
     const flash_seconds = 0.7;
 
@@ -196,7 +217,7 @@ pub const TextView = struct {
     // ---- Structure: selecting, moving and folding by the syntax tree (structure.zig) ----
 
     /// The syntax tree's top node, up to date with the text, or null without a grammar.
-    fn syntaxRoot(self: *TextView) ?kit.c.TSNode {
+    pub fn syntaxRoot(self: *TextView) ?kit.c.TSNode {
         const tree = if (self.file.syntax_tree) |*tree| tree else return null;
         tree.update(&self.file.buffer);
         return tree.root();
@@ -331,15 +352,18 @@ pub const TextView = struct {
         return .folded;
     }
 
-    /// Folds every function's body (its lines after the first). Returns how many.
-    pub fn foldAllFunctions(self: *TextView, root: kit.c.TSNode) !usize {
+    /// C-c C-h: folds everything of `kind` (each function, or comment, or block of
+    /// imports...), adding to what's already folded: so "functions", then "comments",
+    /// leaves both folded. What's already folded on a line stays as it is. Returns how
+    /// many folds it added.
+    pub fn foldAllOf(self: *TextView, root: kit.c.TSNode, kind: structure.FoldKind) !usize {
+        const tree = self.file.syntax_tree orelse return 0;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         var count: usize = 0;
-        for (try self.functionRanges(arena.allocator(), root)) |function| {
-            const first_line = self.file.buffer.lineOf(function.start);
-            if (self.file.buffer.lineOf(function.end) <= first_line or self.foldStartingOn(first_line) != null) continue;
-            try self.addFold(function);
+        for (try structure.foldsOfKind(arena.allocator(), tree.grammar, self.file.buffer.contiguousText(), root, kind)) |range| {
+            if (self.foldStartingOn(self.file.buffer.lineOf(range.start)) != null) continue;
+            try self.addFold(range);
             count += 1;
         }
         // The cursor moves out of what's now hidden.
@@ -349,6 +373,25 @@ pub const TextView = struct {
         return count;
     }
 
+    /// A pane just started showing the file: folds every kind `fold-on-open` names (imports,
+    /// comments, ...), as C-c C-h would. Waits for the syntax tree, since that's what finds
+    /// them; a file without a grammar never has one, and is left as it is.
+    fn foldOnOpen(self: *TextView) void {
+        const root = self.syntaxRoot() orelse return;
+        self.folds_on_open_pending = false;
+        const kinds = self.variables.get(fold_on_open);
+        for (std.enums.values(structure.FoldKind)) |kind| {
+            if (kinds.contains(kind)) _ = self.foldAllOf(root, kind) catch 0;
+        }
+    }
+
+    /// How many folds each kind would make in this file, for C-c C-h's list.
+    pub fn foldCounts(self: *TextView, memory: std.mem.Allocator, root: kit.c.TSNode) !std.EnumArray(structure.FoldKind, usize) {
+        const tree = self.file.syntax_tree orelse return .initFill(0);
+        return structure.foldCounts(memory, tree.grammar, self.file.buffer.contiguousText(), root);
+    }
+
+    /// C-c C-s: opens every fold.
     pub fn unfoldAll(self: *TextView) void {
         while (self.folds.items.len > 0) self.removeFold(self.folds.items.len - 1);
     }
@@ -380,20 +423,51 @@ pub const TextView = struct {
         // The last folded line, trimmed: how the fold ends.
         var last_line = line + 1;
         while (last_line + 2 < self.rows.line_first_rows.items.len and self.rows.line_first_rows.items[last_line + 1] == self.rows.line_first_rows.items[last_line + 2]) last_line += 1;
-        const ending_text = std.mem.trim(u8, self.file.buffer.read(self.file.buffer.lineStart(last_line), self.file.buffer.lineEnd(last_line)) catch "", " \t\r");
-        const ending = if (ending_text.len <= 12) ending_text else "";
         // `{ 42 }`: the pill stands for the hidden lines, and says how many, between the
         // brackets either side of it, which are drawn as ordinary text.
         var count_buffer: [24]u8 = undefined;
         const label = std.fmt.bufPrint(&count_buffer, "{d}", .{last_line - line}) catch "...";
         const space = self.font.measureLineWidth(" ");
         const padding = space / 2;
-        const x = row.text_left + layout.x_offsets[layout.text.len] + space;
+        var x = row.text_left + layout.x_offsets[layout.text.len] + space;
+        // A comment whose first line is just its opener (`/**`): its first line of text
+        // after it, so the folded line says what the comment's about.
+        if (self.commentSummary(line, last_line)) |summary| {
+            renderer.drawText(self.font, summary, x, y, theme.syntax_comment);
+            x += self.font.measureLineWidth(summary) + space;
+        }
         const rect: kit.Rect = .{ .x = x, .y = y + 1, .width = self.font.measureLineWidth(label) + 2 * padding, .height = self.lineHeight() - 2 };
         renderer.drawRect(rect, .{ .fill_color = theme.fold_marker_background, .corner_radii = kit.draw.allCornerRadii(4) });
         renderer.drawText(self.font, label, x + padding, y, theme.title_text);
+        // Read last: a buffer read is only good until the next one (`commentSummary` reads).
+        const ending_text = std.mem.trim(u8, self.file.buffer.read(self.file.buffer.lineStart(last_line), self.file.buffer.lineEnd(last_line)) catch "", " \t\r");
+        const ending = if (ending_text.len <= 12) ending_text else "";
         if (ending.len > 0) renderer.drawText(self.font, ending, rect.x + rect.width + space, y, theme.text);
         self.fold_markers.append(self.allocator, .{ .rect = rect, .line = line }) catch {};
+    }
+
+    /// For a folded comment whose first line is only its opener (`/**`, `/*`): its first
+    /// line with text, without the ` * ` that starts each line inside it. Null for any
+    /// other fold (its first line says what it is already). Good until the buffer's next read.
+    ///
+    ///   /**                              /** Returns the element's text. {3} */
+    ///    * Returns the element's text.
+    ///    * ...                   ->
+    ///    */
+    fn commentSummary(self: *TextView, first_line: usize, last_line: usize) ?[]const u8 {
+        const buffer = &self.file.buffer;
+        const opener = std.mem.trim(u8, buffer.read(buffer.lineStart(first_line), buffer.lineEnd(first_line)) catch return null, " \t\r");
+        const openers = [_][]const u8{ "/**", "/*", "/*!" };
+        for (openers) |candidate| {
+            if (std.mem.eql(u8, opener, candidate)) break;
+        } else return null;
+        var line = first_line + 1;
+        while (line < last_line) : (line += 1) {
+            const text = buffer.read(buffer.lineStart(line), buffer.lineEnd(line)) catch return null;
+            const content = std.mem.trim(u8, std.mem.trimStart(u8, std.mem.trim(u8, text, " \t\r"), "*"), " \t");
+            if (content.len > 0) return content;
+        }
+        return null;
     }
 
     /// The first lines of what the top of the view is inside (its struct, its function,
@@ -432,7 +506,7 @@ pub const TextView = struct {
     fn drawStickyLines(self: *TextView, renderer: *kit.Renderer, area: kit.Rect, cursor_line: usize) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
-        self.sticky_line_count = if (self.settings.get(sticky_lines)) self.findStickyLines(&self.sticky_lines) else 0;
+        self.sticky_line_count = if (self.variables.get(sticky_lines)) self.findStickyLines(&self.sticky_lines) else 0;
         if (self.sticky_line_count == 0) return;
         const line_height = self.lineHeight();
         // Always a row per pinned line: the text scrolls under them, like off the top of
@@ -445,7 +519,7 @@ pub const TextView = struct {
         for (self.sticky_lines[0..self.sticky_line_count], 0..) |line, index| {
             const y = area.y + @as(f32, @floatFromInt(index)) * line_height;
             const line_start = self.file.buffer.lineStart(line);
-            if (self.settings.get(line_numbers)) self.drawLineNumber(renderer, line_start, cursor_line, self.textLeft(area), y);
+            if (self.variables.get(line_numbers)) self.drawLineNumber(renderer, line_start, cursor_line, self.textLeft(area), y);
             renderer.setClip(self.textRegion(area));
             const layout = self.layoutRow(self.rowOfPosition(line_start)) catch continue;
             const kinds = if (self.file.syntax_tree) |*tree| tree.highlight(&self.file.buffer, layout.start, layout.start + layout.text.len) else &[_]syntax.TokenKind{};
@@ -543,7 +617,7 @@ pub const TextView = struct {
     /// around it lights the whole file. A change fades over `Focus.fade_seconds`.
     fn updateFocus(self: *TextView, seconds: f32) void {
         const focus = &self.focus;
-        if (!self.settings.get(focus_mode) or self.file.syntax_tree == null) {
+        if (!self.variables.get(focus_mode) or self.file.syntax_tree == null) {
             focus.* = .{ .functions = focus.functions, .containers = focus.containers, .edit_count = focus.edit_count };
             return;
         }
@@ -832,7 +906,7 @@ pub const TextView = struct {
     /// last time. While wrapping is off with nothing folded (or before the first draw),
     /// rows are just lines.
     fn updateRows(self: *TextView) void {
-        const width: f32 = if (self.settings.get(wrap_lines) and self.wrap_width > 0) self.wrap_width else 0;
+        const width: f32 = if (self.variables.get(wrap_lines) and self.wrap_width > 0) self.wrap_width else 0;
         if (width == 0 and self.folds.items.len == 0) {
             self.rows.wraps = false;
             return;
@@ -1177,6 +1251,7 @@ pub const TextView = struct {
         defer zone.end();
         const section = kit.profiler.section("text");
         defer section.end();
+        if (self.folds_on_open_pending) self.foldOnOpen();
         const frame = self.updateForFrame(area, scroll_delta_in_points, scroll_delta_x_in_points, seconds_since_last_frame, mouse);
         const offset = self.scroll.offset_in_points;
         // Only the rows that can be on screen.
@@ -1191,12 +1266,12 @@ pub const TextView = struct {
         // ---- 1. The gutter: git's marks, then the line numbers ----
 
         // Git's marks beside changed lines, at the left edge, before the line numbers.
-        if (self.settings.get(git_gutter) and self.file.git_gutter.state != .none) {
+        if (self.variables.get(git_gutter) and self.file.git_gutter.state != .none) {
             self.file.git_gutter.update(self.file.allocator, &self.file.buffer);
             for (first_row..last_row + 1) |row| self.drawGitMark(renderer, row, area.x, area.y + self.rowTop(row) - offset);
         }
         // The line numbers stay put; the text scrolls sideways under its own clip.
-        if (self.settings.get(line_numbers)) for (first_row..last_row + 1) |row| {
+        if (self.variables.get(line_numbers)) for (first_row..last_row + 1) |row| {
             if (!self.isFirstRowOfLine(row)) continue;
             self.drawLineNumber(renderer, self.rowRange(row).start, cursor_line, self.textLeft(area), area.y + self.rowTop(row) - offset);
         };
@@ -1221,7 +1296,7 @@ pub const TextView = struct {
             self.findCopies(selected, .{ .start = self.rowRange(first_row).start, .end = self.rowRange(last_row).end }, &occurrence_buffer)
         else &.{} else &.{};
         var guide_rows_buffer: [max_guide_rows]IndentGuides.RowGuides = undefined;
-        const guides: IndentGuides = if (self.settings.get(indent_guides)) self.indentGuides(first_row, last_row, &guide_rows_buffer) else .{ .first_row = first_row, .rows = &.{} };
+        const guides: IndentGuides = if (self.variables.get(indent_guides)) self.indentGuides(first_row, last_row, &guide_rows_buffer) else .{ .first_row = first_row, .rows = &.{} };
         const space_width = self.font.measureLineWidth(" ");
 
         var widest_row: f32 = 0;
@@ -1244,7 +1319,7 @@ pub const TextView = struct {
                 color[3] *= flash.seconds_left / flash_seconds;
                 renderer.drawRect(.{ .x = area.x, .y = row.top, .width = area.width, .height = row.height }, .{ .fill_color = color });
             };
-            if (self.settings.get(highlight_folded_lines) and self.rows.wraps) self.drawFoldedLineTint(renderer, row);
+            if (self.variables.get(highlight_folded_lines) and self.rows.wraps) self.drawFoldedLineTint(renderer, row);
             // With the tree panel open: the node the cursor is in, faintly.
             if (self.tree_panel) |*panel| if (panel.cursorNodeRange()) |node| {
                 drawRangeOnRow(renderer, .{ .start = node.start, .end = node.end }, row, theme.hover_background);
@@ -1260,7 +1335,7 @@ pub const TextView = struct {
             self.drawRow(renderer, layout, if (has_kinds) visible_kinds[layout.start - kinds_start ..][0..layout.text.len] else null, text_left, row.top);
 
             // In front of the text.
-            switch (self.settings.get(whitespace)) {
+            switch (self.variables.get(whitespace)) {
                 .off => {},
                 .all => self.drawWhitespace(renderer, row, .{ .start = layout.start, .end = layout.start + layout.text.len }, region),
                 .trailing => self.drawWhitespace(renderer, row, self.trailingWhitespace(layout.start), region),
@@ -1308,15 +1383,15 @@ pub const TextView = struct {
         // ---- Measuring ----
 
         // Line numbers take a column on the left; rows wrap at the scrollbar (or minimap).
-        self.gutter_width = if (self.settings.get(line_numbers)) self.lineNumberColumnWidth() else 0;
+        self.gutter_width = if (self.variables.get(line_numbers)) self.lineNumberColumnWidth() else 0;
         const right_edge_width = if (self.overlay_width > 0) self.overlay_width else theme.scrollbar_width;
         self.wrap_width = @max(self.font.measureLineWidth("m"), area.x + area.width - right_edge_width - theme.side_padding - self.textLeft(area));
         const content_height = self.contentHeight();
         // Sideways: only without wrapping, as far as the widest row (or the cursor) needs.
         const character_width = self.font.measureLineWidth("m");
         const text_width = self.wrap_width;
-        const cursor_x = if (self.settings.get(wrap_lines)) 0 else self.xOfPosition(self.cursor());
-        const content_width = if (self.settings.get(wrap_lines)) 0 else @max(self.widest_row, cursor_x) + 2 * character_width;
+        const cursor_x = if (self.variables.get(wrap_lines)) 0 else self.xOfPosition(self.cursor());
+        const content_width = if (self.variables.get(wrap_lines)) 0 else @max(self.widest_row, cursor_x) + 2 * character_width;
         self.scrolls_sideways = content_width > text_width;
         const text_region = self.textRegion(area);
 
@@ -1348,7 +1423,7 @@ pub const TextView = struct {
             // Not under the lines pinned along the top, either.
             const sticky_height = @as(f32, @floatFromInt(self.sticky_line_count)) * self.lineHeight();
             self.scroll.keepInView(self.rowTop(row) - self.rowHeight(row) - sticky_height, 3 * self.rowHeight(row) + sticky_height, area.height);
-            if (!self.settings.get(wrap_lines)) self.horizontal_scroll.keepInView(self.xOfPosition(self.cursor()) - 2 * character_width, 4 * character_width, text_width);
+            if (!self.variables.get(wrap_lines)) self.horizontal_scroll.keepInView(self.xOfPosition(self.cursor()) - 2 * character_width, 4 * character_width, text_width);
             self.cursor_moved = false;
         }
         self.scroll.update(scroll_delta_in_points, @max(0, content_height - area.height), seconds_since_last_frame);
@@ -1880,6 +1955,9 @@ const ScreenRow = struct {
     pane: kit.Rect,
 };
 
+/// One row of text laid out with the font: where it starts in the buffer, its text, and
+/// how far across each byte is drawn. Made by `layoutRow` when it's needed; it points
+/// into room the view reuses, so it's only good until the next row is laid out.
 pub const RowLayout = struct {
     /// The buffer position the row starts at.
     start: usize,
@@ -1911,12 +1989,18 @@ pub const RowLayout = struct {
 const Drag = struct {
     unit: Unit,
     anchor: Range,
+    /// What a drag selects by: characters (one click), words (a double click) or lines
+    /// (a triple click).
     const Unit = enum { character, word, line };
 };
 
-/// Incremental search state, like Emacs's isearch: each typed character searches again.
+/// A stretch of the buffer, as byte positions: [start, end).
 pub const Range = struct { start: usize, end: usize };
 
+/// What a line search (C-s, in the minibuffer) is looking for, as the main view shows it:
+/// the pattern, so every match on screen is highlighted, and the selected line's match,
+/// highlighted more. The editor sets it on the main view after each command while the
+/// search is open, and clears it when it closes.
 pub const SearchPreview = struct {
     /// Null while nothing (or an invalid regex) is typed.
     pattern: ?*const pattern_module.Pattern,
@@ -1936,6 +2020,10 @@ fn drawRangeOnRow(renderer: *kit.Renderer, range: Range, row: ScreenRow, color: 
     renderer.drawRect(.{ .x = left, .y = row.top, .width = right - left, .height = row.height }, .{ .fill_color = color });
 }
 
+/// An incremental search going on in one view, like Emacs's isearch (M-x search-forward
+/// or search-backward): what's typed so far, which way it goes, where the cursor started
+/// (C-g goes back there), and the current match. Held in `TextView.search` while the
+/// search lasts.
 pub const Search = struct {
     query_buffer: [max_query_length]u8 = undefined,
     query_length: usize = 0,
@@ -1948,11 +2036,14 @@ pub const Search = struct {
     failing: bool = false,
 
     pub const max_query_length = 256;
+    /// Which way the search looks for the next match from the cursor.
     pub const Direction = enum { forward, backward };
 };
 
 // ---- Commands ----
 
+/// The commands for editing a file (bound in `keymap` and `search_keymap` below, and in
+/// M-x).
 pub const commands = struct {
     pub const read_only_mode = Command{ .name = "toggle-read-only", .description = "Make the file read-only (look, don't touch), or editable again", .run = readOnlyMode };
     pub const self_insert = Command{ .name = "type-character", .description = "Insert the typed character", .run = selfInsert, .in_m_x = false };
@@ -1990,6 +2081,7 @@ pub const commands = struct {
     pub const kill_ring_save = Command{ .name = "copy", .description = "Copy the region", .run = killRingSave };
     pub const yank = Command{ .name = "paste", .description = "Paste the last cut or copy", .run = yankCommand };
     pub const save_buffer = Command{ .name = "save-file", .description = "Save the file", .run = saveBuffer };
+    pub const reload_file = Command{ .name = "reload-file", .description = "Read the file again from disk, dropping unsaved edits (undo brings them back)", .run = reloadFile };
     pub const undo = Command{ .name = "undo", .description = "Undo the last change (again to keep going)", .run = undoCommand };
     pub const expand_region = Command{ .name = "expand-selection", .description = "Select the next bigger thing: a name, its call, the statement, the block, the function...", .run = expandRegion };
     pub const contract_region = Command{ .name = "shrink-selection", .description = "Back down a step of expand-region", .run = contractRegion };
@@ -2001,7 +2093,7 @@ pub const commands = struct {
     pub const next_defun = Command{ .name = "next-function", .description = "Move to the start of the next function", .run = nextDefun };
     pub const mark_defun = Command{ .name = "select-function", .description = "Select the function the cursor's in", .run = markDefun };
     pub const fold_toggle = Command{ .name = "fold-toggle", .description = "Fold what starts on this line (or the block the cursor's in), or unfold it", .run = foldToggle };
-    pub const fold_all = Command{ .name = "fold-all", .description = "Fold every function's body", .run = foldAll };
+    pub const fold = Command{ .name = "fold", .description = "Fold everything of one kind: functions, types, comments, imports...", .run = foldOfKind };
     pub const unfold_all = Command{ .name = "unfold-all", .description = "Unfold everything", .run = unfoldAll_ };
     pub const treesit_explore = Command{ .name = "show-syntax-tree", .description = "Show the file's syntax tree beside it, following the cursor", .run = treesitExplore };
     pub const swiper = Command{ .name = "search-lines", .description = "Search the file's lines (a regex), jumping between matches", .run = swiperCommand };
@@ -2438,12 +2530,35 @@ pub const commands = struct {
 
     fn saveBuffer(context: *Context) !void {
         const text_view = view(context) orelse return;
-        if (!text_view.file.buffer.is_modified) return context.editor.showMessage("(No changes need to be saved)", .{});
-        try text_view.file.buffer.save();
+        const file = text_view.file;
+        if (!file.buffer.is_modified and file.disk_status != .deleted) return context.editor.showMessage("(No changes need to be saved)", .{});
+        // Someone else wrote the file since: saving would overwrite that, so it takes a
+        // second C-x C-s (or M-x reload-file to take theirs instead).
+        if (file.disk_status == .changed and context.previous_command != &commands.save_buffer) {
+            return context.editor.showMessage("{s} changed on disk: C-x C-s again to overwrite it, or M-x reload-file to take it", .{directory.lastPathComponent(file.path())});
+        }
+        try file.save();
         context.editor.projects.fileSaved(text_view.path());
         var path_buffer: [1024]u8 = undefined;
         const shown_path = directory.formatPathForDisplay(&path_buffer, text_view.path(), context.editor.home_path, false);
         context.editor.showMessage("Wrote {s}", .{shown_path});
+    }
+
+    /// M-x reload-file: the file as it is on disk now. Unsaved edits take a second
+    /// reload-file to drop (and undo brings them back even then).
+    fn reloadFile(context: *Context) !void {
+        const text_view = view(context) orelse return;
+        const file = text_view.file;
+        const name = directory.lastPathComponent(file.path());
+        if (file.path().len == 0) return context.editor.showMessage("Not a file on disk", .{});
+        if (file.buffer.is_modified and context.previous_command != &commands.reload_file) {
+            return context.editor.showMessage("{s} has unsaved edits: M-x reload-file again to drop them", .{name});
+        }
+        file.reload() catch |err| switch (err) {
+            error.FileNotFound => return context.editor.showMessage("{s} isn't on disk", .{name}),
+            else => return err,
+        };
+        context.editor.showMessage("Reloaded {s}", .{name});
     }
 
     /// C-x C-q: read-only (every edit says so instead) or editable again.
@@ -2562,10 +2677,19 @@ pub const commands = struct {
     }
 
     /// C-c C-h
-    fn foldAll(context: *Context) !void {
+    fn foldOfKind(context: *Context) !void {
         const text_view = view(context) orelse return;
         const root = syntaxRootFor(context, text_view) orelse return;
-        if (try text_view.foldAllFunctions(root) == 0) context.editor.showMessage("No functions to fold", .{});
+        var arena = std.heap.ArenaAllocator.init(context.editor.allocator);
+        defer arena.deinit();
+        const counts = try text_view.foldCounts(arena.allocator(), root);
+        const list = try FoldList.init(context.editor.allocator, counts);
+        if (list.entries.len == 0) {
+            var empty = list;
+            empty.deinit();
+            return context.editor.showMessage("Nothing here spans more than one line", .{});
+        }
+        try context.editor.openMinibuffer(.{ .fold_list = list });
     }
 
     /// C-c C-s
@@ -2725,7 +2849,7 @@ pub const single_line_keymap = single_line: {
         &commands.expand_region,       &commands.contract_region,   &commands.forward_sexp,
         &commands.backward_sexp,       &commands.backward_up_list,  &commands.down_list,
         &commands.beginning_of_defun,  &commands.next_defun,        &commands.mark_defun,
-        &commands.fold_toggle,         &commands.fold_all,          &commands.unfold_all,
+        &commands.fold_toggle,         &commands.fold,          &commands.unfold_all,
     };
     var bindings: [keymap.len]command.Binding = undefined;
     var count: usize = 0;
@@ -2802,7 +2926,7 @@ pub const keymap = [_]command.Binding{
     bind("C-M-e", &commands.next_defun),
     bind("C-M-h", &commands.mark_defun),
     bind("C-c C-f", &commands.fold_toggle),
-    bind("C-c C-h", &commands.fold_all),
+    bind("C-c C-h", &commands.fold),
     bind("C-c C-s", &commands.unfold_all),
 };
 
@@ -2899,18 +3023,34 @@ fn matchesAt(text: []const u8, query: []const u8, position: usize, case_sensitiv
     return if (case_sensitive) std.mem.eql(u8, candidate, query) else std.ascii.eqlIgnoreCase(candidate, query);
 }
 
-// ---- Settings (see settings.zig) ----
+// ---- Variables (see variables.zig) ----
 
-pub const wrap_lines: Setting(bool) = .{ .name = "wrap-lines", .description = "Wrap long lines onto more rows, to fit the view", .default = true };
-pub const line_numbers: Setting(bool) = .{ .name = "line-numbers", .description = "Line numbers down the left edge", .default = true };
-pub const indent_guides: Setting(bool) = .{ .name = "indent-guides", .description = "A faint line at each indentation step", .default = true };
-pub const highlight_folded_lines: Setting(bool) = .{ .name = "highlight-folded-lines", .description = "Tint folded lines, so you can see at a glance what's folded", .default = false };
-pub const git_gutter: Setting(bool) = .{ .name = "git-gutter", .description = "Marks beside lines changed since they were staged (git add)", .default = true };
-pub const sticky_lines: Setting(bool) = .{ .name = "sticky-lines", .description = "Pin the lines of the functions and blocks the top line is in along the top", .default = true };
-pub const focus_mode: Setting(bool) = .{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .default = false };
+pub const wrap_lines: Variable(bool) = .{ .name = "wrap-lines", .description = "Wrap long lines onto more rows, to fit the view", .default = false };
+pub const line_numbers: Variable(bool) = .{ .name = "line-numbers", .description = "Line numbers down the left edge", .default = true };
+pub const indent_guides: Variable(bool) = .{ .name = "indent-guides", .description = "A faint line at each indentation step", .default = true };
+pub const highlight_folded_lines: Variable(bool) = .{ .name = "highlight-folded-lines", .description = "Tint folded lines, so you can see at a glance what's folded", .default = false };
+pub const git_gutter: Variable(bool) = .{ .name = "git-gutter", .description = "Marks beside lines changed since they were staged (git add)", .default = true };
+pub const sticky_lines: Variable(bool) = .{ .name = "sticky-lines", .description = "Pin the lines of the functions and blocks the top line is in along the top", .default = true };
+/// What's folded as soon as a file's shown in a pane: any of C-c C-h's kinds. In
+/// config.zon: `.@"fold-on-open" = .{ .imports, .comments }`.
+pub const fold_on_open: Variable(std.EnumSet(structure.FoldKind)) = .{
+    .name = "fold-on-open",
+    .description = "What's folded as soon as a file's shown: imports, comments, ...",
+    .default = .initEmpty(),
+    .choices = .{
+        .everything = "Every kind below",
+        .functions = "Each function, down to its signature",
+        .types = "Each class, struct, interface or enum",
+        .comments = "Each comment over more than one line, down to its first",
+        .imports = "Each block of imports, down to the first",
+        .headings = "Markdown's sections, down to their headings",
+    },
+};
+pub const focus_mode: Variable(bool) = .{ .name = "focus-mode", .description = "Mute everything but the function the cursor's in", .default = false };
 
+/// The values of the whitespace variable: which spaces and tabs get a faint mark.
 pub const WhitespaceMarks = enum { off, all, trailing, selection };
-pub const whitespace: Setting(WhitespaceMarks) = .{
+pub const whitespace: Variable(WhitespaceMarks) = .{
     .name = "whitespace",
     .description = "Which spaces and tabs get a faint mark",
     .default = .off,
@@ -2944,6 +3084,8 @@ const IndentGuides = struct {
     /// rows[i] is row first_row + i's guides.
     rows: []const RowGuides,
 
+    /// The block of lines the cursor is in, whose guide is drawn brighter: its indent
+    /// level and its first and last lines. Worked out by `activeBlock` when drawing.
     const Block = struct { level: u16, first_line: usize, last_line: usize };
     /// How many guides a row has (its line's level, blank lines resolved), and which of
     /// them is the bright one, if any.
@@ -3236,7 +3378,7 @@ test "every TextView field is saved in a session, or deliberately left out" {
         "font",
         "overlay_width",
         "last_area",
-        "settings",
+        "variables",
         "focus",
         // Worked out again as it's drawn.
         "layout_text",
@@ -3255,6 +3397,7 @@ test "every TextView field is saved in a session, or deliberately left out" {
         // Folds aren't kept in a session (yet).
         "folds",
         "folds_version",
+        "folds_on_open_pending",
         "gutter_width",
         "wrap_width",
         "widest_row",

@@ -16,7 +16,8 @@
 //!   - `SymbolList` (symbol_list.zig): functions and types, of a file or the project, to
 //!     go to one (M-g i, C-x p i) or add it to the graph (+ in the graph view).
 //!   - `ProjectList` (project_list.zig): the projects, to pick one to work in (C-x p p).
-//!   - `SettingList` (setting_list.zig): the settings and their values, for M-x set-setting.
+//!   - `VariableList` (variable_list.zig): the variables and their values, for M-x set-variable.
+//!   - `FoldList` (fold_list.zig): what can be folded all at once, for C-c C-h.
 //!
 //! Later sources: open buffers (C-x b).
 
@@ -41,10 +42,12 @@ const symbol_list_module = @import("symbol_list.zig");
 const SymbolList = symbol_list_module.SymbolList;
 const project_list_module = @import("project_list.zig");
 const ProjectList = project_list_module.ProjectList;
-const SettingList = @import("setting_list.zig").SettingList;
+const VariableList = @import("variable_list.zig").VariableList;
+const FoldList = @import("fold_list.zig").FoldList;
+const FoldKind = @import("structure.zig").FoldKind;
 const pattern_module = @import("pattern.zig");
 const Project = @import("project.zig").Project;
-const settings_module = @import("settings.zig");
+const variables_module = @import("variables.zig");
 const code_line = @import("code_line.zig");
 const command = @import("command.zig");
 const Command = command.Command;
@@ -71,7 +74,8 @@ pub const Source = union(enum) {
     definition_list: DefinitionList,
     symbol_list: SymbolList,
     project_list: ProjectList,
-    setting_list: SettingList,
+    variable_list: VariableList,
+    fold_list: FoldList,
 
     pub fn deinit(self: *Source) void {
         switch (self.*) {
@@ -91,7 +95,8 @@ pub const Source = union(enum) {
             .definition_list => |*list| list.count(),
             .symbol_list => |*list| list.count(),
             .project_list => |*list| list.count(),
-            .setting_list => |*list| list.count(),
+            .variable_list => |*list| list.count(),
+            .fold_list => |*list| list.count(),
         };
     }
 
@@ -107,7 +112,8 @@ pub const Source = union(enum) {
             .definition_list => |*list| list.name(index),
             .symbol_list => |*list| list.name(index),
             .project_list => |*list| list.name(index),
-            .setting_list => |*list| list.name(index),
+            .variable_list => |*list| list.name(index),
+            .fold_list => |*list| list.name(index),
         };
     }
 
@@ -116,7 +122,7 @@ pub const Source = union(enum) {
         return switch (self.*) {
             .file_browser => |*browser| browser.listing.entries[index],
             .file_list => |*list| list.listing.entries[index],
-            .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .setting_list => null,
+            .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .variable_list, .fold_list => null,
         };
     }
 };
@@ -149,14 +155,28 @@ pub const Action = union(enum) {
     add_to_graph: symbol_list_module.Target,
     /// Go to a function or type (M-g i, C-x p i). The path points into the minibuffer.
     go_to_symbol: symbol_list_module.Location,
-    /// Set the setting at `index` from text (M-x set-setting). The value points into the minibuffer.
-    set_setting: struct { index: usize, value: []const u8 },
-    /// Ask for the value of the setting at `index`: its choices, or a number.
-    pick_setting: usize,
+    /// Set the variable at `index` from text (M-x set-variable). The value points into the minibuffer.
+    set_variable: struct { index: usize, value: []const u8 },
+    /// Ask for the value of the variable at `index`: its choices, its set's values, or a number.
+    pick_variable: usize,
+    /// Put the value `member` into the set variable at `index`, or take it out, and list
+    /// the set again (it stays open to change others).
+    toggle_in_set: struct { index: usize, member: []const u8 },
     /// Work in this project (C-x p p, or C-x p f, s or i from outside any project).
     pick_project: struct { project: *Project, then: project_list_module.Then },
+    /// Fold everything of this kind in the file being edited (C-c C-h).
+    fold: FoldKind,
 };
 
+/// The minibuffer while it's open: the prompt at the bottom of the window you type into,
+/// and the list under it. There's at most one, the editor's (`Editor.minibuffer`): it's
+/// made when a command like C-x C-f, M-x or C-x b opens it and freed when it closes, so
+/// each opening starts fresh. (When it's closed, that strip is the echo area.)
+///
+/// It holds its `Source` (what's listed and what Return does, which it owns), what's
+/// typed (a one-line `TextView` with its own `FileBuffer`, so the usual editing keys work
+/// on it), which candidates match what's typed, best first, and which one is selected
+/// and how far the list is scrolled.
 pub const Minibuffer = struct {
     allocator: std.mem.Allocator,
     source: Source,
@@ -244,7 +264,7 @@ pub const Minibuffer = struct {
     pub fn promptIsSelectable(self: *const Minibuffer) bool {
         return switch (self.source) {
             .file_browser => |*browser| browser.inputNamesSomething(self.input()),
-            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .setting_list => false,
+            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .variable_list, .fold_list => false,
         };
     }
 
@@ -255,7 +275,7 @@ pub const Minibuffer = struct {
     pub fn typeCharacter(self: *Minibuffer, character: u8, home_path: []const u8) !void {
         const handled = switch (self.source) {
             .file_browser => |*browser| try browser.handleCharacter(self, character, home_path),
-            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .setting_list => false,
+            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .variable_list, .fold_list => false,
         };
         if (handled or self.input_length == max_input_length) return;
         try self.input_view.insertAtCursor(&.{character});
@@ -268,7 +288,7 @@ pub const Minibuffer = struct {
         if (self.input_length > 0) return false;
         switch (self.source) {
             .file_browser => |*browser| try browser.goUpDirectory(self),
-            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .setting_list => {},
+            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .variable_list, .fold_list => {},
         }
         return true;
     }
@@ -278,7 +298,7 @@ pub const Minibuffer = struct {
         switch (self.source) {
             .file_browser => |*browser| try browser.complete(self),
             .file_list, .command_list => if (self.selectedIndex()) |index| try self.setInput(self.source.name(index)),
-            .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .setting_list => {},
+            .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .variable_list, .fold_list => {},
         }
     }
 
@@ -294,7 +314,8 @@ pub const Minibuffer = struct {
             .definition_list => |*list| list.accept(self),
             .symbol_list => |*list| list.accept(self),
             .project_list => |*list| list.accept(self),
-            .setting_list => |*list| list.accept(self),
+            .variable_list => |*list| list.accept(self),
+            .fold_list => |*list| list.accept(self),
         };
     }
 
@@ -330,7 +351,8 @@ pub const Minibuffer = struct {
                 .definition_list => |*list| list.score(entry_index, self.input()),
                 .symbol_list => |*list| list.score(entry_index, self.input()),
                 .project_list => |*list| list.score(entry_index, self.input()),
-                .setting_list => |*list| list.score(entry_index, self.input()),
+                .variable_list => |*list| list.score(entry_index, self.input()),
+                .fold_list => |*list| list.score(entry_index, self.input()),
             };
             if (score) |value| try scored.append(self.allocator, .{ .entry_index = entry_index, .score = value });
         }
@@ -457,7 +479,8 @@ pub const Minibuffer = struct {
             .definition_list => |*list| list.promptLabel(&label_buffer),
             .symbol_list => |*list| list.label,
             .project_list => |*list| list.then.label(),
-            .setting_list => |*list| list.label,
+            .variable_list => |*list| list.label,
+            .fold_list => "Fold: ",
         };
         const label_x = if (self.showsCandidates()) left + 8 * character_width else left;
         renderer.drawText(font, label, label_x, area.y, theme.prompt);
@@ -466,7 +489,7 @@ pub const Minibuffer = struct {
         var path_buffer: [1024]u8 = undefined;
         const full_path_text = switch (self.source) {
             .file_browser => |*browser| directory.formatPathForDisplay(&path_buffer, browser.directory_path, home_path, true),
-            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .setting_list => "",
+            .file_list, .command_list, .prompt, .line_search, .buffer_list, .definition_list, .symbol_list, .project_list, .variable_list, .fold_list => "",
         };
         const path_x = label_x + font.measureLineWidth(label);
         // The path gets what's left after what you've typed (plus some room to keep typing),
@@ -610,7 +633,8 @@ pub const Minibuffer = struct {
             .command_list => CommandList.markMatches(name, self.input(), &matched),
             .buffer_list => BufferList.markMatches(name, self.input(), &matched),
             .project_list => ProjectList.markMatches(name, self.input(), &matched),
-            .setting_list => SettingList.markMatches(name, self.input(), &matched),
+            .variable_list => VariableList.markMatches(name, self.input(), &matched),
+            .fold_list => FoldList.markMatches(name, self.input(), &matched),
             .prompt, .line_search, .symbol_list, .definition_list => unreachable, // their own rows
         }
         // In C-x b, buffers that aren't files are fainter, so the files stand out.
@@ -633,11 +657,17 @@ pub const Minibuffer = struct {
             // Where it is, shortened to fit (folders abbreviated first).
             .buffer_list => |*list| drawPathDetail(renderer, font, list.entries[row.index].detail, row),
             .project_list => |*list| drawPathDetail(renderer, font, list.entries[row.index].detail, row),
-            .setting_list => |*list| {
-                // Its value, in the match colour, then what it does.
+            // How many folds it would make.
+            .fold_list => |*list| renderer.drawText(font, list.entries[row.index].count_text, row.details_x, row.y, theme.annotation),
+            .variable_list => |*list| {
+                // Its value, in the match colour (a tick for a set's value in the set),
+                // then what it does.
                 const entry = list.entries[row.index];
                 renderer.drawText(font, entry.value, row.details_x, row.y, theme.match);
-                const description_x = row.details_x + @as(f32, @floatFromInt(if (entry.value.len > 0) @max(entry.value.len, 8) + 3 else 0)) * character_width;
+                const icon_size = kit.IconSize.small.points();
+                if (entry.is_in_set) kit.drawIcon(renderer, .check, row.details_x, row.y + (font.line_height_in_points - icon_size) / 2, .small, theme.match);
+                const value_columns: usize = if (list.mode == .members) 3 else if (entry.value.len > 0) @max(entry.value.len, 8) + 3 else 0;
+                const description_x = row.details_x + @as(f32, @floatFromInt(value_columns)) * character_width;
                 renderer.drawText(font, entry.description, description_x, row.y, theme.annotation);
             },
             .command_list => |*list| {
@@ -688,7 +718,8 @@ pub const Minibuffer = struct {
                 .buffer_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len),
                 .definition_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len),
                 .project_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len),
-                .setting_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].value.len + 3 + list.entries[index].description.len),
+                .variable_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].value.len + 3 + list.entries[index].description.len),
+                .fold_list => |*list| longest_detail_length = @max(longest_detail_length, list.entries[index].count_text.len),
                 .symbol_list => |*list| {
                     length = list.columns(index);
                     longest_detail_length = @max(longest_detail_length, list.entries[index].detail.len);
@@ -700,7 +731,7 @@ pub const Minibuffer = struct {
         const details_columns: usize = switch (self.source) {
             .file_browser, .file_list => 40, // permissions, size, and how long ago
             .command_list => 30, // the start of the description, at least
-            .buffer_list, .definition_list, .symbol_list, .project_list, .setting_list => @min(longest_detail_length, 40), // where it is (shortened beyond that)
+            .buffer_list, .definition_list, .symbol_list, .project_list, .variable_list, .fold_list => @min(longest_detail_length, 40), // where it is (shortened beyond that)
             .prompt, .line_search => 0,
         };
         const most_name_columns = @max(min_name_column_count, available_columns -| details_columns);
@@ -746,6 +777,7 @@ fn columns(count: usize) f32 {
 
 // ---- Commands ----
 
+/// The commands for the minibuffer while it's open (bound in `keymap` below).
 pub const commands = struct {
     pub const next = Command{ .name = "prompt-next", .description = "Select the next candidate", .run = next_ };
     pub const previous = Command{ .name = "prompt-previous", .description = "Select the previous candidate (or the prompt)", .run = previous_ };
@@ -878,22 +910,39 @@ pub const commands = struct {
                 try editor.goToSymbol(path, location.line, location.column);
             },
             .pick_project => |picked| try editor.startInProject(picked.project, picked.then),
-            .set_setting => |change| {
-                const name = settings_module.nameAt(change.index);
-                editor.settings.setText(change.index, change.value) catch return editor.showMessage("{s} can't be {s}", .{ name, change.value });
+            .fold => |kind| {
+                editor.closeMinibuffer();
+                const text_view = editor.focusedTextView() orelse return;
+                const root = text_view.syntaxRoot() orelse return;
+                const added = try text_view.foldAllOf(root, kind);
+                if (added == 0) editor.showMessage("All folded already", .{});
+            },
+            .set_variable => |change| {
+                const name = variables_module.nameAt(change.index);
+                editor.variables.setText(change.index, change.value) catch return editor.showMessage("{s} can't be {s}", .{ name, change.value });
                 editor.closeMinibuffer();
                 var buffer: [32]u8 = undefined;
-                editor.showMessage("{s}: {s}", .{ name, editor.settings.text(change.index, &buffer) });
+                editor.showMessage("{s}: {s}", .{ name, editor.variables.text(change.index, &buffer) });
             },
-            .pick_setting => |index| switch (settings_module.kindAt(index)) {
+            .pick_variable => |index| switch (variables_module.kindAt(index)) {
                 .choice => {
-                    const list = try SettingList.init(editor.allocator, &editor.settings, .{ .choices = index });
+                    const list = try VariableList.init(editor.allocator, &editor.variables, .{ .choices = index });
                     const current = list.current;
-                    try editor.replaceMinibuffer(.{ .setting_list = list });
+                    try editor.replaceMinibuffer(.{ .variable_list = list });
                     if (current) |at| if (editor.minibuffer) |*open| open.selectEntry(at);
                 },
-                .integer => try editor.replaceMinibuffer(.{ .prompt = Prompt.initSettingValue(index) }),
+                .set => try editor.replaceMinibuffer(.{ .variable_list = try VariableList.init(editor.allocator, &editor.variables, .{ .members = index }) }),
+                .integer => try editor.replaceMinibuffer(.{ .prompt = Prompt.initVariableValue(index) }),
                 .boolean => {},
+            },
+            .toggle_in_set => |change| {
+                var buffer: [256]u8 = undefined;
+                const value = variables_module.toggledSetText(&editor.variables, change.index, change.member, &buffer);
+                editor.variables.setText(change.index, value) catch {};
+                // The list again, ticked anew, on the same row.
+                const row = if (editor.minibuffer) |*open| open.selectedIndex() else null;
+                try editor.replaceMinibuffer(.{ .variable_list = try VariableList.init(editor.allocator, &editor.variables, .{ .members = change.index }) });
+                if (row) |at| if (editor.minibuffer) |*open| open.selectEntry(at);
             },
             .go_to_definition => |chosen| {
                 // Copied: closing frees the list. Closed first, so the jump starts from the

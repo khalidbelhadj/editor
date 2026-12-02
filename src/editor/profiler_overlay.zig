@@ -20,7 +20,7 @@
 
 const std = @import("std");
 
-pub const shown_setting: @import("settings.zig").Setting(bool) = .{ .name = "profiler", .description = "The profiler's charts (Debug builds only)", .default = false };
+pub const variable: @import("variables.zig").Variable(bool) = .{ .name = "profiler", .description = "The profiler's charts (Debug builds only)", .default = false };
 const kit = @import("kit");
 const profiler = kit.profiler;
 const theme = @import("theme.zig");
@@ -47,6 +47,7 @@ const icon_size = kit.IconSize.small;
 /// How far around an icon a click still counts.
 const icon_reach = 4;
 
+/// The editor's fonts the overlay draws with, passed in each frame (it owns none).
 pub const Fonts = struct {
     code: *const kit.Font,
     bold: *const kit.Font,
@@ -56,12 +57,20 @@ pub const Fonts = struct {
 pub const Card = enum { frame, functions, sections, gpu, gpu_work, cpu, memory };
 const card_count = @typeInfo(Card).@"enum".fields.len;
 
+/// The profiler overlay's state: one for the whole editor (`Editor.profiler_overlay`),
+/// drawn over everything while the "profiler" variable is on (C-c p).
+///
+/// It holds only what the mouse has done to it: which frame is picked on a chart and
+/// which card is expanded. The numbers and charts come from kit.profiler, read again
+/// each frame; where each card goes is worked out each frame too (`Layout`).
 pub const ProfilerOverlay = struct {
     /// The frame under the mouse on a per-frame chart, as frames back from the newest.
     picked_age: ?usize = null,
     /// The card shown on its own, bigger, if one is.
     expanded: ?Card = null,
 
+    /// Where the six numbers and each card go in the window, worked out fresh from the
+    /// window's size each time it's needed (drawing, and checking the mouse).
     const Layout = struct {
         /// The numbers, unless a card is expanded.
         metrics: ?[6]kit.Rect = null,

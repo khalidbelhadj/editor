@@ -6,6 +6,9 @@ const std = @import("std");
 const kit = @import("kit");
 const c = kit.c;
 
+/// The kill ring: the last 60 pieces of text cut or copied, oldest first, and which one
+/// the last yank pasted (for M-y). There's one for the whole editor (`Editor.kill_ring`),
+/// shared by every pane and the minibuffer.
 pub const KillRing = struct {
     allocator: std.mem.Allocator,
     /// Oldest first.

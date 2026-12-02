@@ -11,6 +11,9 @@ const fuzzy = @import("fuzzy.zig");
 const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
 
+/// What M-x lists, as a minibuffer source: the commands that make sense in the main view,
+/// in the order shown, plus the keymaps to look each one's key up in. Made fresh each time
+/// M-x opens; it belongs to the minibuffer, which frees it when it closes.
 pub const CommandList = struct {
     allocator: std.mem.Allocator,
     /// In the order they're listed.

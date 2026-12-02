@@ -5,6 +5,7 @@
 
 const std = @import("std");
 
+/// Whether a `ResultLine` has a match in it, or is one of the lines of context around one.
 pub const LineKind = enum { match, context };
 
 /// One line of a result: a line with a match, or one of the lines around it.
@@ -18,8 +19,12 @@ pub const ResultLine = struct {
     matches: []const Span,
 };
 
+/// Where one match is in a line's text: bytes [start, end).
 pub const Span = struct { start: usize, end: usize };
 
+/// One file with matches in it: its path, its matching lines with their context lines in
+/// order, and how many lines matched. Files without a match aren't listed. Lives in
+/// `Results`'s arena; the results view shows each as a heading with its lines below.
 pub const FileResult = struct {
     /// Relative to the directory searched, like "src/editor/diff_view.zig".
     path: []const u8,

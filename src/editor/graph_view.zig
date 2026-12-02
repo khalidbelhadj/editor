@@ -1,7 +1,8 @@
 //! A graph of functions and the calls between them (M-x graph-view), on a canvas you pan
-//! around by dragging or scrolling. In a Zig project it's the project's own code, read by
-//! code_index.zig: it starts from the function the cursor was in (or `main`), and grows
-//! as calls are followed. Elsewhere it shows a small made-up sample.
+//! around by dragging or scrolling. In a project in a language the code index reads (Zig,
+//! Java: see code_index.zig) it's the project's own code: it starts from the function the
+//! cursor was in (or `main`), and grows as calls are followed. Elsewhere it shows a small
+//! made-up sample.
 //!
 //! Each box is a function: its type (for a method), its name, and its file. Opened (click
 //! its chevron, or TAB for all), it shows the function's code, with the code around it
@@ -66,6 +67,14 @@
 //!   │ ┌ > frame ─────┐                       │
 //!   │ ┌ > openPath ──┐                       │
 //!   └────────────────────────────────────────┘
+//!
+//! This file has the graph itself: its boxes and arrows, adding and removing them,
+//! drawing, the mouse and the popovers. Its bigger parts have files of their own:
+//!
+//!   graph_layout.zig       where boxes go: in columns (a), and the g, h and f layouts
+//!   graph_trays.zig        trays: a struct's methods together, with its name and fields
+//!   graph_caller_ring.zig  the ring of callers, dragged out of a box's left port
+//!   graph_sample.zig       the made-up graph shown where there's no project to read
 
 const std = @import("std");
 const kit = @import("kit");
@@ -75,12 +84,30 @@ const highlightText = @import("syntax_tree.zig").highlightText;
 const code_line = @import("code_line.zig");
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 const directory = @import("directory.zig");
+const files_under = @import("files_under.zig");
 const session = @import("session.zig");
 const code_index = @import("code_index.zig");
 const grammars = @import("grammars.zig");
 const text_view_colors = @import("text_view.zig");
 const command = @import("command.zig");
+const keys = @import("keys.zig");
 const symbol_list = @import("symbol_list.zig");
+const sample = @import("graph_sample.zig");
+const graph_trays = @import("graph_trays.zig");
+const Tray = graph_trays.Tray;
+const PinnedTray = graph_trays.PinnedTray;
+const FieldColours = graph_trays.FieldColours;
+const graph_caller_ring = @import("graph_caller_ring.zig");
+const CallerRing = graph_caller_ring.CallerRing;
+const graph_layout = @import("graph_layout.zig");
+const graph_history = @import("graph_history.zig");
+const draw_helpers = @import("draw_helpers.zig");
+const pointOnRing = draw_helpers.pointOnRing;
+const drawArc = draw_helpers.drawArc;
+const drawDashedLine = draw_helpers.drawDashedLine;
+const mixColors = draw_helpers.mixColors;
+const drawDot = draw_helpers.drawDot;
+const drawCurveOfThickness = draw_helpers.drawCurveOfThickness;
 const Command = command.Command;
 const Context = command.Context;
 const bind = command.bind;
@@ -100,9 +127,13 @@ pub const Function = struct {
     last_line: usize,
 };
 
+/// One box in the graph: a function, with its code split into lines and coloured, and
+/// everything about how its box is shown (open or closed, selected, scrolled, sized, and
+/// where it is on the canvas). Each graph has one per function it has come across, in
+/// `GraphView.nodes`; only the ones marked visible are drawn.
 pub const Node = struct {
     function: Function,
-    /// The source's lines, and each byte's colour (null without the Zig grammar).
+    /// The source's lines, and each byte's colour (null without its language's grammar).
     lines: std.ArrayList([]const u8) = .empty,
     kinds: ?[]syntax.TokenKind = null,
     /// Showing the code (or just the header).
@@ -149,14 +180,23 @@ pub const Node = struct {
     y: f32 = 0,
     width: f32 = 0,
     height: f32 = 0,
+    /// Its home: where it was put (dragged, laid out, brought in), which only moving it
+    /// changes. Where it's drawn is its home, pushed out of the way of open boxes by
+    /// `push` (see `makeRoomForOpenBoxes`). False until it's first been in the graph at
+    /// rest, and again once it's taken out.
+    home_x: f32 = 0,
+    home_y: f32 = 0,
+    has_home: bool = false,
+    push_x: f32 = 0,
+    push_y: f32 = 0,
 
-    fn lineCount(self: *const Node) usize {
+    pub fn lineCount(self: *const Node) usize {
         return self.lines.items.len;
     }
 
     /// How many lines of code an open box shows: the function and a line either side,
     /// up to a limit.
-    fn visibleLineCount(self: *const Node) usize {
+    pub fn visibleLineCount(self: *const Node) usize {
         if (self.custom_line_count) |count| return std.math.clamp(count, 1, self.lineCount());
         const wanted = self.function.last_line - self.function.first_line + 1 + 2 * resting_context_lines;
         if (self.fits) return @min(wanted, self.lineCount());
@@ -164,7 +204,7 @@ pub const Node = struct {
     }
 
     /// How far the code can scroll: a few lines past either end of the function, no more.
-    fn scrollLimits(self: *const Node, line_height: f32) struct { f32, f32 } {
+    pub fn scrollLimits(self: *const Node, line_height: f32) struct { f32, f32 } {
         const first_allowed = self.function.first_line -| scroll_margin_lines;
         const end_allowed = @min(self.function.last_line + 1 + scroll_margin_lines, self.lineCount());
         const lowest = @as(f32, @floatFromInt(first_allowed)) * line_height;
@@ -193,160 +233,6 @@ pub const Edge = struct {
 
 /// An arrow crossing a column: it runs level across it, at `y`.
 const Waypoint = struct { left_x: f32 = 0, right_x: f32 = 0, y: f32 = 0 };
-
-/// The ring of callers (see `CallerRing`), on screen whatever the zoom: how far apart its
-/// dots are (along the ring), its radius, and the most of a circle it goes round (in
-/// degrees; with more callers than fit, it gets bigger instead). Also the ball's radius,
-/// how near the port letting go of the ball cancels, and how fast the bracket and the
-/// dots glide as callers are caught.
-const ring_dot_spacing = 16;
-const ring_radius = 190;
-const ring_most_degrees = 240;
-const ring_ball_radius = 9;
-const ring_cancel_distance = 30;
-const ring_glide_speed = 22;
-/// How far beyond a caller's dot the ring's preview of its code sits, and how many lines
-/// it shows.
-const ring_preview_gap = 40;
-const ring_preview_lines = 12;
-
-/// Dragging the ball out of a box's left port, to bring in the functions calling it (see
-/// the top of the file). The callers sit on a ring around the port, in project order,
-/// so each file's are together.
-const CallerRing = struct {
-    /// The box whose callers they are.
-    node: usize,
-    /// On screen: bigger than `ring_radius` when there are too many callers to fit.
-    radius: f32,
-    /// The callers (functions in the index), each one's angle on the ring, and whether
-    /// it's been caught.
-    callers: []usize,
-    angles: []f32,
-    caught: []bool,
-    /// The files they're in, each a run of `callers`.
-    files: []File,
-    /// While the ball is out past the ring: the caller it crossed out at, and the one
-    /// it's at now. Everything between is being caught.
-    sweep: ?struct { from: usize, to: usize } = null,
-    /// Drawn, gliding after the sweep: the angle the bracket's moving end is at, and how
-    /// caught each dot looks (0 to 1), so the bracket grows and the dots fill smoothly.
-    shown_sweep_end: f32 = 0,
-    shown_caught: []f32,
-    /// The caller the ball has been resting on (inside the ring), for how long, and
-    /// where the ball was last frame: resting a moment opens a preview of its code.
-    resting_on: ?usize = null,
-    seconds_resting: f32 = 0,
-    last_ball_x: f32 = 0,
-    last_ball_y: f32 = 0,
-    /// A caller's code, shown beyond the ring: its box (made for it, not in the graph),
-    /// the line making the call, and how far down it's scrolled to show that line.
-    preview: ?struct { caller: usize, node: usize, call_line: ?usize, scroll: f32 } = null,
-    /// Where the ball is, on screen.
-    ball_x: f32,
-    ball_y: f32,
-
-    const File = struct { first: usize, last: usize, name: []const u8 };
-
-    /// What the ball is pointing at, from the port at (`center_x`, `center_y`).
-    const Aim = struct {
-        distance: f32,
-        /// Pointing into the ring's arc (not off past either end, or to the right).
-        on_arc: bool,
-        /// Out past the ring, where it catches.
-        outside: bool,
-        /// The caller nearest where it points.
-        nearest: usize,
-    };
-
-    fn init(allocator: std.mem.Allocator, node: usize, index: *const code_index.Index, function_id: usize) !?CallerRing {
-        const callers = try index.callersOf(allocator, function_id);
-        errdefer allocator.free(callers);
-        if (callers.len == 0) {
-            allocator.free(callers);
-            return null;
-        }
-        const angles = try allocator.alloc(f32, callers.len);
-        errdefer allocator.free(angles);
-        const caught = try allocator.alloc(bool, callers.len);
-        errdefer allocator.free(caught);
-        @memset(caught, false);
-        const shown_caught = try allocator.alloc(f32, callers.len);
-        errdefer allocator.free(shown_caught);
-        @memset(shown_caught, 0);
-        var files: std.ArrayList(File) = .empty;
-        errdefer files.deinit(allocator);
-        for (callers, 0..) |caller, position| {
-            const file = index.functions.items[caller].file;
-            const is_new_file = position == 0 or index.functions.items[callers[position - 1]].file != file;
-            if (is_new_file) {
-                const path = index.files.items[file].path;
-                const name = path[if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0..];
-                try files.append(allocator, .{ .first = position, .last = position, .name = if (std.mem.endsWith(u8, name, ".zig")) name[0 .. name.len - 4] else name });
-            } else files.items[files.items.len - 1].last = position;
-        }
-        // A fixed distance apart, centred straight left: a few callers take a short arc,
-        // more go further round, up to `ring_most_degrees`; past that the ring grows.
-        const length = @as(f32, @floatFromInt(callers.len - 1)) * ring_dot_spacing;
-        const radius = @max(ring_radius, length / std.math.degreesToRadians(ring_most_degrees));
-        const step = std.math.radiansToDegrees(ring_dot_spacing / radius);
-        const first_angle = 180 - step * @as(f32, @floatFromInt(callers.len - 1)) / 2;
-        for (angles, 0..) |*angle, position| angle.* = first_angle + step * @as(f32, @floatFromInt(position));
-        return .{ .node = node, .radius = radius, .callers = callers, .angles = angles, .caught = caught, .shown_caught = shown_caught, .files = try files.toOwnedSlice(allocator), .ball_x = 0, .ball_y = 0 };
-    }
-
-    fn deinit(self: *CallerRing, allocator: std.mem.Allocator) void {
-        allocator.free(self.callers);
-        allocator.free(self.angles);
-        allocator.free(self.caught);
-        allocator.free(self.shown_caught);
-        allocator.free(self.files);
-    }
-
-    fn aim(self: *const CallerRing, center_x: f32, center_y: f32) Aim {
-        const right = self.ball_x - center_x;
-        const up = center_y - self.ball_y;
-        const distance = @sqrt(right * right + up * up);
-        var angle = std.math.radiansToDegrees(std.math.atan2(up, right));
-        if (angle < 0) angle += 360;
-        var nearest: usize = 0;
-        for (self.angles, 0..) |caller_angle, position| {
-            if (@abs(caller_angle - angle) < @abs(self.angles[nearest] - angle)) nearest = position;
-        }
-        const margin = 6;
-        const on_arc = angle >= self.angles[0] - margin and angle <= self.angles[self.angles.len - 1] + margin;
-        return .{ .distance = distance, .on_arc = on_arc, .outside = on_arc and distance > self.radius, .nearest = nearest };
-    }
-
-    /// In the sweep going on now.
-    fn isSweeping(self: *const CallerRing, position: usize) bool {
-        const sweep = self.sweep orelse return false;
-        return position >= @min(sweep.from, sweep.to) and position <= @max(sweep.from, sweep.to);
-    }
-
-    fn isCaught(self: *const CallerRing, position: usize) bool {
-        return self.caught[position] or self.isSweeping(position);
-    }
-
-    /// Crossing back in: what the sweep went over stays caught.
-    fn endSweep(self: *CallerRing) void {
-        const sweep = self.sweep orelse return;
-        for (@min(sweep.from, sweep.to)..@max(sweep.from, sweep.to) + 1) |position| self.caught[position] = true;
-        self.sweep = null;
-    }
-
-    /// Each frame: the bracket's moving end glides to the caller the ball is at, and each
-    /// dot fills (or empties) towards whether it's caught.
-    fn glide(self: *CallerRing, seconds: f32) void {
-        if (self.sweep) |sweep| self.shown_sweep_end = kit.glideTowards(self.shown_sweep_end, self.angles[sweep.to], ring_glide_speed, seconds);
-        for (self.shown_caught, 0..) |*shown, position| {
-            shown.* = kit.glideTowards(shown.*, if (self.isCaught(position)) 1 else 0, ring_glide_speed, seconds);
-        }
-    }
-
-    fn anyCaught(self: *const CallerRing) bool {
-        return std.mem.indexOfScalar(bool, self.caught, true) != null;
-    }
-};
 
 /// A zoom gliding to `zoom`, keeping the canvas point at (`canvas_x`, `canvas_y`) on the
 /// screen at (`screen_x`, `screen_y`): the point that was under the mouse.
@@ -388,14 +274,14 @@ const Popover = struct {
 
 /// How long the mouse rests on something before its popover opens, and how long it can
 /// be away before the popover closes (time to cross the gap into it).
-const popover_open_delay = 0.5;
+pub const popover_open_delay = 0.5;
 const popover_close_delay = 0.2;
 /// How far (in points) the mouse can drift in a frame and still count as resting.
-const rest_tolerance = 1;
+pub const rest_tolerance = 1;
 /// The gap between a box and its popover, the widest it gets, and the most lines it shows.
 const popover_gap = 10;
-const popover_max_width = 520;
-const popover_min_width = 260;
+pub const popover_max_width = 520;
+pub const popover_min_width = 260;
 const popover_max_lines = 18;
 
 /// A mouse press: where it started, and what it grabbed.
@@ -421,8 +307,8 @@ const Press = struct {
 };
 
 /// A port's radius on screen, and how near a click has to be to hit it.
-const port_radius = 4.5;
-const port_reach = 8;
+pub const port_radius = 4.5;
+pub const port_reach = 8;
 /// How near a box's bottom-right corner a press has to be to resize it, and the size of
 /// the grip drawn there.
 const corner_reach = 6;
@@ -433,7 +319,7 @@ const glide_speed = 12;
 /// How far (in points) a press has to move to be a drag rather than a click.
 const drag_threshold = 3;
 /// How far the zoom goes either way, and how fast the wheel changes it.
-const min_zoom = 0.25;
+const min_zoom = 0.05;
 const max_zoom = 2;
 const zoom_per_point = 0.006;
 /// How fast the zoom glides to where the wheel has taken it (see `glideZoom`).
@@ -442,7 +328,7 @@ const zoom_glide_speed = 16;
 const readable_zoom = 0.6;
 
 /// Where the canvas is on screen: canvas points to screen points.
-const View = struct {
+pub const View = struct {
     area: kit.Rect,
     /// Where the canvas's origin is on screen (on a whole point, so at zoom 1 the boxes'
     /// edges are crisp).
@@ -450,132 +336,28 @@ const View = struct {
     origin_y: f32,
     zoom: f32,
 
-    fn of(graph: *const GraphView, area: kit.Rect) View {
+    pub fn of(graph: *const GraphView, area: kit.Rect) View {
         return .{ .area = area, .origin_x = @round(area.x - graph.pan_x * graph.zoom), .origin_y = @round(area.y - graph.pan_y * graph.zoom), .zoom = graph.zoom };
     }
-    fn x(self: View, canvas_x: f32) f32 {
+    pub fn x(self: View, canvas_x: f32) f32 {
         return self.origin_x + canvas_x * self.zoom;
     }
-    fn y(self: View, canvas_y: f32) f32 {
+    pub fn y(self: View, canvas_y: f32) f32 {
         return self.origin_y + canvas_y * self.zoom;
     }
-    fn size(self: View, length: f32) f32 {
+    pub fn size(self: View, length: f32) f32 {
         return length * self.zoom;
     }
-    fn rect(self: View, canvas_x: f32, canvas_y: f32, width: f32, height: f32) kit.Rect {
+    pub fn rect(self: View, canvas_x: f32, canvas_y: f32, width: f32, height: f32) kit.Rect {
         return .{ .x = self.x(canvas_x), .y = self.y(canvas_y), .width = self.size(width), .height = self.size(height) };
     }
 };
 
-/// Something taking a place in a column while laying out: a box, or a waypoint. Its
-/// anchor is how far down it where arrows arrive.
-const Slot = struct { column: usize, width: f32, height: f32, anchor: f32, x: f32 = 0, y: f32 = 0 };
-
-/// A struct's tray, behind its methods: in canvas points, round them, with room for the
-/// struct's name and fields across the top.
-const Tray = struct {
-    container: usize,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-};
-
-/// A struct's fields' syntax colours: each field's type and default, as slices of one
-/// highlighted snippet (null for a field without one, or without a grammar).
-const FieldColours = struct {
-    all: ?[]syntax.TokenKind,
-    fields: []Field,
-
-    const Field = struct { type_kinds: ?[]const syntax.TokenKind = null, default_kinds: ?[]const syntax.TokenKind = null };
-
-    /// Highlights a struct's fields all at once, written out as Zig:
-    ///   const _ = struct {
-    ///       allocator: std.mem.Allocator,
-    ///       zoom: f32 = 1,
-    ///   };
-    fn of(allocator: std.mem.Allocator, fields: []const code_index.Field) !FieldColours {
-        var snippet: std.ArrayList(u8) = .empty;
-        defer snippet.deinit(allocator);
-        const Spans = struct { type_start: usize = 0, default_start: usize = 0 };
-        const spans = try allocator.alloc(Spans, fields.len);
-        defer allocator.free(spans);
-        try snippet.appendSlice(allocator, "const _ = struct {\n");
-        for (fields, spans) |field, *span| {
-            try snippet.appendSlice(allocator, "    f");
-            if (field.type_text) |type_text| {
-                try snippet.appendSlice(allocator, ": ");
-                span.type_start = snippet.items.len;
-                try snippet.appendSlice(allocator, type_text);
-            }
-            if (field.default_value) |value| {
-                try snippet.appendSlice(allocator, " = ");
-                span.default_start = snippet.items.len;
-                try snippet.appendSlice(allocator, value);
-            }
-            try snippet.appendSlice(allocator, ",\n");
-        }
-        try snippet.appendSlice(allocator, "};\n");
-        const result_fields = try allocator.alloc(Field, fields.len);
-        @memset(result_fields, .{});
-        const all = highlightText(allocator, .zig, snippet.items) orelse return .{ .all = null, .fields = result_fields };
-        for (fields, spans, result_fields) |field, span, *colours| {
-            if (field.type_text) |type_text| colours.type_kinds = all[span.type_start..][0..type_text.len];
-            if (field.default_value) |value| colours.default_kinds = all[span.default_start..][0..value.len];
-        }
-        return .{ .all = all, .fields = result_fields };
-    }
-
-    fn deinit(self: *FieldColours, allocator: std.mem.Allocator) void {
-        if (self.all) |all| allocator.free(all);
-        allocator.free(self.fields);
-    }
-};
-
-/// A type added on its own: its tray's top-left corner (canvas points).
-const PinnedTray = struct {
-    container: usize,
-    x: f32,
-    y: f32,
-    drag_start_x: f32 = 0,
-    drag_start_y: f32 = 0,
-    is_selected: bool = false,
-    layout_target: ?[2]f32 = null,
-};
-
-/// Between things a grid layout puts side by side, and how fast boxes glide to a layout.
-const grid_gap = 32;
-/// The layered layout (f): how many rounds it settles for, and how far each round pulls a
-/// box towards the height of what it's linked to.
-const layered_rounds = 40;
-const layered_pull = 0.5;
-/// Between layers (columns) and between boxes stacked in one, in the f and h layouts:
-/// roomier than the graph's usual gaps.
-const layer_gap = 120;
-const stack_gap = 32;
-const layout_glide_speed = 14;
-
 /// Round a tray's methods, and between them.
-const tray_padding = 10;
-/// A tray with no methods in it is at least this wide.
-const min_pinned_tray_width = 180;
-const tray_gap = 8;
-/// A tray's fields block: the gap above it, and inside it.
-const fields_block_gap = 4;
-const fields_block_padding = 4;
-/// The most rows a fields block shows until it's opened up: the first fields, then
-/// "+N more" (a click shows them all).
-const max_field_rows = 8;
-/// The widest a fields block gets (long types and defaults are cut short), and its types'
-/// column (in characters).
-const max_fields_block_width = 520;
-const max_type_columns = 22;
+pub const tray_padding = 10;
+pub const tray_gap = 8;
 
-/// Part of an arrow, from one column's slot to the next's: `offset` is how far down the
-/// first slot it leaves from.
-const Link = struct { from: usize, to: usize, offset: f32 };
-
-const header_padding = 4;
+pub const header_padding = 4;
 /// The chevron button: its size, how far in from the box's edge, its corners, and where
 /// the header's text starts after it.
 const chevron_button_size = 18;
@@ -584,29 +366,22 @@ const chevron_button_radius = 3;
 const header_text_left = chevron_button_inset + chevron_button_size + 4;
 /// The least gap between a header's name and its file, in spaces.
 const title_gap_columns = 3;
-const side_padding = 8;
+pub const side_padding = 8;
 const node_min_width = 120;
 /// How much code a box shows across before it's cut off (it scrolls sideways): about
 /// what formatters wrap at, so most lines show whole.
 const max_code_columns = 100;
-const column_gap = 56;
-const row_gap = 12;
-const corner_radius = 2;
-/// How much room an arrow's lane takes in a column it passes through.
-const waypoint_height = 2;
+pub const column_gap = 56;
+pub const row_gap = 12;
+pub const corner_radius = 2;
 const edge_thickness = 1.5;
 /// The arrowhead's length and half its width.
 const arrow_length = 7;
 const arrow_half_width = 4;
-/// A curved arrow is drawn as straight pieces about this long (in screen points), and
-/// at least and at most this many of them.
-const curve_piece_length = 3;
-const min_curve_segments = 12;
-const max_curve_segments = 400;
 /// Space left around the graph when it starts out wider than the view.
 const view_margin = 40;
 /// An open box shows this many lines around its function when it's not scrolled...
-const resting_context_lines = 1;
+pub const resting_context_lines = 1;
 /// ...can scroll this many past either end of it...
 const scroll_margin_lines = 4;
 /// ...and shows at most this many lines at once.
@@ -614,6 +389,18 @@ const max_visible_lines = 20;
 /// The gap between the line numbers and the code, in digits.
 const line_number_gap_columns = 2;
 
+/// One graph open as a buffer: a buffer in the buffer list (C-x b) showing functions as
+/// boxes on a canvas, with arrows for the calls between them (see the top of the file).
+/// M-x graph-view opens another each time; C-c g brings the file's functions into an open
+/// graph of its project, or into a new one. A linked graph (`is_linked`) is one too: it
+/// sits in a pane beside a file, opened by following that file's calls (call_links.zig).
+///
+/// It holds the boxes (`nodes`), the calls between them (`edges`) and where the arrows
+/// run, the structs' trays, where the canvas is panned and how far it's zoomed, what the
+/// mouse is doing (a drag, a popover, the ring of callers), and the project's code index
+/// it reads functions from, shared with whoever else holds it. Without a project to read it
+/// shows a small sample instead, and has no index. The keys shared by every graph are
+/// `commands` and `keymap` at the bottom of the file.
 pub const GraphView = struct {
     allocator: std.mem.Allocator,
     nodes: std.ArrayList(Node) = .empty,
@@ -673,7 +460,7 @@ pub const GraphView = struct {
     pending_tray_placement: ?usize = null,
     /// A whole file just added (`addFile`): its boxes are laid out together once sized.
     pending_file_layout: bool = false,
-    /// Boxes show their whole function (the graph-fit-boxes setting), and come in open
+    /// Boxes show their whole function (the graph-fit-boxes variable), and come in open
     /// rather than closed (graph-open-boxes). Set by the editor before each draw.
     fits_boxes: bool = false,
     opens_boxes: bool = false,
@@ -688,19 +475,61 @@ pub const GraphView = struct {
     /// A box double-clicked (or RET) in a linked graph: its function, for the editor to
     /// open. Taken by `takeOpenRequest`.
     open_request: ?usize = null,
+    /// What the boxes' pushes were last worked out from (see `makeRoomForOpenBoxes`):
+    /// they're worked out again when it changes.
+    room_signature: u64 = 0,
+    /// Every change, to undo and redo (graph_history.zig).
+    history: graph_history.History = .{},
+
+    // ---- Parts in other files ----
+
+    // Zig keeps a struct in one file, so the bigger parts of the graph live in files of
+    // their own, as functions taking the graph. These make them methods again, so
+    // `self.layOut(...)` works as if they were written here.
+
+    // Laying the boxes out: in columns (a), and the g, h and f layouts. (graph_layout.zig)
+    pub const layOut = graph_layout.layOut;
+    pub const LayoutKind = graph_layout.LayoutKind;
+    pub const layOutSelection = graph_layout.layOutSelection;
+    pub const glideToLayout = graph_layout.glideToLayout;
+    pub const makeRoomForOpenBoxes = graph_layout.makeRoomForOpenBoxes;
+
+    // The ring of callers, dragged out of a box's left port. (graph_caller_ring.zig)
+    pub const leftPort = graph_caller_ring.leftPort;
+    pub const leftPortAt = graph_caller_ring.leftPortAt;
+    pub const startCallerRing = graph_caller_ring.startCallerRing;
+    pub const dragCallerRing = graph_caller_ring.dragCallerRing;
+    pub const updateRingPreview = graph_caller_ring.updateRingPreview;
+    pub const drawCallerCount = graph_caller_ring.drawCallerCount;
+    pub const drawCallerRing = graph_caller_ring.drawCallerRing;
+    pub const cancelCallerRing = graph_caller_ring.cancelCallerRing;
+
+    // Trays: a struct's methods together, with its name and fields. (graph_trays.zig)
+    pub const movesWithSelection = graph_trays.movesWithSelection;
+    pub const isTraySelected = graph_trays.isTraySelected;
+    pub const trayTopHeight = graph_trays.trayTopHeight;
+    pub const fieldColumns = graph_trays.fieldColumns;
+    pub const updateTrays = graph_trays.updateTrays;
+    pub const trayTopAt = graph_trays.trayTopAt;
+    pub const usesStruct = graph_trays.usesStruct;
+    pub const drawTrays = graph_trays.drawTrays;
+    pub const placePinnedTray = graph_trays.placePinnedTray;
+    pub const fieldsToggleAt = graph_trays.fieldsToggleAt;
+    pub const toggleFields = graph_trays.toggleFields;
+    pub const joinTray = graph_trays.joinTray;
 
     /// Where to start a project's graph: the function at a line of a file, if there's one.
     pub const StartAt = struct { path: []const u8, line: usize };
 
-    /// The graph for M-x graph-view: in a Zig project (with the Zig grammar installed),
-    /// its own code, from the function at `start` (or `main`), with that function's calls
-    /// followed; otherwise a small sample.
+    /// The graph for M-x graph-view: in a project the code index reads (with its grammar
+    /// installed), its own code, from the function at `start` (or `main`), with that
+    /// function's calls followed; otherwise a small sample.
     pub fn init(allocator: std.mem.Allocator, directory_path: []const u8, start: ?StartAt) !GraphView {
         var self: GraphView = .{ .allocator = allocator, .directory_path = try allocator.dupe(u8, directory_path) };
         errdefer self.deinit();
         if (try self.loadProject(directory_path, start)) return self;
-        for (sample_functions) |function| try self.addFunction(function);
-        for (sample_calls) |call| try self.addCall(call);
+        for (sample.functions) |function| try self.addFunction(function);
+        for (sample.calls) |call| try self.addCall(call);
         self.nodes.items[0].is_root = true;
         self.nodes.items[0].is_visible = true;
         return self;
@@ -845,7 +674,7 @@ pub const GraphView = struct {
         if (!try self.indexProject(directory_path)) return false;
         const index = self.index.?;
         const start_function = (if (start) |at| index.functionAt(at.path, at.line) else null) orelse
-            index.findTopLevel("main.zig", "main") orelse return false;
+            index.findMain() orelse return false;
         const root_node = try self.nodeForFunction(start_function);
         self.nodes.items[root_node].is_root = true;
         self.nodes.items[root_node].is_visible = true;
@@ -868,12 +697,14 @@ pub const GraphView = struct {
     }
 
     /// Indexes the project `directory_path` is in. False if there's no project, or no
-    /// Zig grammar to read it with.
+    /// grammar for any language the index reads.
     fn indexProject(self: *GraphView, directory_path: []const u8) !bool {
-        const root = findProjectRoot(directory_path) orelse return false;
+        const root = files_under.projectRootFor(directory_path) orelse return false;
         const registry = grammars.active orelse return false;
-        const grammar = registry.forLanguage(.zig) orelse return false;
-        self.index = try code_index.Index.build(self.allocator, root, grammar);
+        var buffer: [code_index.readers.len]code_index.LanguageToRead = undefined;
+        const languages = code_index.languagesToRead(registry, &buffer);
+        if (languages.len == 0) return false;
+        self.index = try code_index.Index.build(self.allocator, root, languages);
         return true;
     }
 
@@ -897,8 +728,9 @@ pub const GraphView = struct {
                 .file = index.files.items[function.file].path,
                 .type_name = index.typeNameOf(function_id),
                 .name = function.name,
-                .x = node.x,
-                .y = node.y,
+                // Its home: where it was put, not where it's pushed to while another's open.
+                .x = if (node.has_home) node.home_x else node.x,
+                .y = if (node.has_home) node.home_y else node.y,
                 .is_open = node.is_open,
                 .is_root = node.is_root,
                 .custom_width = node.custom_width,
@@ -975,7 +807,7 @@ pub const GraphView = struct {
 
     /// The box for one of the index's functions, made the first time it's asked for: the
     /// function with a few lines either side, from its file.
-    fn nodeForFunction(self: *GraphView, function_id: usize) !usize {
+    pub fn nodeForFunction(self: *GraphView, function_id: usize) !usize {
         if (self.node_of_function.get(function_id)) |node| return node;
         const index = self.index.?;
         const function = index.functions.items[function_id];
@@ -1003,7 +835,7 @@ pub const GraphView = struct {
 
     /// Adds a box's calls as edges (not followed yet), making boxes for what they call:
     /// done once a box is in the graph, so its ports show.
-    fn addCallsOf(self: *GraphView, node: usize) !void {
+    pub fn addCallsOf(self: *GraphView, node: usize) !void {
         if (self.nodes.items[node].has_calls) return;
         self.nodes.items[node].has_calls = true;
         const function_id = self.nodes.items[node].function_id orelse return;
@@ -1039,7 +871,7 @@ pub const GraphView = struct {
         // left. The lines stay slices of the source, so their colours still line up.
         const indent = indentationOf(node.lines.items[function.first_line]);
         for (node.lines.items) |*line| line.* = line.*[@min(indent, indentationOf(line.*))..];
-        node.kinds = highlightText(self.allocator, .zig, function.source);
+        node.kinds = highlightText(self.allocator, syntax.Language.forPath(function.file), function.source);
         try self.nodes.append(self.allocator, node);
     }
 
@@ -1050,6 +882,7 @@ pub const GraphView = struct {
     }
 
     pub fn deinit(self: *GraphView) void {
+        self.history.deinit(self.allocator);
         self.trays.deinit(self.allocator);
         self.opened_fields.deinit(self.allocator);
         var colours = self.field_colours.valueIterator();
@@ -1093,6 +926,12 @@ pub const GraphView = struct {
             if (node.is_visible and (node.is_selected or !any_selected)) node.is_open = !all_open;
         }
         self.is_laid_out = false;
+    }
+
+    /// C-x h: selects every box in the graph, and every type added on its own.
+    pub fn selectAll(self: *GraphView) void {
+        for (self.nodes.items) |*node| node.is_selected = node.is_visible;
+        for (self.pinned_trays.items) |*pinned| pinned.is_selected = true;
     }
 
     fn clearSelection(self: *GraphView) void {
@@ -1170,343 +1009,50 @@ pub const GraphView = struct {
         return count;
     }
 
-    // ---- Layouts of a selection (g, h) ----
-
-    pub const LayoutKind = enum { grid, hierarchy, force };
-
-    /// A thing a layout places: a box outside any tray, or a whole tray (its methods, and
-    /// itself if it was added on its own). Canvas points.
-    const Unit = struct {
-        node: ?usize = null,
-        container: ?usize = null,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    };
-
-    /// g or h: lays the selected boxes (or all of them) out as a grid or a hierarchy,
-    /// starting where their top-left was. A tray moves as one, unless the selection is
-    /// only methods of one tray: then they're laid out inside it. Returns how many things
-    /// it placed.
-    pub fn layOutSelection(self: *GraphView, kind: LayoutKind) !usize {
-        var units: std.ArrayList(Unit) = .empty;
-        defer units.deinit(self.allocator);
-        var any_selected = false;
-        for (self.nodes.items) |node| any_selected = any_selected or (node.is_visible and node.is_selected);
-        for (self.pinned_trays.items) |pinned| any_selected = any_selected or pinned.is_selected;
-        // Every selected box in one tray, and nothing else selected: those methods are laid
-        // out themselves, inside their tray (which grows round them), not the tray as one.
-        const inside_tray: ?usize = inside: {
-            if (!any_selected) break :inside null;
-            for (self.pinned_trays.items) |pinned| if (pinned.is_selected) break :inside null;
-            var found: ?usize = null;
-            for (self.nodes.items) |node| {
-                if (!node.is_visible or !node.is_selected) continue;
-                const container = node.container orelse break :inside null;
-                if (found) |earlier| if (earlier != container) break :inside null;
-                found = container;
-            }
-            break :inside found;
-        };
-        for (self.nodes.items, 0..) |node, index| {
-            if (!node.is_visible or (any_selected and !node.is_selected)) continue;
-            if (node.container != null and inside_tray == null) {
-                try self.addTrayUnit(&units, node.container.?);
-            } else {
-                try units.append(self.allocator, .{ .node = index, .x = node.x, .y = node.y, .width = node.width, .height = node.height });
-            }
-        }
-        for (self.pinned_trays.items) |pinned| {
-            if (any_selected and !pinned.is_selected) continue;
-            try self.addTrayUnit(&units, pinned.container);
-        }
-        if (units.items.len < 2) return units.items.len;
-
+    /// Shift+1 / Shift+2: zooms (gliding) to fit every box, or the selected ones, in view.
+    pub fn zoomToFit(self: *GraphView, selection_only: bool) bool {
         var left: f32 = std.math.inf(f32);
         var top: f32 = std.math.inf(f32);
-        for (units.items) |unit| {
-            left = @min(left, unit.x);
-            top = @min(top, unit.y);
+        var right: f32 = -std.math.inf(f32);
+        var bottom: f32 = -std.math.inf(f32);
+        for (self.nodes.items) |node| {
+            if (!node.is_visible or (selection_only and !node.is_selected)) continue;
+            left = @min(left, node.x);
+            top = @min(top, node.y);
+            right = @max(right, node.x + node.width);
+            bottom = @max(bottom, node.y + node.height);
         }
-        const targets = try self.allocator.alloc([2]f32, units.items.len);
-        defer self.allocator.free(targets);
-        switch (kind) {
-            .grid => self.gridTargets(units.items, targets, left, top),
-            .hierarchy => try self.hierarchyTargets(units.items, targets, left, top),
-            .force => try self.layeredTargets(units.items, targets, left),
-        }
-        for (units.items, targets) |unit, target| self.moveUnitTo(unit, target);
-        return units.items.len;
+        if (left == std.math.inf(f32)) return false;
+        const area = self.last_area;
+        const zoom = std.math.clamp(@min(area.width / (right - left + 2 * view_margin), area.height / (bottom - top + 2 * view_margin)), min_zoom, 1);
+        self.pan_goal = null;
+        self.zoom_goal = .{
+            .zoom = zoom,
+            .screen_x = area.x + area.width / 2,
+            .screen_y = area.y + area.height / 2,
+            .canvas_x = (left + right) / 2,
+            .canvas_y = (top + bottom) / 2,
+        };
+        return true;
     }
 
-    /// A tray as a unit, once (its rect from the last frame).
-    fn addTrayUnit(self: *GraphView, units: *std.ArrayList(Unit), container: usize) !void {
-        for (units.items) |unit| {
-            if (unit.container == container) return;
-        }
-        const tray = for (self.trays.items) |tray| {
-            if (tray.container == container) break tray;
-        } else return;
-        try units.append(self.allocator, .{ .container = container, .x = tray.x, .y = tray.y, .width = tray.width, .height = tray.height });
-    }
-
-    /// In reading order (as they are now: top to bottom, then left to right), in about
-    /// as many columns as rows; each column as wide as its widest, each row as tall as
-    /// its tallest.
-    fn gridTargets(self: *GraphView, units: []Unit, targets: [][2]f32, left: f32, top: f32) void {
-        std.mem.sort(Unit, units, {}, struct {
-            fn before(_: void, a: Unit, b: Unit) bool {
-                // Rows: things within half a box's height of each other count as level.
-                if (@abs(a.y - b.y) > 40) return a.y < b.y;
-                return a.x < b.x;
-            }
-        }.before);
-        const count = units.len;
-        const column_count: usize = @intFromFloat(@ceil(@sqrt(@as(f32, @floatFromInt(count)))));
-        const row_count = (count + column_count - 1) / column_count;
-        var column_widths: [64]f32 = @splat(0);
-        var row_heights: [64]f32 = @splat(0);
-        for (units, 0..) |unit, at| {
-            const column = @min(at % column_count, 63);
-            const row = @min(at / column_count, 63);
-            column_widths[column] = @max(column_widths[column], unit.width);
-            row_heights[row] = @max(row_heights[row], unit.height);
-        }
-        _ = row_count;
-        _ = self;
-        for (units, targets, 0..) |_, *target, at| {
-            const column = @min(at % column_count, 63);
-            const row = @min(at / column_count, 63);
-            var x = left;
-            for (column_widths[0..column]) |width| x += width + grid_gap;
-            var y = top;
-            for (row_heights[0..row]) |height| y += height + grid_gap;
-            target.* = .{ x, y };
-        }
-    }
-
-    /// Columns by call depth among the units (a unit's column is one past the furthest
-    /// unit calling it), each column top to bottom as they are now, centred on each other.
-    fn hierarchyTargets(self: *GraphView, units: []Unit, targets: [][2]f32, left: f32, top: f32) !void {
-        const count = units.len;
-        const unit_of_node = try self.allocator.alloc(?usize, self.nodes.items.len);
-        defer self.allocator.free(unit_of_node);
-        @memset(unit_of_node, null);
-        for (units, 0..) |unit, at| {
-            if (unit.node) |node| unit_of_node[node] = at;
-            if (unit.container) |container| for (self.nodes.items, 0..) |node, node_index| {
-                if (node.is_visible and node.container == container) unit_of_node[node_index] = at;
-            };
-        }
-        const ranks = try self.allocator.alloc(usize, count);
-        defer self.allocator.free(ranks);
-        @memset(ranks, 0);
-        // Longest path from the units nothing calls (at most `count` rounds, for cycles).
-        for (0..count) |_| {
-            var changed = false;
-            for (self.edges.items) |edge| {
-                if (!self.edgeIsShown(edge)) continue;
-                const from = unit_of_node[edge.from] orelse continue;
-                const to = unit_of_node[edge.to] orelse continue;
-                if (from == to or ranks[to] >= ranks[from] + 1 or ranks[from] + 1 >= count) continue;
-                ranks[to] = ranks[from] + 1;
-                changed = true;
-            }
-            if (!changed) break;
-        }
-        var column_count: usize = 0;
-        for (ranks) |rank| column_count = @max(column_count, rank + 1);
-        // Each column's width and height, then x; units stacked down it in their order now.
-        const order = try self.allocator.alloc(usize, count);
-        defer self.allocator.free(order);
-        for (order, 0..) |*slot, at| slot.* = at;
-        std.mem.sort(usize, order, units, struct {
-            fn before(all: []Unit, a: usize, b: usize) bool {
-                return all[a].y < all[b].y;
-            }
-        }.before);
-        const widths = try self.allocator.alloc(f32, column_count);
-        defer self.allocator.free(widths);
-        const heights = try self.allocator.alloc(f32, column_count);
-        defer self.allocator.free(heights);
-        @memset(widths, 0);
-        @memset(heights, 0);
-        for (units, ranks) |unit, rank| {
-            widths[rank] = @max(widths[rank], unit.width);
-            heights[rank] += unit.height + stack_gap;
-        }
-        var tallest: f32 = 0;
-        for (heights) |height| tallest = @max(tallest, height);
-        const next_y = try self.allocator.alloc(f32, column_count);
-        defer self.allocator.free(next_y);
-        for (next_y, heights) |*y, height| y.* = top + (tallest - height) / 2;
-        for (order) |at| {
-            const rank = ranks[at];
-            var x = left;
-            for (widths[0..rank]) |width| x += width + layer_gap;
-            targets[at] = .{ x, @round(next_y[rank]) };
-            next_y[rank] += units[at].height + stack_gap;
-        }
-    }
-
-    /// Pairs of units with a call between them (each pair once).
-    fn unitLinks(self: *GraphView, units: []const Unit) !std.ArrayList([2]usize) {
-        var links: std.ArrayList([2]usize) = .empty;
-        errdefer links.deinit(self.allocator);
-        const unit_of_node = try self.allocator.alloc(?usize, self.nodes.items.len);
-        defer self.allocator.free(unit_of_node);
-        @memset(unit_of_node, null);
-        for (units, 0..) |unit, at| {
-            if (unit.node) |node| unit_of_node[node] = at;
-            if (unit.container) |container| for (self.nodes.items, 0..) |node, node_index| {
-                if (node.is_visible and node.container == container) unit_of_node[node_index] = at;
-            };
-        }
-        for (self.edges.items) |edge| {
-            if (!self.edgeIsShown(edge)) continue;
-            const from = unit_of_node[edge.from] orelse continue;
-            const to = unit_of_node[edge.to] orelse continue;
-            if (from == to) continue;
-            const pair: [2]usize = .{ @min(from, to), @max(from, to) };
-            const is_known = for (links.items) |link| {
-                if (link[0] == pair[0] and link[1] == pair[1]) break true;
-            } else false;
-            if (!is_known) try links.append(self.allocator, pair);
-        }
-        return links;
-    }
-
-    /// Layers, settled by force: each unit's column is its call depth (one past the
-    /// furthest unit calling it), so everything flows left to right. Down each column,
-    /// each unit is pulled towards the average height of the units it's linked to (so
-    /// arrows run short and level), and pushed down clear of the one above; each column
-    /// stays centred where it was. A few dozen rounds of that.
-    fn layeredTargets(self: *GraphView, units: []const Unit, targets: [][2]f32, left: f32) !void {
-        const count = units.len;
-        var links = try self.unitLinks(units);
-        defer links.deinit(self.allocator);
-        const ranks = try self.allocator.alloc(usize, count);
-        defer self.allocator.free(ranks);
-        try self.unitRanks(units, ranks);
-        var column_count: usize = 0;
-        for (ranks) |rank| column_count = @max(column_count, rank + 1);
-        const widths = try self.allocator.alloc(f32, column_count);
-        defer self.allocator.free(widths);
-        @memset(widths, 0);
-        for (units, ranks) |unit, rank| widths[rank] = @max(widths[rank], unit.width);
-
-        const centers = try self.allocator.alloc(f32, count);
-        defer self.allocator.free(centers);
-        for (units, centers) |unit, *center| center.* = unit.y + unit.height / 2;
-        const order = try self.allocator.alloc(usize, count);
-        defer self.allocator.free(order);
-        for (0..layered_rounds) |_| {
-            // Towards the linked units' average height.
-            for (0..count) |at| {
-                var total: f32 = 0;
-                var linked: f32 = 0;
-                for (links.items) |link| {
-                    const other = if (link[0] == at) link[1] else if (link[1] == at) link[0] else continue;
-                    total += centers[other];
-                    linked += 1;
-                }
-                if (linked > 0) centers[at] += (total / linked - centers[at]) * layered_pull;
-            }
-            // Down each column, clear of the one above, keeping the column's middle.
-            for (0..column_count) |column| {
-                var in_column: usize = 0;
-                var middle_before: f32 = 0;
-                for (0..count) |at| {
-                    if (ranks[at] != column) continue;
-                    order[in_column] = at;
-                    in_column += 1;
-                    middle_before += centers[at];
-                }
-                if (in_column == 0) continue;
-                middle_before /= @floatFromInt(in_column);
-                const column_order = order[0..in_column];
-                std.mem.sort(usize, column_order, centers, struct {
-                    fn before(all: []f32, a: usize, b: usize) bool {
-                        return all[a] < all[b];
-                    }
-                }.before);
-                var previous_bottom: f32 = -std.math.inf(f32);
-                var middle_after: f32 = 0;
-                for (column_order) |at| {
-                    const top = @max(centers[at] - units[at].height / 2, previous_bottom + stack_gap);
-                    centers[at] = top + units[at].height / 2;
-                    previous_bottom = top + units[at].height;
-                    middle_after += centers[at];
-                }
-                middle_after /= @floatFromInt(in_column);
-                for (column_order) |at| centers[at] += middle_before - middle_after;
-            }
-        }
-        for (units, ranks, centers, targets) |unit, rank, center, *target| {
-            var x = left;
-            for (widths[0..rank]) |width| x += width + layer_gap;
-            target.* = .{ @round(x), @round(center - unit.height / 2) };
-        }
-    }
-
-    /// Each unit's column by call depth: one past the furthest unit calling it (at most
-    /// one per unit, so a cycle can't go on forever).
-    fn unitRanks(self: *GraphView, units: []const Unit, ranks: []usize) !void {
-        const count = units.len;
-        const unit_of_node = try self.allocator.alloc(?usize, self.nodes.items.len);
-        defer self.allocator.free(unit_of_node);
-        @memset(unit_of_node, null);
-        for (units, 0..) |unit, at| {
-            if (unit.node) |node| unit_of_node[node] = at;
-            if (unit.container) |container| for (self.nodes.items, 0..) |node, node_index| {
-                if (node.is_visible and node.container == container) unit_of_node[node_index] = at;
-            };
-        }
-        @memset(ranks, 0);
-        for (0..count) |_| {
-            var changed = false;
-            for (self.edges.items) |edge| {
-                if (!self.edgeIsShown(edge)) continue;
-                const from = unit_of_node[edge.from] orelse continue;
-                const to = unit_of_node[edge.to] orelse continue;
-                if (from == to or ranks[to] >= ranks[from] + 1 or ranks[from] + 1 >= count) continue;
-                ranks[to] = ranks[from] + 1;
-                changed = true;
-            }
-            if (!changed) break;
-        }
-    }
-
-    /// Sets everything in a unit gliding so its top-left ends up at `target`.
-    fn moveUnitTo(self: *GraphView, unit: Unit, target: [2]f32) void {
-        const dx = @round(target[0] - unit.x);
-        const dy = @round(target[1] - unit.y);
-        for (self.nodes.items, 0..) |*node, index| {
-            const is_in = if (unit.node) |node_index| node_index == index else (node.is_visible and node.container == unit.container);
-            if (!is_in) continue;
-            const from = node.layout_target orelse [2]f32{ node.x, node.y };
-            node.layout_target = .{ from[0] + dx, from[1] + dy };
-        }
-        if (unit.container) |container| for (self.pinned_trays.items) |*pinned| {
-            if (pinned.container != container) continue;
+    /// The arrow keys: moves the selection a step (Shift: a bigger one), as in Figma.
+    pub fn nudgeSelection(self: *GraphView, dx: f32, dy: f32) void {
+        for (self.pinned_trays.items) |*pinned| if (pinned.is_selected) {
             pinned.x += dx;
             pinned.y += dy;
         };
-    }
-
-    /// Boxes a layout is moving glide to where they're going.
-    fn glideToLayout(self: *GraphView, seconds: f32) void {
         for (self.nodes.items, 0..) |*node, index| {
-            const target = node.layout_target orelse continue;
-            node.x = kit.glideTowardsWithin(node.x, target[0], layout_glide_speed, seconds, 0.5);
-            node.y = kit.glideTowardsWithin(node.y, target[1], layout_glide_speed, seconds, 0.5);
-            if (node.x == target[0] and node.y == target[1]) node.layout_target = null;
+            if (!node.is_visible or !self.movesWithSelection(index)) continue;
+            node.x += dx;
+            node.y += dy;
             for (self.edges.items) |*edge| {
                 if (edge.from == index or edge.to == index) edge.waypoint_count = 0;
             }
         }
     }
+
+    // ---- Laying out again (a) ----
 
     /// `a`: lays the boxes out in columns again.
     pub fn arrange(self: *GraphView) void {
@@ -1514,12 +1060,28 @@ pub const GraphView = struct {
         self.is_laid_out = false;
     }
 
-    /// Whether an arrow is drawn: the call's followed, and both ends are in the graph.
-    fn edgeIsShown(self: *const GraphView, edge: Edge) bool {
-        return edge.is_followed and self.nodes.items[edge.from].is_visible and self.nodes.items[edge.to].is_visible;
+    // ---- Following calls ----
+
+    /// Whether the graph is still: nothing being dragged or gliding, and nothing waiting
+    /// to be placed. Only then do boxes make room for open ones, and is what changed a
+    /// step in the history.
+    pub fn isAtRest(self: *const GraphView) bool {
+        if (self.press != null or self.caller_ring != null or !self.is_laid_out) return false;
+        if (self.pending_placement != null or self.pending_tray_placement != null or self.pending_file_layout) return false;
+        if (self.pending_link_placements.items.len > 0) return false;
+        for (self.nodes.items) |node| {
+            if (node.is_visible and node.layout_target != null) return false;
+        }
+        for (self.pinned_trays.items) |pinned| {
+            if (pinned.layout_target != null) return false;
+        }
+        return true;
     }
 
-    // ---- Following calls ----
+    /// Whether an arrow is drawn: the call's followed, and both ends are in the graph.
+    pub fn edgeIsShown(self: *const GraphView, edge: Edge) bool {
+        return edge.is_followed and self.nodes.items[edge.from].is_visible and self.nodes.items[edge.to].is_visible;
+    }
 
     /// Which port a call's arrow leaves from: its line, or (for a closed box, or a call
     /// whose line wasn't found) the header.
@@ -1608,7 +1170,7 @@ pub const GraphView = struct {
     /// from it through followed calls. A box that's just come in is placed beside the
     /// call leading to it; one that's no longer reached leaves (its followed calls are
     /// remembered, so following it again brings back what was beyond it).
-    fn updateVisibility(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
+    pub fn updateVisibility(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
         // Boxes already in place: they're what a new box has to fit around. (More boxes
@@ -1713,14 +1275,14 @@ pub const GraphView = struct {
         };
     }
 
-    // ---- Layout ----
+    // ---- Box sizes ----
 
-    fn headerHeight(code_font: *const kit.Font) f32 {
+    pub fn headerHeight(code_font: *const kit.Font) f32 {
         return code_font.line_height_in_points + 2 * header_padding;
     }
 
     /// How wide the line numbers are in a box's code.
-    fn gutterWidth(node: *const Node, code_font: *const kit.Font) f32 {
+    pub fn gutterWidth(node: *const Node, code_font: *const kit.Font) f32 {
         const last_number = node.function.first_line_number + node.lineCount();
         const digits = std.math.log10_int(last_number) + 1;
         return @as(f32, @floatFromInt(digits + line_number_gap_columns)) * code_font.measureLineWidth("0");
@@ -1728,9 +1290,9 @@ pub const GraphView = struct {
 
     /// A box's size: the header (and the code, when it's open).
     /// A box's size: its header, and when it's open, its code. With `fits` (the
-    /// graph-fit-boxes setting), a box not sized by hand shows its whole function, every
+    /// graph-fit-boxes variable), a box not sized by hand shows its whole function, every
     /// line at full width.
-    fn sizeNode(node: *Node, code_font: *const kit.Font, title_font: *const kit.Font, fits: bool) void {
+    pub fn sizeNode(node: *Node, code_font: *const kit.Font, title_font: *const kit.Font, fits: bool) void {
         node.fits = fits and node.custom_width == null and node.custom_line_count == null;
         const header_width = header_text_left + titleWidth(shownFunction(node), code_font, title_font) + side_padding;
         node.width = @max(node_min_width, @ceil(header_width));
@@ -1757,195 +1319,6 @@ pub const GraphView = struct {
         node.height += @as(f32, @floatFromInt(node.visibleLineCount())) * code_font.line_height_in_points + 2 * header_padding;
     }
 
-    /// Sizes every box, and when asked (`a`), lays them out: in columns left to right,
-    /// each function in the column after the furthest one calling it. Down each column,
-    /// a box sits level with the line calling it, so most arrows run straight across;
-    /// where two would overlap, the later one moves down. An arrow that skips columns
-    /// gets a waypoint in each one it crosses, which takes a place there like a thin,
-    /// invisible box: so the arrow gets a lane of its own, rather than running under a box.
-    fn layOut(self: *GraphView, code_font: *const kit.Font, title_font: *const kit.Font) !void {
-        const zone = kit.profiler.zone(@src());
-        defer zone.end();
-        for (self.nodes.items) |*node| sizeNode(node, code_font, title_font, self.fits_boxes);
-        if (!self.needs_arranging) return;
-        self.needs_arranging = false;
-        const allocator = self.allocator;
-        const columns = try self.assignColumns();
-        defer allocator.free(columns);
-        // A struct's methods share its tray: one column (the leftmost of theirs).
-        for (self.nodes.items, 0..) |node, index| {
-            if (!node.is_visible) continue;
-            const container = node.container orelse continue;
-            for (self.nodes.items, 0..) |other, other_index| {
-                if (other.is_visible and other.container == container) columns[index] = @min(columns[index], columns[other_index]);
-            }
-        }
-        var column_count: usize = 0;
-        for (self.nodes.items, columns) |node, column| {
-            if (node.is_visible) column_count = @max(column_count, column + 1);
-        }
-
-        // A slot per box in the graph (`node_slots` says which), anchored by the middle
-        // of its header (where arrows arrive).
-        var slots: std.ArrayList(Slot) = .empty;
-        defer slots.deinit(allocator);
-        const node_slots = try allocator.alloc(usize, self.nodes.items.len);
-        defer allocator.free(node_slots);
-        const header_middle = headerHeight(code_font) / 2;
-        // A tray is one slot, its methods stacked in it: each one's distance down it.
-        const member_offsets = try allocator.alloc(f32, self.nodes.items.len);
-        defer allocator.free(member_offsets);
-        @memset(member_offsets, 0);
-        for (self.nodes.items, columns, node_slots, 0..) |node, column, *node_slot, index| {
-            if (!node.is_visible) continue;
-            const container = node.container orelse {
-                node_slot.* = slots.items.len;
-                try slots.append(allocator, .{ .column = column, .width = node.width, .height = node.height, .anchor = header_middle });
-                continue;
-            };
-            const earlier_member = for (self.nodes.items[0..index], 0..) |earlier, earlier_index| {
-                if (earlier.is_visible and earlier.container == container) break earlier_index;
-            } else null;
-            if (earlier_member) |member| {
-                // Under the tray's methods so far.
-                const slot = &slots.items[node_slots[member]];
-                node_slot.* = node_slots[member];
-                member_offsets[index] = slot.height - tray_padding + tray_gap;
-                slot.height += tray_gap + node.height;
-                slot.width = @max(slot.width, node.width + 2 * tray_padding);
-                continue;
-            }
-            node_slot.* = slots.items.len;
-            const tray_top = tray_padding + self.trayTopHeight(code_font, container);
-            member_offsets[index] = tray_top;
-            const tray_width = @max(node.width, self.fieldColumns(code_font, container).width) + 2 * tray_padding;
-            try slots.append(allocator, .{ .column = column, .width = tray_width, .height = tray_top + node.height + tray_padding, .anchor = tray_top + header_middle });
-        }
-        // Waypoints, and the links between neighbouring columns' slots (each arrow, cut
-        // into one link per column it crosses): each knows how far down its first slot
-        // it leaves from (the calling line, for a box).
-        var links: std.ArrayList(Link) = .empty;
-        defer links.deinit(allocator);
-        var waypoint_slots: std.ArrayList(usize) = .empty;
-        defer waypoint_slots.deinit(allocator);
-        self.waypoints.clearRetainingCapacity();
-        for (self.edges.items) |*edge| {
-            edge.first_waypoint = self.waypoints.items.len;
-            edge.waypoint_count = 0;
-            if (!self.edgeIsShown(edge.*)) continue;
-            const caller = &self.nodes.items[edge.from];
-            _, const leaves_at = self.arrowStart(edge.*, code_font);
-            var previous = node_slots[edge.from];
-            var offset = leaves_at - caller.y + member_offsets[edge.from];
-            // Between two methods in one tray: nothing to lay out.
-            if (node_slots[edge.from] == node_slots[edge.to]) continue;
-            var column = columns[edge.from] + 1;
-            while (column < columns[edge.to]) : (column += 1) {
-                const slot = slots.items.len;
-                try slots.append(allocator, .{ .column = column, .width = 0, .height = waypoint_height, .anchor = waypoint_height / 2 });
-                try links.append(allocator, .{ .from = previous, .to = slot, .offset = offset });
-                try self.waypoints.append(allocator, .{});
-                try waypoint_slots.append(allocator, slot);
-                edge.waypoint_count += 1;
-                previous = slot;
-                offset = waypoint_height / 2;
-            }
-            try links.append(allocator, .{ .from = previous, .to = node_slots[edge.to], .offset = offset });
-        }
-
-        // Column by column: each slot wants its anchor level with where its links leave
-        // the column before (on average); they go down in that order, moved down only to
-        // clear the one above. The first column just stacks.
-        const wanted = try allocator.alloc(f32, slots.items.len);
-        defer allocator.free(wanted);
-        const column_xs = try allocator.alloc(f32, column_count);
-        defer allocator.free(column_xs);
-        const column_widths = try allocator.alloc(f32, column_count);
-        defer allocator.free(column_widths);
-        var order: std.ArrayList(usize) = .empty;
-        defer order.deinit(allocator);
-        var column_x: f32 = 0;
-        for (0..column_count) |column| {
-            order.clearRetainingCapacity();
-            for (slots.items, 0..) |slot, index| {
-                if (slot.column == column) try order.append(allocator, index);
-            }
-            var stack_y: f32 = 0;
-            for (order.items) |index| {
-                const slot = slots.items[index];
-                wanted[index] = if (averageLinkedY(links.items, slots.items, index)) |y| y - slot.anchor else stack_y;
-                stack_y += slot.height + row_gap;
-            }
-            std.mem.sort(usize, order.items, wanted, struct {
-                fn lessThan(wanted_y: []f32, a: usize, b: usize) bool {
-                    return wanted_y[a] < wanted_y[b];
-                }
-            }.lessThan);
-            var next_free_y: f32 = -std.math.inf(f32);
-            var width: f32 = 0;
-            for (order.items) |index| {
-                const slot = &slots.items[index];
-                slot.x = column_x;
-                slot.y = @round(@max(wanted[index], next_free_y));
-                next_free_y = slot.y + slot.height + row_gap;
-                width = @max(width, slot.width);
-            }
-            column_xs[column] = column_x;
-            column_widths[column] = width;
-            column_x += width + column_gap;
-        }
-        // Everything where its slot went (from the top of the canvas).
-        var top: f32 = std.math.inf(f32);
-        for (slots.items) |slot| top = @min(top, slot.y);
-        for (self.nodes.items, node_slots, member_offsets) |*node, node_slot, member_offset| {
-            if (!node.is_visible) continue;
-            node.x = slots.items[node_slot].x + if (node.container != null) @as(f32, tray_padding) else 0;
-            node.y = slots.items[node_slot].y + member_offset - top;
-        }
-        for (self.waypoints.items, waypoint_slots.items) |*waypoint, slot_index| {
-            const slot = slots.items[slot_index];
-            waypoint.* = .{ .left_x = column_xs[slot.column], .right_x = column_xs[slot.column] + column_widths[slot.column], .y = slot.y - top + slot.anchor };
-        }
-    }
-
-    /// Each box's column: one past the furthest column pointing at it (so arrows point
-    /// right); then boxes that point at others move right, to just before the nearest of
-    /// them, so arrows skip as few columns as they can. The caller frees the result.
-    fn assignColumns(self: *const GraphView) ![]usize {
-        const node_count = self.nodes.items.len;
-        const columns = try self.allocator.alloc(usize, node_count);
-        @memset(columns, 0);
-        // Each pass is repeated until nothing moves (at most once per box, so a cycle
-        // can't loop forever).
-        for (0..node_count) |_| {
-            var moved = false;
-            for (self.edges.items) |edge| {
-                if (!self.edgeIsShown(edge)) continue;
-                if (columns[edge.to] < columns[edge.from] + 1) {
-                    columns[edge.to] = columns[edge.from] + 1;
-                    moved = true;
-                }
-            }
-            if (!moved) break;
-        }
-        for (0..node_count) |_| {
-            var moved = false;
-            for (columns, 0..) |*column, index| {
-                var nearest_target: ?usize = null;
-                for (self.edges.items) |edge| {
-                    if (!self.edgeIsShown(edge) or edge.from != index or columns[edge.to] <= column.*) continue;
-                    nearest_target = @min(nearest_target orelse columns[edge.to], columns[edge.to]);
-                }
-                if (nearest_target) |target_column| if (target_column - 1 > column.*) {
-                    column.* = target_column - 1;
-                    moved = true;
-                };
-            }
-            if (!moved) break;
-        }
-        return columns;
-    }
-
     /// The canvas's size: from its origin to the furthest box edge.
     fn canvasSize(self: *const GraphView) struct { f32, f32 } {
         var width: f32 = 0;
@@ -1962,13 +1335,25 @@ pub const GraphView = struct {
     // Everything is laid out in canvas points; `View` turns those into screen points, with
     // the pan and the zoom.
 
-    /// Draws the graph, and handles the mouse over it. Returns the pointer to show.
+    /// Draws the graph, once a frame, and handles the mouse over it. Returns the pointer
+    /// to show. In order:
+    ///
+    ///   1. lays the graph out, if it needs it (the first frame, or a box opened or
+    ///      closed), and places the view the first time;
+    ///   2. places what was waiting for its size (`placeWhatWasWaiting`);
+    ///   3. the mouse, then the pan and zoom gliding to where they're going;
+    ///   4. what's under the mouse: the popover, the box, or a tray's name;
+    ///   5. paints: trays, arrows, boxes, the region being dragged out, the callers'
+    ///      ring, then the popover over everything.
     pub fn draw(self: *GraphView, renderer: *kit.Renderer, code_font: *const kit.Font, title_font: *const kit.Font, area: kit.Rect, scroll_delta_x: f32, scroll_delta_y: f32, seconds: f32, mouse: kit.Mouse) kit.Pointer {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
         const section = kit.profiler.section("graph");
         defer section.end();
         const line_height = code_font.line_height_in_points;
+
+        // ---- 1. Layout, and the first view ----
+
         if (!self.has_placed_view) {
             // Each box's code starts scrolled to its function (with a line above), before
             // laying out, which lines boxes up with the lines calling them.
@@ -1995,51 +1380,13 @@ pub const GraphView = struct {
             self.pan_y = @round(height / 2 - area.height / (2 * self.zoom));
         }
         self.last_area = area;
-        // A box + just added, now it's sized: clear of the others (or in its struct's
-        // tray), with the view gliding over to it.
-        if (self.pending_placement) |node_index| if (self.is_laid_out) {
-            self.pending_placement = null;
-            const node = &self.nodes.items[node_index];
-            node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(node_index))) * line_height, line_height);
-            if (!self.joinTray(node_index, code_font)) {
-                // Clear of everything there: the box, and the tray it starts, if it's a
-                // method (its top sits above the box).
-                const above: f32 = if (node.container) |container| tray_padding + self.trayTopHeight(code_font, container) else 0;
-                const around: f32 = if (node.container != null) tray_padding else 0;
-                const footprint: kit.Rect = .{ .x = node.x - around, .y = node.y - above, .width = node.width + 2 * around, .height = node.height + above + around };
-                self.updateTrays(code_font);
-                node.y = @round(self.firstClearY(footprint, node.container) + above);
-            }
-            // With its tray's top in view, if it's in one.
-            const top = if (node.container) |container| node.y - tray_padding - self.trayTopHeight(code_font, container) else node.y;
-            self.pan_goal = .{ node.x + node.width / 2 - area.width / 2 / self.zoom, top - 40 / self.zoom };
-        };
-        // A whole file just added, now its boxes are sized: laid out together.
-        if (self.pending_file_layout and self.is_laid_out) {
-            self.pending_file_layout = false;
-            _ = self.layOutSelection(.hierarchy) catch 0;
-            var left: f32 = std.math.inf(f32);
-            var top: f32 = std.math.inf(f32);
-            for (self.nodes.items) |node| if (node.is_visible and node.is_selected) {
-                left = @min(left, node.x);
-                top = @min(top, node.y);
-            };
-            if (left != std.math.inf(f32)) self.pan_goal = .{ left - 40 / self.zoom, top - 40 / self.zoom };
-        }
-        // Boxes for calls, now they're sized: moved down clear of the others, staying
-        // as near their call as they can.
-        if (self.is_laid_out and self.pending_link_placements.items.len > 0) {
-            // In the order they came (their calls' order): each fits round the boxes
-            // already placed, not the ones still waiting, so they stay in that order.
-            for (self.pending_link_placements.items) |node_index| self.nodes.items[node_index].is_visible = false;
-            for (self.pending_link_placements.items) |node_index| {
-                const node = &self.nodes.items[node_index];
-                node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(node_index))) * line_height, line_height);
-                node.y = @round(self.firstClearY(.{ .x = node.x, .y = node.y, .width = node.width, .height = node.height }, null));
-                node.is_visible = true;
-            }
-            self.pending_link_placements.clearRetainingCapacity();
-        }
+
+        // ---- 2. What was waiting for its size ----
+
+        if (self.is_laid_out) self.placeWhatWasWaiting(area, code_font);
+
+        // ---- 3. The mouse, the pan and the zoom ----
+
         self.handleMouse(View.of(self, area), code_font, title_font, scroll_delta_x, scroll_delta_y, mouse);
         if (!self.is_laid_out) return .arrow; // a box opened or closed: drawn next frame
         if (self.pan_goal) |goal| {
@@ -2049,6 +1396,15 @@ pub const GraphView = struct {
         }
         self.glideZoom(area, seconds);
         self.glideToLayout(seconds);
+        // Once everything's still: boxes in the way of open ones move aside (and back),
+        // then what changed is a step in the history (undo, redo).
+        if (self.isAtRest()) {
+            self.makeRoomForOpenBoxes(code_font, title_font);
+            if (self.isAtRest()) self.history.record(self);
+        }
+
+        // ---- 4. What's under the mouse ----
+
         const view = View.of(self, area);
         const dragging = if (self.press) |press| press.is_drag else self.caller_ring != null;
         self.updatePopover(view, code_font, title_font, mouse, seconds);
@@ -2063,27 +1419,15 @@ pub const GraphView = struct {
         // A tray's name under the mouse: everything that doesn't use its struct fades.
         const focus = if (dragging or over_popover or hovered != null) null else self.trayTopAt(view, code_font, mouse);
 
+        // ---- 5. Painting ----
+
         renderer.setClip(area);
         defer renderer.setClip(null);
-        self.drawTrays(renderer, view, code_font, focus);
-        // Arrows first, under the boxes; the hovered box's last, on top of the others.
-        for (0..2) |pass| {
-            for (self.edges.items) |edge| {
-                if (!self.edgeIsShown(edge)) continue;
-                const is_lit = hovered != null and (edge.from == hovered.? or edge.to == hovered.?);
-                if (is_lit != (pass == 1)) continue;
-                // Calls between methods in one tray are quieter (a big struct has many),
-                // unless one of the two is selected; hovered, they light up like any other.
-                const from = &self.nodes.items[edge.from];
-                const to = &self.nodes.items[edge.to];
-                const is_in_one_tray = from.container != null and from.container == to.container;
-                const is_quiet = is_in_one_tray and !from.is_selected and !to.is_selected;
-                const waypoints = self.waypoints.items[edge.first_waypoint..][0..edge.waypoint_count];
-                const start_x, const start_y = self.arrowStart(edge, code_font);
-                const color = if (is_lit) theme.graph_edge_lit else if (is_quiet) theme.graph_edge_in_tray else if (edge.is_certain) theme.graph_edge else theme.graph_edge_uncertain;
-                drawArrow(renderer, view, start_x, start_y, self.nodes.items[edge.to], waypoints, code_font, color);
-            }
-        }
+        if (self.isEmpty()) drawEmptyState(renderer, title_font, area);
+        // Trays' cards under the arrows; their names and fields over them.
+        self.drawTrays(renderer, view, code_font, focus, .cards);
+        self.drawArrows(renderer, view, code_font, hovered);
+        self.drawTrays(renderer, view, code_font, focus, .tops);
         const region = self.selectionRegion(mouse);
         for (self.nodes.items, 0..) |*node, index| {
             if (!node.is_visible) continue;
@@ -2114,7 +1458,86 @@ pub const GraphView = struct {
         return if (over_popover) .arrow else self.pointerFor(view, mouse);
     }
 
-    // ---- Popovers ----
+    /// Boxes added since the last frame can only be placed once they're sized, which
+    /// happens in layout. Now they are:
+    ///
+    ///   - a box added with +: clear of the others (or in its struct's tray), with the
+    ///     view gliding over to it;
+    ///   - a whole file: its boxes laid out together, the view gliding to them;
+    ///   - boxes for calls (call links): moved down clear of the others, staying as near
+    ///     their call as they can.
+    fn placeWhatWasWaiting(self: *GraphView, area: kit.Rect, code_font: *const kit.Font) void {
+        const line_height = code_font.line_height_in_points;
+        if (self.pending_placement) |node_index| {
+            self.pending_placement = null;
+            const node = &self.nodes.items[node_index];
+            node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(node_index))) * line_height, line_height);
+            if (!self.joinTray(node_index, code_font)) {
+                // Clear of everything there: the box, and the tray it starts, if it's a
+                // method (its top sits above the box).
+                const above: f32 = if (node.container) |container| tray_padding + self.trayTopHeight(code_font, container) else 0;
+                const around: f32 = if (node.container != null) tray_padding else 0;
+                const footprint: kit.Rect = .{ .x = node.x - around, .y = node.y - above, .width = node.width + 2 * around, .height = node.height + above + around };
+                self.updateTrays(code_font);
+                node.y = @round(self.firstClearY(footprint, node.container) + above);
+            }
+            // With its tray's top in view, if it's in one.
+            const top = if (node.container) |container| node.y - tray_padding - self.trayTopHeight(code_font, container) else node.y;
+            self.pan_goal = .{ node.x + node.width / 2 - area.width / 2 / self.zoom, top - 40 / self.zoom };
+        }
+        if (self.pending_file_layout) {
+            self.pending_file_layout = false;
+            _ = self.layOutSelection(.hierarchy) catch 0;
+            var left: f32 = std.math.inf(f32);
+            var top: f32 = std.math.inf(f32);
+            for (self.nodes.items) |node| if (node.is_visible and node.is_selected) {
+                left = @min(left, node.x);
+                top = @min(top, node.y);
+            };
+            if (left != std.math.inf(f32)) self.pan_goal = .{ left - 40 / self.zoom, top - 40 / self.zoom };
+        }
+        if (self.pending_link_placements.items.len > 0) {
+            // In the order they came (their calls' order): each fits round the boxes
+            // already placed, not the ones still waiting, so they stay in that order.
+            for (self.pending_link_placements.items) |node_index| self.nodes.items[node_index].is_visible = false;
+            for (self.pending_link_placements.items) |node_index| {
+                const node = &self.nodes.items[node_index];
+                node.code_scroll = clampScroll(node, @as(f32, @floatFromInt(self.restingFirstLine(node_index))) * line_height, line_height);
+                node.y = @round(self.firstClearY(.{ .x = node.x, .y = node.y, .width = node.width, .height = node.height }, null));
+                node.is_visible = true;
+            }
+            self.pending_link_placements.clearRetainingCapacity();
+        }
+    }
+
+    /// The arrows from calls to the boxes they call, under the boxes. Those of the
+    /// hovered box go last, lit, on top of the others. Calls between methods in one tray
+    /// are quieter (a big struct has many), unless one of the two is selected.
+    fn drawArrows(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, hovered: ?usize) void {
+        for (0..2) |pass| {
+            for (self.edges.items) |edge| {
+                if (!self.edgeIsShown(edge)) continue;
+                const is_lit = hovered != null and (edge.from == hovered.? or edge.to == hovered.?);
+                if (is_lit != (pass == 1)) continue;
+                const from = &self.nodes.items[edge.from];
+                const to = &self.nodes.items[edge.to];
+                const is_in_one_tray = from.container != null and from.container == to.container;
+                const is_quiet = is_in_one_tray and !from.is_selected and !to.is_selected;
+                const waypoints = self.waypoints.items[edge.first_waypoint..][0..edge.waypoint_count];
+                const start_x, const start_y = self.arrowStart(edge, code_font);
+                const color = if (is_lit) theme.graph_edge_lit else if (is_quiet) theme.graph_edge_in_tray else if (edge.is_certain) theme.graph_edge else theme.graph_edge_uncertain;
+                drawArrow(renderer, view, start_x, start_y, to.*, waypoints, code_font, color);
+            }
+        }
+    }
+
+    /// Nothing to show: no box in view, and no type's tray put down on its own.
+    fn isEmpty(self: *const GraphView) bool {
+        for (self.nodes.items) |node| if (node.is_visible) return false;
+        return self.pinned_trays.items.len == 0;
+    }
+
+        // ---- Popovers ----
 
     /// Opens a popover once the mouse has rested on a port or a closed box for a moment;
     /// keeps it open while the mouse is on it (or on what opened it, or crossing the gap
@@ -2284,7 +1707,7 @@ pub const GraphView = struct {
     /// ring's preview of a caller): with its title on top if `has_header`, scrolled
     /// `scroll` down and `scroll_x` across, its calls' lines marked, and `marked_line`
     /// brighter. Returns where the code's text is (for a scrollbar).
-    fn drawCodePanel(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, rect: kit.Rect, node_index: usize, has_header: bool, scroll: f32, scroll_x: f32, marked_line: ?usize) kit.Rect {
+    pub fn drawCodePanel(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, rect: kit.Rect, node_index: usize, has_header: bool, scroll: f32, scroll_x: f32, marked_line: ?usize) kit.Rect {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
         const target = &self.nodes.items[node_index];
@@ -2391,34 +1814,61 @@ pub const GraphView = struct {
         return @max(0, node.code_width + side_padding - codeTextArea(node, code_font).width);
     }
 
-    /// The wheel zooms (around the mouse), or, over an open box's code, scrolls the code.
-    /// A press on a box grabs it, to move it (a click selects it, or on its chevron, opens
-    /// or closes it); a press anywhere else grabs the canvas, to pan it.
+    // ---- The mouse ----
+
+    /// Like Figma: scrolling pans (over a selected open box's code, it scrolls the code);
+    /// Cmd+scroll or a pinch zooms around the mouse. A press on a box grabs it, to move the
+    /// selection (a click selects it, or on its chevron, opens or closes it); on empty
+    /// canvas a drag draws a selection region, and Space+drag pans.
+    ///
+    /// Who gets the mouse, first come first served: the callers' ring while it's out, then
+    /// the popover, then the wheel and pinch, a press, and a press being dragged.
     fn handleMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) void {
-        // While the ball's out, it has the mouse to itself.
+        // While the ring's out, it has the mouse to itself.
         if (self.caller_ring != null) return self.dragCallerRing(view, code_font, title_font, mouse);
-        const line_height = code_font.line_height_in_points;
-        // The popover gets the mouse first: the wheel scrolls it, and a click on its
-        // header makes it real (anywhere else on it, a click does nothing).
-        if (self.popover != null and self.press == null and self.isOverPopover(view, code_font, title_font, mouse)) {
-            const rect = self.popoverRect(view, code_font, title_font, self.popover.?);
-            if (scroll_delta_y != 0) self.popover.?.scroll = self.clampPopoverScroll(self.popover.?.scroll - scroll_delta_y, code_font);
-            if (scroll_delta_x != 0) {
-                const max_x = self.popoverMaxScrollX(view, code_font, title_font);
-                self.popover.?.scroll_x = std.math.clamp(self.popover.?.scroll_x - scroll_delta_x, 0, max_x);
-            }
-            if (mouse.left_button_was_pressed and mouse.isOver(rect)) {
-                const on_header = self.popover.?.anchor.hasHeader() and mouse.y_in_points < rect.y + headerHeight(code_font);
-                if (on_header) self.clickPopoverHeader(code_font, title_font);
-                return;
-            }
-            if (mouse.isOver(rect)) return;
-        }
+        if (self.handlePopoverMouse(view, code_font, title_font, scroll_delta_x, scroll_delta_y, mouse)) return;
         const hovered = self.nodeAt(view, mouse);
-        if ((scroll_delta_y != 0 or scroll_delta_x != 0) and mouse.isOver(view.area) and self.press == null) {
+        if (self.press == null and mouse.isOver(view.area)) self.scrollOrZoom(view, code_font, hovered, scroll_delta_x, scroll_delta_y, mouse);
+        if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
+            if (self.pressOnSomething(view, code_font, title_font, hovered, mouse)) return;
+            self.startPress(view, code_font, hovered, mouse);
+        }
+        const press = &(self.press orelse return);
+        const moved_x = mouse.x_in_points - press.mouse_x;
+        const moved_y = mouse.y_in_points - press.mouse_y;
+        if (@abs(moved_x) + @abs(moved_y) > drag_threshold) press.is_drag = true;
+        if (!mouse.left_button_is_down) return self.endPress(view, mouse);
+        if (press.is_drag) self.dragPress(press.*, moved_x, moved_y, code_font, title_font);
+    }
+
+    /// The popover gets the mouse first: the wheel scrolls it, and a click on its header
+    /// makes it real (anywhere else on it, a click does nothing). Returns whether the
+    /// mouse was the popover's (nothing under it gets the mouse then).
+    fn handlePopoverMouse(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) bool {
+        const popover = if (self.popover) |*open| open else return false;
+        if (self.press != null or !self.isOverPopover(view, code_font, title_font, mouse)) return false;
+        const rect = self.popoverRect(view, code_font, title_font, popover.*);
+        if (scroll_delta_y != 0) popover.scroll = self.clampPopoverScroll(popover.scroll - scroll_delta_y, code_font);
+        if (scroll_delta_x != 0) {
+            const max_x = self.popoverMaxScrollX(view, code_font, title_font);
+            popover.scroll_x = std.math.clamp(popover.scroll_x - scroll_delta_x, 0, max_x);
+        }
+        if (mouse.left_button_was_pressed and mouse.isOver(rect)) {
+            const on_header = popover.anchor.hasHeader() and mouse.y_in_points < rect.y + headerHeight(code_font);
+            if (on_header) self.clickPopoverHeader(code_font, title_font);
+            return true;
+        }
+        // Crossing the gap between the popover and what opened it: not the popover's.
+        return mouse.isOver(rect);
+    }
+
+    /// The wheel scrolls a box's code once the box is clicked (selected); anywhere else,
+    /// even over another box, it pans, or with Cmd, zooms. A pinch zooms around the
+    /// mouse, by as much as the fingers moved.
+    fn scrollOrZoom(self: *GraphView, view: View, code_font: *const kit.Font, hovered: ?usize, scroll_delta_x: f32, scroll_delta_y: f32, mouse: kit.Mouse) void {
+        const line_height = code_font.line_height_in_points;
+        if (scroll_delta_y != 0 or scroll_delta_x != 0) {
             self.pan_goal = null;
-            // The wheel scrolls a box's code once the box is clicked (selected); anywhere
-            // else, even over another box, it zooms.
             const scrolls_code = if (hovered) |index| over_code: {
                 const node = &self.nodes.items[index];
                 const code = codeArea(node, code_font);
@@ -2428,55 +1878,80 @@ pub const GraphView = struct {
                 const node = &self.nodes.items[hovered.?];
                 node.code_scroll = clampScroll(node, node.code_scroll - scroll_delta_y / self.zoom, line_height);
                 node.code_scroll_x = std.math.clamp(node.code_scroll_x - scroll_delta_x / self.zoom, 0, maxScrollX(node, code_font));
-            } else if (scroll_delta_y != 0) {
-                self.zoomAround(view, mouse.x_in_points, mouse.y_in_points, scroll_delta_y);
+            } else if (mouse.command_held) {
+                if (scroll_delta_y != 0) self.zoomAround(view, mouse.x_in_points, mouse.y_in_points, scroll_delta_y);
+            } else {
+                self.zoom_goal = null;
+                self.pan_x -= scroll_delta_x / self.zoom;
+                self.pan_y -= scroll_delta_y / self.zoom;
             }
         }
-
-        if (mouse.left_button_was_pressed and mouse.isOver(view.area)) {
+        if (mouse.pinch_scale != 1 and mouse.pinch_scale > 0) {
             self.pan_goal = null;
-            self.zoom_goal = null;
-            self.popover = null;
-            // A box's corner: a drag resizes it; a double-click goes between the usual
-            // size and the whole function.
-            if (self.cornerAt(view, mouse)) |index| {
-                const node = &self.nodes.items[index];
-                if (mouse.click_count == 2) return self.toggleFullSize(index, code_font, title_font);
-                self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .corner = .{ .index = index, .width = node.width, .height = node.height } } };
-                return;
-            }
-            // A left port: the ball comes out, with the callers around it.
-            if (self.leftPortAt(view, code_font, mouse)) |index| return self.startCallerRing(index, mouse);
-            // A port, or Cmd on a call, acts straight away (it's not the start of a drag).
-            if (self.portAt(view, code_font, mouse)) |port| {
-                return self.togglePort(port.node, port.line, code_font, title_font);
-            }
-            if (mouse.command_held) if (hovered) |index| if (self.callUnderMouse(view, code_font, index, mouse)) |edge_index| {
-                return self.followAndGoTo(edge_index, view.area, code_font, title_font);
-            };
-            if (hovered == null) if (self.fieldsToggleAt(view, code_font, mouse)) |container| {
-                return self.toggleFields(code_font, container);
-            };
-            if (hovered == null) if (self.trayTopAt(view, code_font, mouse)) |container| {
-                self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .tray = container } };
-                for (self.nodes.items) |*each| {
-                    each.drag_start_x = each.x;
-                    each.drag_start_y = each.y;
-                }
-                for (self.pinned_trays.items) |*pinned| {
-                    pinned.drag_start_x = pinned.x;
-                    pinned.drag_start_y = pinned.y;
-                }
-                return;
-            };
-            self.startPress(view, code_font, hovered, mouse);
+            self.zoomAround(view, mouse.x_in_points, mouse.y_in_points, @log(mouse.pinch_scale) / zoom_per_point);
         }
-        const press = &(self.press orelse return);
-        const moved_x = mouse.x_in_points - press.mouse_x;
-        const moved_y = mouse.y_in_points - press.mouse_y;
-        if (@abs(moved_x) + @abs(moved_y) > drag_threshold) press.is_drag = true;
-        if (!mouse.left_button_is_down) return self.endPress(view, mouse);
-        if (!press.is_drag) return;
+    }
+
+    /// A press on one of the things that act straight away, or start a drag of their own,
+    /// rather than selecting: a box's corner (a drag resizes it, a double-click goes
+    /// between the usual size and the whole function), a left port (the callers' ring
+    /// comes out), a port (opens or closes its calls), Cmd on a call (follows it), and
+    /// on empty canvas, a tray's fields toggle or a tray's top (a drag moves the tray).
+    /// Returns whether the press was taken.
+    fn pressOnSomething(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, hovered: ?usize, mouse: kit.Mouse) bool {
+        self.pan_goal = null;
+        self.zoom_goal = null;
+        self.popover = null;
+        if (self.cornerAt(view, mouse)) |index| {
+            const node = &self.nodes.items[index];
+            if (mouse.click_count == 2) {
+                self.toggleFullSize(index, code_font, title_font);
+            } else {
+                self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .corner = .{ .index = index, .width = node.width, .height = node.height } } };
+            }
+            return true;
+        }
+        if (self.leftPortAt(view, code_font, mouse)) |index| {
+            self.startCallerRing(index, mouse);
+            return true;
+        }
+        if (self.portAt(view, code_font, mouse)) |port| {
+            self.togglePort(port.node, port.line, code_font, title_font);
+            return true;
+        }
+        if (mouse.command_held) if (hovered) |index| if (self.callUnderMouse(view, code_font, index, mouse)) |edge_index| {
+            self.followAndGoTo(edge_index, view.area, code_font, title_font);
+            return true;
+        };
+        if (hovered != null) return false;
+        if (self.fieldsToggleAt(view, code_font, mouse)) |container| {
+            self.toggleFields(code_font, container);
+            return true;
+        }
+        if (self.trayTopAt(view, code_font, mouse)) |container| {
+            self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .tray = container } };
+            self.rememberDragStarts();
+            return true;
+        }
+        return false;
+    }
+
+    /// Where every box and tray is as a drag starts: a drag moves things from there by
+    /// how far the mouse has gone, so they don't drift.
+    fn rememberDragStarts(self: *GraphView) void {
+        for (self.nodes.items) |*each| {
+            each.drag_start_x = each.x;
+            each.drag_start_y = each.y;
+        }
+        for (self.pinned_trays.items) |*pinned| {
+            pinned.drag_start_x = pinned.x;
+            pinned.drag_start_y = pinned.y;
+        }
+    }
+
+    /// A press being dragged, `moved_x` and `moved_y` (screen points) from where it
+    /// started: pans the canvas, moves the selection or a tray, or resizes a box.
+    fn dragPress(self: *GraphView, press: Press, moved_x: f32, moved_y: f32, code_font: *const kit.Font, title_font: *const kit.Font) void {
         switch (press.grabbed) {
             .canvas => |start| {
                 self.pan_x = start.pan_x - moved_x / self.zoom;
@@ -2500,14 +1975,12 @@ pub const GraphView = struct {
                     if (!moves) continue;
                     node.x = @round(node.drag_start_x + moved_x / self.zoom);
                     node.y = @round(node.drag_start_y + moved_y / self.zoom);
-                    // Its arrows' lanes were for where it was: they go straight to it now.
-                    for (self.edges.items) |*edge| {
-                        if (edge.from == index or edge.to == index) edge.waypoint_count = 0;
-                    }
+                    self.straightenArrowsOf(index);
                 }
             },
             .region => {},
             .corner => |start| {
+                const line_height = code_font.line_height_in_points;
                 const node = &self.nodes.items[start.index];
                 node.custom_width = @round(start.width + moved_x / self.zoom);
                 // The height goes in whole lines of code (a closed box keeps its height).
@@ -2517,11 +1990,16 @@ pub const GraphView = struct {
                 }
                 sizeNode(node, code_font, title_font, self.fits_boxes);
                 node.code_scroll = clampScroll(node, node.code_scroll, line_height);
-                // Its arrows' lanes were for its old size: they go straight to it now.
-                for (self.edges.items) |*edge| {
-                    if (edge.from == start.index or edge.to == start.index) edge.waypoint_count = 0;
-                }
+                self.straightenArrowsOf(start.index);
             },
+        }
+    }
+
+    /// A box moved or resized by hand: its arrows' lanes (waypoints) were for where it
+    /// was, so they go straight to it now.
+    fn straightenArrowsOf(self: *GraphView, node_index: usize) void {
+        for (self.edges.items) |*edge| {
+            if (edge.from == node_index or edge.to == node_index) edge.waypoint_count = 0;
         }
     }
 
@@ -2531,7 +2009,9 @@ pub const GraphView = struct {
     fn startPress(self: *GraphView, view: View, code_font: *const kit.Font, hovered: ?usize, mouse: kit.Mouse) void {
         self.press = .{ .mouse_x = mouse.x_in_points, .mouse_y = mouse.y_in_points, .grabbed = .{ .canvas = .{ .pan_x = self.pan_x, .pan_y = self.pan_y } } };
         const index = hovered orelse {
-            if (mouse.shift_held) self.press.?.grabbed = .region;
+            // Empty canvas: a drag draws a region to select (Shift adds to the selection),
+            // unless Space is held, which pans.
+            if (!mouse.space_held) self.press.?.grabbed = .region;
             return;
         };
         const node = &self.nodes.items[index];
@@ -2548,14 +2028,7 @@ pub const GraphView = struct {
             node.is_selected = true;
         }
         self.press.?.grabbed = .{ .node = .{ .index = index, .on_chevron = isOnChevron(view, code_font, node, mouse) and !mouse.shift_held } };
-        for (self.nodes.items) |*each| {
-            each.drag_start_x = each.x;
-            each.drag_start_y = each.y;
-        }
-        for (self.pinned_trays.items) |*pinned| {
-            pinned.drag_start_x = pinned.x;
-            pinned.drag_start_y = pinned.y;
-        }
+        self.rememberDragStarts();
     }
 
     /// The button's up: a click on a chevron opens or closes that box, and a click
@@ -2572,7 +2045,11 @@ pub const GraphView = struct {
                 node.is_open = !node.is_open;
                 self.is_laid_out = false;
             },
-            .region => if (self.selectionRegion(mouse)) |region| {
+            .region => if (!press.is_drag) {
+                // A click on empty canvas clears the selection.
+                if (!mouse.shift_held) self.clearSelection();
+            } else if (self.selectionRegion(mouse)) |region| {
+                if (!mouse.shift_held) self.clearSelection();
                 for (self.nodes.items) |*node| {
                     if (node.is_visible and overlaps(region, view.rect(node.x, node.y, node.width, node.height))) node.is_selected = true;
                 }
@@ -2714,7 +2191,7 @@ pub const GraphView = struct {
 
     /// Where an arrow leaves its box, in canvas points: the calling line's right end, when
     /// the box is open (kept within the code that's in view), or the header's.
-    fn arrowStart(self: *const GraphView, edge: Edge, code_font: *const kit.Font) struct { f32, f32 } {
+    pub fn arrowStart(self: *const GraphView, edge: Edge, code_font: *const kit.Font) struct { f32, f32 } {
         const node = &self.nodes.items[edge.from];
         const line_height = code_font.line_height_in_points;
         const x = node.x + node.width;
@@ -2843,346 +2320,11 @@ pub const GraphView = struct {
         }
     }
 
-    // ---- Callers (the ring) ----
-
-    /// Where a box's left port is, in canvas points: on the middle of its header's left
-    /// edge (where arrows into it arrive).
-    fn leftPort(self: *const GraphView, node_index: usize, code_font: *const kit.Font) struct { f32, f32 } {
-        const node = &self.nodes.items[node_index];
-        return .{ node.x, node.y + headerHeight(code_font) / 2 };
-    }
-
-    /// The box whose left port is under the mouse, if any (only boxes with callers have one).
-    fn leftPortAt(self: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?usize {
-        for (self.nodes.items, 0..) |node, index| {
-            if (!node.is_visible or (node.caller_count orelse 0) == 0) continue;
-            const x, const y = self.leftPort(index, code_font);
-            const distance_x = mouse.x_in_points - view.x(x);
-            const distance_y = mouse.y_in_points - view.y(y);
-            if (distance_x * distance_x + distance_y * distance_y <= port_reach * port_reach) return index;
-        }
-        return null;
-    }
-
-    /// A press on a left port: the ball comes out, and the box's callers go round it.
-    fn startCallerRing(self: *GraphView, node_index: usize, mouse: kit.Mouse) void {
-        const index = self.index orelse return;
-        const function_id = self.nodes.items[node_index].function_id orelse return;
-        var ring = (CallerRing.init(self.allocator, node_index, index, function_id) catch return) orelse return;
-        ring.ball_x = mouse.x_in_points;
-        ring.ball_y = mouse.y_in_points;
-        self.caller_ring = ring;
-    }
-
-    /// Each frame while the ball's out: it follows the mouse. Out past the ring, it
-    /// catches from where it crossed to where it is; back in, that range stays caught.
-    /// Letting go brings in what's caught (or, dropped back on the port, nothing).
-    fn dragCallerRing(self: *GraphView, view: View, code_font: *const kit.Font, title_font: *const kit.Font, mouse: kit.Mouse) void {
-        const ring = &self.caller_ring.?;
-        ring.ball_x = mouse.x_in_points;
-        ring.ball_y = mouse.y_in_points;
-        const x, const y = self.leftPort(ring.node, code_font);
-        const aim = ring.aim(view.x(x), view.y(y));
-        if (aim.outside) {
-            if (ring.sweep) |*sweep| sweep.to = aim.nearest else {
-                ring.sweep = .{ .from = aim.nearest, .to = aim.nearest };
-                ring.shown_sweep_end = ring.angles[aim.nearest];
-            }
-        } else ring.endSweep();
-        if (mouse.left_button_is_down) return;
-        ring.endSweep();
-        if (aim.distance > ring_cancel_distance and ring.anyCaught()) self.bringInCallers(ring, code_font, title_font) catch {};
-        ring.deinit(self.allocator);
-        self.caller_ring = null;
-    }
-
-    /// Brings the caught callers into the graph, following their calls to the box: ones
-    /// already in it stay where they are; the rest come in closed, in a column on its left,
-    /// in the ring's order (sliding down past any box in the way). Each is a starting
-    /// point of its own, since nothing in the graph leads to it.
-    fn bringInCallers(self: *GraphView, ring: *const CallerRing, code_font: *const kit.Font, title_font: *const kit.Font) !void {
-        const target = ring.node;
-        const header_height = headerHeight(code_font);
-        var coming: usize = 0;
-        for (ring.callers, ring.caught) |function_id, is_caught| {
-            if (!is_caught) continue;
-            const existing = self.node_of_function.get(function_id);
-            if (existing == null or !self.nodes.items[existing.?].is_visible) coming += 1;
-        }
-        const column_height = @as(f32, @floatFromInt(coming)) * (header_height + row_gap) - row_gap;
-        var next_y = @round(self.nodes.items[target].y + header_height / 2 - column_height / 2);
-        for (ring.callers, ring.caught) |function_id, is_caught| {
-            if (!is_caught) continue;
-            const caller = try self.nodeForFunction(function_id);
-            try self.addCallsOf(caller);
-            for (self.edges.items) |*edge| {
-                if (edge.from == caller and edge.to == target) edge.is_followed = true;
-            }
-            const node = &self.nodes.items[caller];
-            if (node.is_visible) continue;
-            node.is_visible = true;
-            node.is_root = true;
-            node.is_open = self.opens_boxes;
-            sizeNode(node, code_font, title_font, self.fits_boxes);
-            node.x = @round(self.nodes.items[target].x - column_gap - node.width);
-            node.y = next_y;
-            self.slideBelowBoxesInTheWay(caller);
-            next_y = node.y + node.height + row_gap;
-            _ = self.joinTray(caller, code_font);
-        }
-        self.is_laid_out = false;
-        self.updateVisibility(code_font, title_font);
-    }
-
-    // ---- Trays (structs, with their methods in them) ----
-
-    /// A box moves with the selection if it's selected, or another box in its tray is.
-    /// Whether a box moves when the selection's dragged: it's selected, or its tray was
-    /// added on its own and is selected. A method moves on its own (its tray grows round
-    /// wherever it goes), so methods can be put in any order in their tray.
-    fn movesWithSelection(self: *const GraphView, index: usize) bool {
-        const node = &self.nodes.items[index];
-        if (node.is_selected) return true;
-        const container = node.container orelse return false;
-        for (self.pinned_trays.items) |pinned| {
-            if (pinned.container == container and pinned.is_selected) return true;
-        }
-        return false;
-    }
-
-    /// Whether a tray is part of the selection: it's selected itself (added on its own),
-    /// or one of its boxes is.
-    fn isTraySelected(self: *const GraphView, container: usize) bool {
-        for (self.pinned_trays.items) |pinned| {
-            if (pinned.container == container and pinned.is_selected) return true;
-        }
-        for (self.nodes.items) |other| {
-            if (other.is_visible and other.is_selected and other.container == container) return true;
-        }
-        return false;
-    }
-
-    /// How tall a tray's top is: its name, then its fields block.
-    fn trayTopHeight(self: *const GraphView, code_font: *const kit.Font, container: usize) f32 {
-        const line_height = code_font.line_height_in_points;
-        var height = tray_padding / 2 + line_height;
-        const rows = self.fieldRowCount(container);
-        if (rows > 0) height += fields_block_gap + @as(f32, @floatFromInt(rows)) * line_height + 2 * fields_block_padding;
-        return height;
-    }
-
-    /// How many rows a struct's fields block has: every field when there are few (or it's
-    /// opened up, then one more to close it again), otherwise the first few and "+N more".
-    fn fieldRowCount(self: *const GraphView, container: usize) usize {
-        const index = self.index orelse return 0;
-        const count = index.containers.items[container].fields.items.len;
-        if (count <= max_field_rows) return count;
-        if (self.opened_fields.contains(container)) return count + 1;
-        return max_field_rows;
-    }
-
-    /// The columns of a struct's fields block: how wide the names and types are, and the
-    /// whole block (up to `max_fields_block_width`).
-    fn fieldColumns(self: *const GraphView, code_font: *const kit.Font, container: usize) struct { name: f32, type: f32, width: f32 } {
-        const index = self.index orelse return .{ .name = 0, .type = 0, .width = 0 };
-        const fields = index.containers.items[container].fields.items;
-        const space = code_font.measureLineWidth(" ");
-        var name_width: f32 = 0;
-        var type_width: f32 = 0;
-        var default_width: f32 = 0;
-        for (fields) |field| {
-            name_width = @max(name_width, code_font.measureLineWidth(field.name));
-            if (field.type_text) |type_text| type_width = @max(type_width, code_font.measureLineWidth(type_text));
-            if (field.default_value) |value| default_width = @max(default_width, code_font.measureLineWidth("= ") + code_font.measureLineWidth(value));
-        }
-        // A long type is cut short, so it doesn't push every default off the edge.
-        type_width = @min(type_width, max_type_columns * space);
-        const width = @ceil(2 * side_padding + name_width + 2 * space + type_width + (if (default_width > 0) 2 * space + default_width else 0) + 1);
-        return .{ .name = name_width, .type = type_width, .width = @min(width, max_fields_block_width) };
-    }
-
-    /// Works out each tray from where its methods are: round them all.
-    fn updateTrays(self: *GraphView, code_font: *const kit.Font) void {
-        const zone = kit.profiler.zone(@src());
-        defer zone.end();
-        self.trays.clearRetainingCapacity();
-        const index = self.index orelse return;
-        for (self.nodes.items) |node| {
-            if (!node.is_visible) continue;
-            const container = node.container orelse continue;
-            const tray = for (self.trays.items) |*tray| {
-                if (tray.container == container) break tray;
-            } else new: {
-                self.trays.append(self.allocator, .{ .container = container, .x = node.x, .y = node.y, .width = 0, .height = 0 }) catch return;
-                const tray = &self.trays.items[self.trays.items.len - 1];
-                // Its right and bottom edges, until they're turned into a size below.
-                tray.width = node.x + node.width;
-                tray.height = node.y + node.height;
-                break :new tray;
-            };
-            const right = @max(tray.width, node.x + node.width);
-            const bottom = @max(tray.height, node.y + node.height);
-            tray.x = @min(tray.x, node.x);
-            tray.y = @min(tray.y, node.y);
-            tray.width = right;
-            tray.height = bottom;
-        }
-        // Each struct's fields' colours, the first time.
-        for (self.trays.items) |tray| {
-            if (self.field_colours.contains(tray.container)) continue;
-            const colours = FieldColours.of(self.allocator, index.containers.items[tray.container].fields.items) catch continue;
-            self.field_colours.put(self.allocator, tray.container, colours) catch {
-                var unused = colours;
-                unused.deinit(self.allocator);
-            };
-        }
-        for (self.trays.items) |*tray| {
-            const right = tray.width + tray_padding;
-            const bottom = tray.height + tray_padding;
-            tray.x -= tray_padding;
-            tray.y -= tray_padding + self.trayTopHeight(code_font, tray.container);
-            // Wide enough for its fields block too.
-            tray.width = @max(right - tray.x, self.fieldColumns(code_font, tray.container).width + 2 * tray_padding);
-            tray.height = bottom - tray.y;
-        }
-        // Types added on their own, with none of their methods in: just the top.
-        for (self.pinned_trays.items) |pinned| {
-            const has_methods = for (self.trays.items) |tray| {
-                if (tray.container == pinned.container) break true;
-            } else false;
-            if (has_methods) continue;
-            self.trays.append(self.allocator, .{
-                .container = pinned.container,
-                .x = pinned.x,
-                .y = pinned.y,
-                .width = @max(min_pinned_tray_width, self.fieldColumns(code_font, pinned.container).width + 2 * tray_padding),
-                .height = tray_padding + self.trayTopHeight(code_font, pinned.container),
-            }) catch return;
-        }
-        // Their colours, the first time (for those just added).
-        for (self.trays.items) |tray| {
-            if (self.field_colours.contains(tray.container)) continue;
-            const colours = FieldColours.of(self.allocator, index.containers.items[tray.container].fields.items) catch continue;
-            self.field_colours.put(self.allocator, tray.container, colours) catch {
-                var unused = colours;
-                unused.deinit(self.allocator);
-            };
-        }
-    }
-
-    /// The tray whose top (name and fields) the mouse is on, by its struct.
-    fn trayTopAt(self: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?usize {
-        if (!mouse.isOver(view.area)) return null;
-        var found: ?usize = null;
-        for (self.trays.items) |tray| {
-            if (mouse.isOver(view.rect(tray.x, tray.y, tray.width, tray_padding + self.trayTopHeight(code_font, tray.container)))) found = tray.container;
-        }
-        return found;
-    }
-
-    /// Whether a box has anything to do with a struct: it's one of its methods, or its
-    /// function names it (a parameter, a local, what it returns).
-    fn usesStruct(self: *const GraphView, node: *const Node, container: usize) bool {
-        if (node.container == container) return true;
-        const index = self.index orelse return false;
-        const name = index.containers.items[container].name;
-        const lines = node.lines.items;
-        if (lines.len == 0) return false;
-        for (lines[@min(node.function.first_line, lines.len - 1)..@min(node.function.last_line + 1, lines.len)]) |line| {
-            if (mentionsWord(line, name)) return true;
-        }
-        return false;
-    }
-
-    /// Each tray: a card like the boxes, with the struct's name, and its fields block
-    /// (name, type, default). Veiled when another struct's tray is hovered and nothing in
-    /// it uses that one.
-    fn drawTrays(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, focus: ?usize) void {
-        const zone = kit.profiler.zone(@src());
-        defer zone.end();
-        const index = self.index orelse return;
-        const zoom = view.zoom;
-        const line_height = code_font.line_height_in_points;
-        const corner_radii: [4]f32 = @splat(view.size(corner_radius));
-        const space = code_font.measureLineWidth(" ");
-        for (self.trays.items) |tray| {
-            const rect = view.rect(tray.x, tray.y, tray.width, tray.height);
-            if (!overlaps(rect, view.area)) continue;
-            renderer.drawRect(rect, .{
-                .fill_color = theme.graph_tray_background,
-                .corner_radii = corner_radii,
-                .border_width = 1,
-                .border_color = if (self.trayIsSelected(tray.container)) theme.graph_selected_border else if (focus == tray.container) theme.graph_edge_lit else theme.graph_node_border,
-            });
-            const container = index.containers.items[tray.container];
-            const left = tray.x + tray_padding;
-            const name_y = tray.y + tray_padding / 2;
-            renderer.drawTextScaled(code_font, container.name, view.x(left), view.y(name_y), zoom, theme.syntax_type);
-
-            // The fields: a row each, in columns.
-            const rows = self.fieldRowCount(tray.container);
-            if (rows > 0) {
-                const columns = self.fieldColumns(code_font, tray.container);
-                const block_y = name_y + line_height + fields_block_gap;
-                const block_width = tray.width - 2 * tray_padding;
-                const block_height = @as(f32, @floatFromInt(rows)) * line_height + 2 * fields_block_padding;
-                const block = view.rect(left, block_y, block_width, block_height);
-                renderer.drawRect(block, .{ .fill_color = theme.graph_node_background, .corner_radii = corner_radii, .border_width = 1, .border_color = theme.graph_node_border });
-                renderer.setClip(intersect(block, view.area));
-                defer renderer.setClip(view.area);
-                const name_x = left + side_padding;
-                const type_x = name_x + columns.name + 2 * space;
-                const default_x = type_x + columns.type + 2 * space;
-                const right = left + block_width - side_padding;
-                const fields = container.fields.items;
-                const is_cut_short = fields.len > rows;
-                for (0..rows) |row| {
-                    const y = view.y(block_y + fields_block_padding + @as(f32, @floatFromInt(row)) * line_height);
-                    // The last row: "+N more" (or "fewer", when they're all shown).
-                    if (is_cut_short and row == rows - 1) {
-                        var more_buffer: [24]u8 = undefined;
-                        const more = std.fmt.bufPrint(&more_buffer, "+{d} more", .{fields.len - row}) catch "";
-                        renderer.drawTextScaled(code_font, more, view.x(name_x), y, zoom, theme.title_text);
-                        break;
-                    }
-                    if (row == fields.len) {
-                        renderer.drawTextScaled(code_font, "fewer", view.x(name_x), y, zoom, theme.title_text);
-                        break;
-                    }
-                    const field = fields[row];
-                    const colours: FieldColours.Field = if (self.field_colours.get(tray.container)) |found| (if (row < found.fields.len) found.fields[row] else .{}) else .{};
-                    renderer.drawTextScaled(code_font, field.name, view.x(name_x), y, zoom, theme.text);
-                    if (field.type_text) |type_text| {
-                        drawFittedCode(renderer, code_font, type_text, colours.type_kinds, view.x(type_x), y, zoom, columns.type + 0.5);
-                    }
-                    if (field.default_value) |value| if (default_x < right) {
-                        const equals_width = code_font.measureLineWidth("= ");
-                        renderer.drawTextScaled(code_font, "=", view.x(default_x), y, zoom, theme.title_text);
-                        drawFittedCode(renderer, code_font, value, colours.default_kinds, view.x(default_x + equals_width), y, zoom, right - default_x - equals_width + 0.5);
-                    };
-                }
-            }
-            const is_faded = if (focus) |focused| focused != tray.container and !self.trayUses(tray.container, focused) else false;
-            if (is_faded) renderer.drawRect(view.rect(tray.x, tray.y, tray.width, tray_padding + self.trayTopHeight(code_font, tray.container)), .{ .fill_color = theme.graph_unfocused_veil, .corner_radii = corner_radii });
-        }
-    }
-
-    /// A type just added on its own: its tray moves down until it's clear of every box
-    /// and tray, and the view glides to it.
-    fn placePinnedTray(self: *GraphView, container: usize) void {
-        const pinned = for (self.pinned_trays.items) |*pinned| {
-            if (pinned.container == container) break pinned;
-        } else return;
-        const own = for (self.trays.items) |tray| {
-            if (tray.container == container) break tray;
-        } else return;
-        pinned.y = @round(self.firstClearY(.{ .x = own.x, .y = own.y, .width = own.width, .height = own.height }, container));
-        self.pan_goal = .{ own.x + own.width / 2 - self.last_area.width / 2 / self.zoom, pinned.y - 40 / self.zoom };
-    }
+    // ---- Placing boxes clear of the others ----
 
     /// How far down `rect` has to go (its new top) to be clear of every tray and every
     /// box outside a tray, other than `own_container`'s tray.
-    fn firstClearY(self: *const GraphView, start: kit.Rect, own_container: ?usize) f32 {
+    pub fn firstClearY(self: *const GraphView, start: kit.Rect, own_container: ?usize) f32 {
         var rect = start;
         var tries: usize = 0;
         while (tries < self.nodes.items.len + self.trays.items.len + 1) : (tries += 1) {
@@ -3202,112 +2344,8 @@ pub const GraphView = struct {
         return rect.y;
     }
 
-    /// Whether a tray is selected: added on its own and selected, or all its methods are.
-    fn trayIsSelected(self: *const GraphView, container: usize) bool {
-        for (self.pinned_trays.items) |pinned| {
-            if (pinned.container == container and pinned.is_selected) return true;
-        }
-        var any = false;
-        for (self.nodes.items) |node| {
-            if (!node.is_visible or node.container != container) continue;
-            if (!node.is_selected) return false;
-            any = true;
-        }
-        return any;
-    }
-
-    /// The "+N more" (or "fewer") row of a tray's fields block under the mouse, by struct.
-    fn fieldsToggleAt(self: *const GraphView, view: View, code_font: *const kit.Font, mouse: kit.Mouse) ?usize {
-        const index = self.index orelse return null;
-        const line_height = code_font.line_height_in_points;
-        for (self.trays.items) |tray| {
-            // Only a block with more fields than it shows at first has the row.
-            if (index.containers.items[tray.container].fields.items.len <= max_field_rows) continue;
-            const rows = self.fieldRowCount(tray.container);
-            const row_y = tray.y + tray_padding / 2 + line_height + fields_block_gap + fields_block_padding + @as(f32, @floatFromInt(rows - 1)) * line_height;
-            if (mouse.isOver(view.rect(tray.x + tray_padding, row_y, tray.width - 2 * tray_padding, line_height))) return tray.container;
-        }
-        return null;
-    }
-
-    /// Shows all of a struct's fields, or just the first few again. Its methods move down
-    /// (or up) with the block, and boxes the tray now covers move down out of its way.
-    fn toggleFields(self: *GraphView, code_font: *const kit.Font, container: usize) void {
-        const before = self.trayTopHeight(code_font, container);
-        if (self.opened_fields.contains(container)) {
-            _ = self.opened_fields.remove(container);
-        } else {
-            self.opened_fields.put(self.allocator, container, {}) catch return;
-        }
-        const moved_by = self.trayTopHeight(code_font, container) - before;
-        for (self.nodes.items, 0..) |*node, node_index| {
-            if (!node.is_visible or node.container != container) continue;
-            node.y += moved_by;
-            for (self.edges.items) |*edge| {
-                if (edge.from == node_index or edge.to == node_index) edge.waypoint_count = 0;
-            }
-        }
-        self.updateTrays(code_font);
-        const tray = for (self.trays.items) |tray| {
-            if (tray.container == container) break tray;
-        } else return;
-        const covered: kit.Rect = .{ .x = tray.x - column_gap / 2, .y = tray.y, .width = tray.width + column_gap, .height = tray.height + row_gap };
-        for (self.nodes.items, 0..) |*other, other_index| {
-            if (!other.is_visible or other.container == container) continue;
-            if (!overlaps(covered, .{ .x = other.x, .y = other.y, .width = other.width, .height = other.height })) continue;
-            other.y = covered.y + covered.height;
-            self.slideBelowBoxesInTheWay(other_index);
-        }
-    }
-
-    /// Whether any of a tray's methods (or its fields) use another struct.
-    fn trayUses(self: *const GraphView, tray_container: usize, container: usize) bool {
-        const index = self.index orelse return false;
-        const name = index.containers.items[container].name;
-        for (index.containers.items[tray_container].fields.items) |field| {
-            if (field.type_name) |type_name| if (std.mem.eql(u8, type_name, name)) return true;
-        }
-        for (self.nodes.items) |*node| {
-            if (node.is_visible and node.container == tray_container and self.usesStruct(node, container)) return true;
-        }
-        return false;
-    }
-
-    /// A box that's just come in, whose struct already has a tray: it goes in at the
-    /// bottom, and anything below the tray moves down to make room.
-    fn joinTray(self: *GraphView, node_index: usize, code_font: *const kit.Font) bool {
-        const node = &self.nodes.items[node_index];
-        const container = node.container orelse return false;
-        var left: ?f32 = null;
-        var bottom: f32 = 0;
-        for (self.nodes.items, 0..) |other, other_index| {
-            if (other_index == node_index or !other.is_visible or other.container != container) continue;
-            left = if (left) |x| @min(x, other.x) else other.x;
-            bottom = @max(bottom, other.y + other.height);
-        }
-        if (left) |x| {
-            node.x = x;
-            node.y = bottom + tray_gap;
-        } else {
-            // The first of its methods in a tray added on its own: it goes in that.
-            const pinned = for (self.pinned_trays.items) |pinned| {
-                if (pinned.container == container) break pinned;
-            } else return false;
-            node.x = pinned.x + tray_padding;
-            node.y = pinned.y + tray_padding + self.trayTopHeight(code_font, container);
-        }
-        const room: kit.Rect = .{ .x = node.x - tray_padding - column_gap / 2, .y = node.y, .width = node.width + 2 * tray_padding + column_gap, .height = node.height + tray_padding + row_gap };
-        for (self.nodes.items, 0..) |*other, other_index| {
-            if (other_index == node_index or !other.is_visible or other.container == container) continue;
-            if (!overlaps(room, .{ .x = other.x, .y = other.y, .width = other.width, .height = other.height })) continue;
-            other.y = room.y + room.height + tray_padding;
-            self.slideBelowBoxesInTheWay(other_index);
-        }
-        return true;
-    }
-
     /// Moves a box down until it's clear of every other box in the graph.
-    fn slideBelowBoxesInTheWay(self: *GraphView, node_index: usize) void {
+    pub fn slideBelowBoxesInTheWay(self: *GraphView, node_index: usize) void {
         const node = &self.nodes.items[node_index];
         var tries: usize = 0;
         while (tries < self.nodes.items.len) : (tries += 1) {
@@ -3322,156 +2360,7 @@ pub const GraphView = struct {
         }
     }
 
-    /// C-g (or ESC) while the ball's out: puts it back, bringing nothing in. Returns
-    /// whether there was one out.
-    pub fn cancelCallerRing(self: *GraphView) bool {
-        if (self.caller_ring == null) return false;
-        self.caller_ring.?.deinit(self.allocator);
-        self.caller_ring = null;
-        return true;
-    }
-
-    /// Each frame while the ball's out: resting it on a caller inside the ring for a
-    /// moment opens a preview of that caller's code beyond the ring, scrolled to the line
-    /// making the call; moving to another caller (or out past the ring) closes it.
-    fn updateRingPreview(self: *GraphView, ring: *CallerRing, view: View, code_font: *const kit.Font, seconds: f32) void {
-        const port_x, const port_y = self.leftPort(ring.node, code_font);
-        const aim = ring.aim(view.x(port_x), view.y(port_y));
-        const moved = @abs(ring.ball_x - ring.last_ball_x) + @abs(ring.ball_y - ring.last_ball_y) > rest_tolerance;
-        ring.last_ball_x = ring.ball_x;
-        ring.last_ball_y = ring.ball_y;
-        const resting_on: ?usize = if (aim.on_arc and !aim.outside and aim.distance > 2 * ring_ball_radius) aim.nearest else null;
-        if (ring.preview) |preview| if (resting_on != preview.caller) {
-            ring.preview = null;
-        };
-        if (moved or resting_on != ring.resting_on) {
-            ring.resting_on = resting_on;
-            ring.seconds_resting = 0;
-            return;
-        }
-        ring.seconds_resting += seconds;
-        if (ring.preview != null or ring.seconds_resting < popover_open_delay) return;
-        const caller = resting_on orelse return;
-        const index = self.index orelse return;
-        const target_function = self.nodes.items[ring.node].function_id orelse return;
-        const caller_function = ring.callers[caller];
-        const node_index = self.nodeForFunction(caller_function) catch return;
-        const node = &self.nodes.items[node_index];
-        // The line making the call (in the box's lines, which start a few lines early).
-        var call_line: ?usize = null;
-        for (index.callsOf(caller_function)) |call| {
-            if (std.mem.indexOfScalar(usize, call.targets, target_function) == null) continue;
-            call_line = call.line + 1 - node.function.first_line_number;
-            break;
-        }
-        // From just above the function, unless the call's further down than that shows.
-        var first = node.function.first_line -| resting_context_lines;
-        if (call_line) |line| if (line + 2 >= first + ring_preview_lines) {
-            first = line -| ring_preview_lines / 2;
-        };
-        first = @min(first, node.lineCount() -| ring_preview_lines);
-        ring.preview = .{ .caller = caller, .node = node_index, .call_line = call_line, .scroll = @as(f32, @floatFromInt(first)) * code_font.line_height_in_points };
-    }
-
-    /// Hovering a left port: how many callers it has, just left of it.
-    fn drawCallerCount(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, node_index: usize) void {
-        var buffer: [16]u8 = undefined;
-        const text = std.fmt.bufPrint(&buffer, "{d}", .{self.nodes.items[node_index].caller_count orelse 0}) catch return;
-        const x, const y = self.leftPort(node_index, code_font);
-        const radius = @max(2, port_radius * @min(1, view.zoom));
-        const right = view.x(x) - radius - 5;
-        renderer.drawText(code_font, text, @round(right - code_font.measureLineWidth(text)), @round(view.y(y) - code_font.line_height_in_points / 2), theme.graph_edge_lit);
-    }
-
-    /// The ring of callers around the port, over the graph (dimmed behind it): a dot per
-    /// caller (filling as it's caught), a line along the inside for each file's run of
-    /// them with the file's name outside, the ranges caught as brackets just outside the
-    /// ring (the one being swept growing smoothly after the ball), the name of the caller
-    /// pointed at inside, and the ball on its tether.
-    fn drawCallerRing(self: *const GraphView, renderer: *kit.Renderer, view: View, code_font: *const kit.Font, title_font: *const kit.Font, ring: *const CallerRing) void {
-        const index = self.index orelse return;
-        const port_x, const port_y = self.leftPort(ring.node, code_font);
-        const center_x = view.x(port_x);
-        const center_y = view.y(port_y);
-        const aim = ring.aim(center_x, center_y);
-        const is_aiming = aim.on_arc and aim.distance > 2 * ring_ball_radius;
-        const accent = theme.graph_selected_border;
-        renderer.drawRect(view.area, .{ .fill_color = theme.graph_ring_backdrop });
-
-        // A caller the ball rested on: its code, beyond the ring (under it, if there's no room).
-        if (ring.preview) |preview| {
-            const node = &self.nodes.items[preview.node];
-            const dot_x, const dot_y = pointOnRing(center_x, center_y, ring.radius, ring.angles[preview.caller]);
-            const area = view.area;
-            // As wide as its code, up to the room left of the ring (though never narrower
-            // than a popover; then it goes under the ring).
-            const room = dot_x - ring_preview_gap - (area.x + 8);
-            const width = @min(std.math.clamp(gutterWidth(node, code_font) + codeWidthOf(node, code_font) + 2 * side_padding, popover_min_width, popover_max_width), @max(popover_min_width, room));
-            const line_count: f32 = @floatFromInt(@min(node.lineCount(), ring_preview_lines));
-            const height = headerHeight(code_font) + 2 * header_padding + line_count * code_font.line_height_in_points;
-            const rect: kit.Rect = .{
-                .x = @round(@max(area.x + 8, dot_x - ring_preview_gap - width)),
-                .y = @round(std.math.clamp(dot_y - height / 2, area.y + 8, @max(area.y + 8, area.y + area.height - height - 8))),
-                .width = width,
-                .height = height,
-            };
-            _ = self.drawCodePanel(renderer, view, code_font, title_font, rect, preview.node, true, preview.scroll, 0, preview.call_line);
-        }
-        // Each file: a line along the inside of its callers, and its name outside.
-        const step = if (ring.angles.len > 1) ring.angles[1] - ring.angles[0] else 6;
-        const reach = @max(1, step * 0.3); // how far a line goes past its end dots
-        for (ring.files) |file| {
-            const is_aimed = is_aiming and aim.nearest >= file.first and aim.nearest <= file.last;
-            drawArc(renderer, center_x, center_y, ring.radius - 9, ring.angles[file.first] - reach, ring.angles[file.last] + reach, 2, if (is_aimed) theme.graph_edge_lit else theme.graph_port);
-            const label_x, const label_y = pointOnRing(center_x, center_y, ring.radius + 24, (ring.angles[file.first] + ring.angles[file.last]) / 2);
-            renderer.drawText(code_font, file.name, @round(label_x - code_font.measureLineWidth(file.name)), @round(label_y - code_font.line_height_in_points / 2), if (is_aimed) accent else theme.graph_edge_lit);
-        }
-        // What's caught: a bracket just outside the ring along each run, fainter once done.
-        var faint = accent;
-        faint[3] *= 0.55;
-        var position: usize = 0;
-        while (position < ring.callers.len) {
-            if (!ring.caught[position]) {
-                position += 1;
-                continue;
-            }
-            const first = position;
-            while (position < ring.callers.len and ring.caught[position]) position += 1;
-            drawArc(renderer, center_x, center_y, ring.radius + 10, ring.angles[first] - reach, ring.angles[position - 1] + reach, 3, faint);
-        }
-        // The sweep going on: from where the ball crossed out, to just behind it.
-        if (ring.sweep) |sweep| {
-            const from = ring.angles[sweep.from];
-            const to = ring.shown_sweep_end;
-            drawArc(renderer, center_x, center_y, ring.radius + 10, @min(from, to) - reach, @max(from, to) + reach, 3, accent);
-        }
-        // The callers: a dot each, growing and filling as it's caught, with a line to the
-        // ball from those being swept.
-        for (ring.angles, ring.shown_caught, 0..) |angle, shown, caller| {
-            const x, const y = pointOnRing(center_x, center_y, ring.radius, angle);
-            if (ring.isSweeping(caller)) {
-                var line_color = accent;
-                line_color[3] *= 0.5 * shown;
-                renderer.drawLine(ring.ball_x, ring.ball_y, x, y, 0.75, line_color);
-            }
-            drawDot(renderer, x, y, 3.5 + 1.5 * shown, mixColors(theme.graph_node_background, accent, shown), accent);
-        }
-        // The caller pointed at, by name, just inside the ring.
-        if (is_aiming) {
-            const function_id = ring.callers[aim.nearest];
-            var buffer: [256]u8 = undefined;
-            const name = index.functions.items[function_id].name;
-            const label = if (index.typeNameOf(function_id)) |type_name| std.fmt.bufPrint(&buffer, "{s}.{s}", .{ type_name, name }) catch name else name;
-            const x, const y = pointOnRing(center_x, center_y, ring.radius - 24, ring.angles[aim.nearest]);
-            const top = @round(y - code_font.line_height_in_points / 2);
-            // On a background, since it can run over the box.
-            renderer.drawRect(.{ .x = @round(x) - 4, .y = top - 1, .width = code_font.measureLineWidth(label) + 8, .height = code_font.line_height_in_points + 2 }, .{ .fill_color = theme.graph_node_background, .corner_radii = @splat(corner_radius) });
-            renderer.drawText(code_font, label, @round(x), top, accent);
-        }
-        // The tether, and the ball (filled while it's out past the ring, catching).
-        drawDashedLine(renderer, center_x, center_y, ring.ball_x, ring.ball_y, accent);
-        drawDot(renderer, ring.ball_x, ring.ball_y, ring_ball_radius, if (aim.outside) accent else theme.graph_node_background, accent);
-    }
+    // ---- Ports (where a call's arrow leaves its box) ----
 
     /// Whether this is the first of its caller's calls leaving from its port (so each port
     /// is drawn, and hit, once).
@@ -3582,7 +2471,7 @@ fn isOnChevron(view: View, code_font: *const kit.Font, node: *const Node, mouse:
 }
 
 /// The widest line of a box's code, in points (at zoom 1).
-fn codeWidthOf(node: *const Node, code_font: *const kit.Font) f32 {
+pub fn codeWidthOf(node: *const Node, code_font: *const kit.Font) f32 {
     var width: f32 = 0;
     for (node.lines.items) |line| width = @max(width, code_font.measureLineWidth(line));
     return width;
@@ -3612,7 +2501,7 @@ fn drawCodeLine(renderer: *kit.Renderer, font: *const kit.Font, kinds: ?[]const 
 
 /// Code in its syntax colours, cut short with "..." if it's wider than `room` (canvas
 /// points; `x` is on screen).
-fn drawFittedCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, x: f32, y: f32, zoom: f32, room: f32) void {
+pub fn drawFittedCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const u8, kinds: ?[]const syntax.TokenKind, x: f32, y: f32, zoom: f32, room: f32) void {
     if (room <= 0) return;
     var buffer: [256]u8 = undefined;
     const fitted = kit.fitText(&buffer, text, font, room, .end);
@@ -3625,7 +2514,7 @@ fn drawFittedCode(renderer: *kit.Renderer, font: *const kit.Font, text: []const 
 }
 
 /// Whether `name` appears as a whole word in `text`.
-fn mentionsWord(text: []const u8, name: []const u8) bool {
+pub fn mentionsWord(text: []const u8, name: []const u8) bool {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, text, from, name)) |at| : (from = at + 1) {
         const before_ok = at == 0 or !isWordCharacter(text[at - 1]);
@@ -3645,59 +2534,31 @@ fn indentationOf(line: []const u8) usize {
     return line.len - std.mem.trimStart(u8, line, " ").len;
 }
 
-/// A point `radius` from a centre, at `degrees` (0 is right, 90 up, 180 left), on screen.
-fn pointOnRing(center_x: f32, center_y: f32, radius: f32, degrees: f32) struct { f32, f32 } {
-    const radians = std.math.degreesToRadians(degrees);
-    return .{ center_x + radius * @cos(radians), center_y - radius * @sin(radians) };
+/// An empty graph's hint, in the middle of the view: how to add something, with the key
+/// `add` is really bound to in the graph's keymap (so it stays right if the key changes).
+fn drawEmptyState(renderer: *kit.Renderer, font: *const kit.Font, area: kit.Rect) void {
+    var key_buffer: [32]u8 = undefined;
+    var key_writer: std.Io.Writer = .fixed(&key_buffer);
+    const add_keys = command.findBinding(&.{&keymap}, &commands.add);
+    if (add_keys) |sequence| keys.formatSequence(&key_writer, sequence) catch {};
+    var text_buffer: [96]u8 = undefined;
+    const text = if (add_keys != null)
+        std.fmt.bufPrint(&text_buffer, "No boxes in the graph. Press {s} to add a function or type.", .{key_writer.buffered()}) catch return
+    else
+        "No boxes in the graph. Add a function or type with M-x graph-add.";
+    const width = font.measureLineWidth(text);
+    const x = @round(area.x + (area.width - width) / 2);
+    const y = @round(area.y + (area.height - font.line_height_in_points) / 2);
+    renderer.drawText(font, text, x, y, theme.text);
 }
 
-/// Part of a circle, from one angle to another, drawn as short straight pieces.
-fn drawArc(renderer: *kit.Renderer, center_x: f32, center_y: f32, radius: f32, from_degrees: f32, to_degrees: f32, thickness: f32, color: kit.Color) void {
-    const pieces: usize = @intFromFloat(@max(2, @ceil(@abs(to_degrees - from_degrees) / 2)));
-    var previous = pointOnRing(center_x, center_y, radius, from_degrees);
-    for (1..pieces + 1) |piece| {
-        const angle = from_degrees + (to_degrees - from_degrees) * @as(f32, @floatFromInt(piece)) / @as(f32, @floatFromInt(pieces));
-        const point = pointOnRing(center_x, center_y, radius, angle);
-        renderer.drawLine(previous[0], previous[1], point[0], point[1], thickness, color);
-        previous = point;
-    }
-}
-
-/// A line of short dashes, on screen.
-fn drawDashedLine(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: kit.Color) void {
-    const dash = 3;
-    const length = @sqrt((end_x - start_x) * (end_x - start_x) + (end_y - start_y) * (end_y - start_y));
-    if (length < 1) return;
-    var along: f32 = 0;
-    while (along < length) : (along += 2 * dash) {
-        const from = along / length;
-        const to = @min(along + dash, length) / length;
-        renderer.drawLine(start_x + (end_x - start_x) * from, start_y + (end_y - start_y) * from, start_x + (end_x - start_x) * to, start_y + (end_y - start_y) * to, 1, color);
-    }
-}
-
-/// Part way from one colour to another (0: all `from`, 1: all `to`).
-fn mixColors(from: kit.Color, to: kit.Color, amount: f32) kit.Color {
-    var mixed: kit.Color = undefined;
-    for (&mixed, from, to) |*channel, start, end| channel.* = start + (end - start) * amount;
-    return mixed;
-}
-
-/// A round dot with a border, centred at (x, y) on screen.
-fn drawDot(renderer: *kit.Renderer, x: f32, y: f32, radius: f32, fill_color: kit.Color, border_color: kit.Color) void {
-    renderer.drawRect(.{ .x = x - radius, .y = y - radius, .width = 2 * radius, .height = 2 * radius }, .{
-        .fill_color = fill_color,
-        .corner_radii = @splat(radius),
-        .border_width = 1.5,
-        .border_color = border_color,
-    });
-}
-
-fn overlaps(a: kit.Rect, b: kit.Rect) bool {
+/// Whether two rects share any area (touching edges don't count).
+pub fn overlaps(a: kit.Rect, b: kit.Rect) bool {
     return a.x < b.x + b.width and b.x < a.x + a.width and a.y < b.y + b.height and b.y < a.y + a.height;
 }
 
-fn intersect(a: kit.Rect, b: kit.Rect) kit.Rect {
+/// The part two rects share (zero wide or tall if they don't overlap).
+pub fn intersect(a: kit.Rect, b: kit.Rect) kit.Rect {
     const left = @max(a.x, b.x);
     const top = @max(a.y, b.y);
     const right = @min(a.x + a.width, b.x + b.width);
@@ -3727,67 +2588,33 @@ fn drawArrow(renderer: *kit.Renderer, view: View, start_x: f32, start_y: f32, to
     renderer.drawLine(tip_x - arrow_length, tip_y, tip_x, tip_y, edge_thickness, color);
 }
 
-/// An S-curve from one point to another (in screen points), leaving and arriving level: a
-/// cubic Bézier, drawn as short straight pieces. Going backwards (right to left), it loops
-/// out further, so it still leaves and arrives the right way.
+/// An arrow's S-curve from one point to another (in screen points): see
+/// `draw_helpers.drawCurveOfThickness`.
 fn drawCurve(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, color: kit.Color) void {
     drawCurveOfThickness(renderer, start_x, start_y, end_x, end_y, edge_thickness, color);
 }
 
-/// `drawCurve`, as thick as asked (the lines from a file to a graph beside it).
-pub fn drawCurveOfThickness(renderer: *kit.Renderer, start_x: f32, start_y: f32, end_x: f32, end_y: f32, thickness: f32, color: kit.Color) void {
-    const zone = kit.profiler.zone(@src());
-    defer zone.end();
-    if (start_y == end_y and end_x >= start_x) return renderer.drawLine(start_x, start_y, end_x, end_y, thickness, color);
-    const pull = @max(@abs(end_x - start_x) / 2, 20);
-    const start = [2]f32{ start_x, start_y };
-    const end = [2]f32{ end_x, end_y };
-    const control_1 = [2]f32{ start_x + pull, start_y };
-    const control_2 = [2]f32{ end_x - pull, end_y };
-    // Enough pieces that none is longer than a few points, however long or sharply bent
-    // the curve is (its control polygon's length is at least the curve's).
-    const polygon_length = pointDistance(start, control_1) + pointDistance(control_1, control_2) + pointDistance(control_2, end);
-    const segments: usize = @intFromFloat(std.math.clamp(@ceil(polygon_length / curve_piece_length), min_curve_segments, max_curve_segments));
-    var previous = start;
-    for (1..segments + 1) |segment| {
-        const t = @as(f32, @floatFromInt(segment)) / @as(f32, @floatFromInt(segments));
-        const point = cubicBezier(start, control_1, control_2, end, t);
-        renderer.drawLine(previous[0], previous[1], point[0], point[1], thickness, color);
-        previous = point;
-    }
-}
-
-fn pointDistance(a: [2]f32, b: [2]f32) f32 {
-    return @sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]));
-}
-
-/// Where the links into `index` from the column before leave from, on average (null if
-/// none do).
-fn averageLinkedY(links: []const Link, slots: []const Slot, index: usize) ?f32 {
-    var total: f32 = 0;
-    var count: f32 = 0;
-    for (links) |link| {
-        if (link.to != index or slots[link.from].column >= slots[index].column) continue;
-        total += slots[link.from].y + link.offset;
-        count += 1;
-    }
-    return if (count > 0) total / count else null;
-}
-
-fn cubicBezier(p0: [2]f32, p1: [2]f32, p2: [2]f32, p3: [2]f32, t: f32) [2]f32 {
-    const u = 1 - t;
-    const a = u * u * u;
-    const b = 3 * u * u * t;
-    const c = 3 * u * t * t;
-    const d = t * t * t;
-    return .{
-        a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
-        a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
-    };
-}
-
+/// The commands for a graph buffer (bound in `keymap` below, and in M-x).
 pub const commands = struct {
     pub const fit_selected = Command{ .name = "graph-fit-selected", .description = "Grow the selected boxes to show their whole functions, or put them back", .run = fitSelected };
+    pub const undo = Command{ .name = "graph-undo", .description = "Undo the last change to the graph (again to keep going)", .run = undo_ };
+    pub const redo = Command{ .name = "graph-redo", .description = "Redo the last change undone in the graph", .run = redo_ };
+    pub const select_all = Command{ .name = "graph-select-all", .description = "Select every box in the graph", .run = selectAll_ };
+
+    fn undo_(context: *Context) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        if (!graph.history.undo(graph)) context.editor.showMessage("Nothing to undo", .{});
+    }
+
+    fn redo_(context: *Context) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        if (!graph.history.redo(graph)) context.editor.showMessage("Nothing to redo", .{});
+    }
+
+    fn selectAll_(context: *Context) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        graph.selectAll();
+    }
 
     fn fitSelected(context: *Context) !void {
         const editor = context.editor;
@@ -3827,19 +2654,73 @@ pub const commands = struct {
     }
 
     pub const add = Command{ .name = "graph-add", .description = "Add a function or type to the graph, picked by name", .run = add_ };
+    pub const zoom_to_fit = Command{ .name = "graph-zoom-to-fit", .description = "Zoom to fit every box in view", .run = zoomToFitAll };
+    pub const zoom_to_selection = Command{ .name = "graph-zoom-to-selection", .description = "Zoom to fit the selected boxes in view", .run = zoomToSelection };
+    pub const nudge_left = Command{ .name = "graph-nudge-left", .description = "Move the selected boxes left a step", .run = nudgeLeft };
+    pub const nudge_right = Command{ .name = "graph-nudge-right", .description = "Move the selected boxes right a step", .run = nudgeRight };
+    pub const nudge_up = Command{ .name = "graph-nudge-up", .description = "Move the selected boxes up a step", .run = nudgeUp };
+    pub const nudge_down = Command{ .name = "graph-nudge-down", .description = "Move the selected boxes down a step", .run = nudgeDown };
+    pub const nudge_left_far = Command{ .name = "graph-nudge-left-far", .description = "Move the selected boxes left a big step", .run = nudgeLeftFar };
+    pub const nudge_right_far = Command{ .name = "graph-nudge-right-far", .description = "Move the selected boxes right a big step", .run = nudgeRightFar };
+    pub const nudge_up_far = Command{ .name = "graph-nudge-up-far", .description = "Move the selected boxes up a big step", .run = nudgeUpFar };
+    pub const nudge_down_far = Command{ .name = "graph-nudge-down-far", .description = "Move the selected boxes down a big step", .run = nudgeDownFar };
+
+    fn zoomToFitAll(context: *Context) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        _ = graph.zoomToFit(false);
+    }
+
+    fn zoomToSelection(context: *Context) !void {
+        const graph = context.editor.focusedGraph() orelse return;
+        if (!graph.zoomToFit(true)) context.editor.showMessage("Nothing selected", .{});
+    }
+
+    /// How far an arrow key moves the selection (with Shift, the bigger step), in canvas points.
+    const nudge_step = 8;
+    const nudge_far_step = 64;
+
+    fn nudge(context: *Context, dx: f32, dy: f32) void {
+        const graph = context.editor.focusedGraph() orelse return;
+        graph.nudgeSelection(dx, dy);
+    }
+    fn nudgeLeft(context: *Context) !void {
+        nudge(context, -nudge_step, 0);
+    }
+    fn nudgeRight(context: *Context) !void {
+        nudge(context, nudge_step, 0);
+    }
+    fn nudgeUp(context: *Context) !void {
+        nudge(context, 0, -nudge_step);
+    }
+    fn nudgeDown(context: *Context) !void {
+        nudge(context, 0, nudge_step);
+    }
+    fn nudgeLeftFar(context: *Context) !void {
+        nudge(context, -nudge_far_step, 0);
+    }
+    fn nudgeRightFar(context: *Context) !void {
+        nudge(context, nudge_far_step, 0);
+    }
+    fn nudgeUpFar(context: *Context) !void {
+        nudge(context, 0, -nudge_far_step);
+    }
+    fn nudgeDownFar(context: *Context) !void {
+        nudge(context, 0, nudge_far_step);
+    }
+
     pub const add_file = Command{ .name = "graph-add-file", .description = "Add every function in a file to the graph, picked by name", .run = addFile_ };
 
     fn addFile_(context: *Context) !void {
         const editor = context.editor;
         const graph = editor.focusedGraph() orelse return;
-        const index = graph.index orelse return editor.showMessage("This graph isn't of a Zig project", .{});
+        const index = graph.index orelse return editor.showMessage("This graph isn't of a project", .{});
         try editor.openMinibuffer(.{ .symbol_list = try symbol_list.SymbolList.initFiles(editor.allocator, index) });
     }
 
     fn add_(context: *Context) !void {
         const editor = context.editor;
         const graph = editor.focusedGraph() orelse return;
-        const index = graph.index orelse return editor.showMessage("This graph isn't of a Zig project", .{});
+        const index = graph.index orelse return editor.showMessage("This graph isn't of a project", .{});
         try editor.openMinibuffer(.{ .symbol_list = try symbol_list.SymbolList.init(editor.allocator, index, .add_to_graph) });
     }
 
@@ -3868,6 +2749,16 @@ pub const keymap = [_]command.Binding{
     bind("a", &commands.arrange),
     bind("+", &commands.add),
     bind("o", &commands.add_file),
+    bind("!", &commands.zoom_to_fit), // Shift+1
+    bind("@", &commands.zoom_to_selection), // Shift+2
+    bind("<left>", &commands.nudge_left),
+    bind("<right>", &commands.nudge_right),
+    bind("<up>", &commands.nudge_up),
+    bind("<down>", &commands.nudge_down),
+    bind("S-<left>", &commands.nudge_left_far),
+    bind("S-<right>", &commands.nudge_right_far),
+    bind("S-<up>", &commands.nudge_up_far),
+    bind("S-<down>", &commands.nudge_down_far),
     bind("e", &commands.fit_selected),
     bind("g", &commands.layout_grid),
     bind("h", &commands.layout_hierarchy),
@@ -3876,206 +2767,26 @@ pub const keymap = [_]command.Binding{
     bind("<delete>", &commands.remove_selected),
     bind("q", &commands.back),
     bind("RET", &commands.open_function),
+    bind("C-/", &commands.undo),
+    bind("C-x u", &commands.undo),
+    bind("C-?", &commands.redo),
+    bind("C-x h", &commands.select_all),
 };
 
-pub const fit_boxes: @import("settings.zig").Setting(bool) = .{
+pub const fit_boxes: @import("variables.zig").Variable(bool) = .{
     .name = "graph-fit-boxes",
     .description = "Boxes in the graph grow to show their whole function (unless sized by hand)",
     .default = false,
 };
 
-pub const open_boxes: @import("settings.zig").Setting(bool) = .{
+pub const open_boxes: @import("variables.zig").Variable(bool) = .{
     .name = "graph-open-boxes",
     .description = "Boxes come into the graph open, showing their code (TAB opens or closes them after)",
     .default = false,
 };
 
-/// The Zig project `start` is in: the nearest directory at or above it with a build.zig.
-pub fn findProjectRoot(start: []const u8) ?[]const u8 {
-    var candidate = start;
-    while (true) {
-        var path_buffer: [1024]u8 = undefined;
-        const marker = std.fmt.bufPrint(&path_buffer, "{s}/build.zig", .{candidate}) catch return null;
-        if (directory.exists(marker)) return candidate;
-        const slash = std.mem.lastIndexOfScalar(u8, candidate, '/') orelse return null;
-        if (slash == 0) return null;
-        candidate = candidate[0..slash];
-    }
-}
-
 /// How many lines either side of a function its box shows (greyed out) from its file.
 const context_lines = 3;
-
-// ---- Sample data ----
-// Made up, but shaped like the editor's own code: a typed character on its way from the
-// key press down to the gap buffer.
-
-const sample_functions = [_]Function{
-    .{ .type_name = "Editor", .name = "handleInput", .file = "editor.zig", .first_line_number = 598, .first_line = 2, .last_line = 12, .source =
-    \\    }
-    \\
-    \\    pub fn handleInput(self: *Editor, events: []const kit.InputEvent) void {
-    \\        for (events) |event| switch (event) {
-    \\            .typed_character => |character| {
-    \\                self.runCommand(&text_view.commands.self_insert, character);
-    \\            },
-    \\            .key_press => |key| {
-    \\                const binding = self.lookUpKey(key) orelse continue;
-    \\                self.runCommand(binding.command, null);
-    \\            },
-    \\        };
-    \\    }
-    \\
-    \\    /// Runs one command, then tidies up after it.
-    },
-    .{ .type_name = "Editor", .name = "lookUpKey", .file = "editor.zig", .first_line_number = 640, .first_line = 1, .last_line = 7, .source =
-    \\
-    \\    fn lookUpKey(self: *Editor, key: kit.Key) ?command.Binding {
-    \\        const focus = self.focus();
-    \\        for (focus.keymap) |binding| {
-    \\            if (binding.matches(key)) return binding;
-    \\        }
-    \\        return null;
-    \\    }
-    \\
-    },
-    .{ .type_name = "Editor", .name = "runCommand", .file = "editor.zig", .first_line_number = 613, .first_line = 2, .last_line = 10, .source =
-    \\    /// Runs one command, then tidies up after it.
-    \\    /// Every key press and click that does something ends up here.
-    \\    pub fn runCommand(self: *Editor, to_run: *const Command, character: ?u8) void {
-    \\        var context: Context = .{ .editor = self, .character = character };
-    \\        to_run.run(&context) catch |err| self.showError(err);
-    \\        if (self.focusedTextView()) |view| {
-    \\            const kind = undoKindOf(to_run);
-    \\            view.file.buffer.undo_log.finishCommand(kind);
-    \\        }
-    \\        self.last_command = to_run;
-    \\    }
-    \\
-    \\    fn undoKindOf(to_run: *const Command) UndoKind {
-    \\        return if (to_run == &self_insert) .typing else .other;
-    },
-    .{ .type_name = "TextView", .name = "insertAtCursor", .file = "text_view.zig", .first_line_number = 134, .first_line = 3, .last_line = 6, .source =
-    \\    }
-    \\
-    \\    /// Types `text` at the cursor, leaving the cursor after it.
-    \\    pub fn insertAtCursor(self: *TextView, text: []const u8) !void {
-    \\        try self.file.buffer.replace(self.cursor(), self.cursor(), text);
-    \\        self.setCursor(self.cursor() + text.len);
-    \\    }
-    \\
-    \\    /// Replaces all the text, leaving the cursor at the end.
-    },
-    .{ .type_name = "UndoLog", .name = "finishCommand", .file = "undo.zig", .first_line_number = 88, .first_line = 2, .last_line = 8, .source =
-    \\
-    \\    /// Groups a command's edits, so one undo takes them all back.
-    \\    pub fn finishCommand(self: *UndoLog, kind: UndoKind) void {
-    \\        if (kind == .typing and self.last_kind == .typing and self.run_length < 20) {
-    \\            self.mergeWithPrevious();
-    \\            self.run_length += 1;
-    \\        } else self.run_length = 0;
-    \\        self.last_kind = kind;
-    \\    }
-    \\
-    },
-    .{ .type_name = "TextView", .name = "setCursor", .file = "text_view.zig", .first_line_number = 128, .first_line = 1, .last_line = 4, .source =
-    \\
-    \\    pub fn setCursor(self: *TextView, position: usize) void {
-    \\        self.file.buffer.setMarker(self.cursor_marker, position);
-    \\        self.cursor_moved = true;
-    \\    }
-    \\
-    },
-    .{ .type_name = "Buffer", .name = "replace", .file = "buffer.zig", .first_line_number = 160, .first_line = 2, .last_line = 12, .source =
-    \\    // ---- Editing ----
-    \\
-    \\    pub fn replace(self: *Buffer, start: usize, end: usize, new_text: []const u8) !void {
-    \\        const old_text = try self.read(start, end);
-    \\        try self.undo_log.record(start, old_text, new_text);
-    \\        try self.text.replace(self.allocator, start, end, new_text);
-    \\        for (self.marker_positions.items) |*position| {
-    \\            position.* = adjustForEdit(position.*, start, end, new_text.len);
-    \\        }
-    \\        try self.updateLineStarts(start, end, new_text);
-    \\        self.is_modified = true;
-    \\        self.edit_count += 1;
-    \\    }
-    \\
-    \\    pub fn setMarker(self: *Buffer, marker: Marker, position: usize) void {
-    },
-    .{ .type_name = "Buffer", .name = "setMarker", .file = "buffer.zig", .first_line_number = 174, .first_line = 0, .last_line = 2, .source =
-    \\    pub fn setMarker(self: *Buffer, marker: Marker, position: usize) void {
-    \\        self.marker_positions.items[@intFromEnum(marker)] = @min(position, self.length());
-    \\    }
-    \\
-    },
-    .{ .type_name = null, .name = "adjustForEdit", .file = "buffer.zig", .first_line_number = 301, .first_line = 1, .last_line = 7, .source =
-    \\/// Where a position ends up after [start, end) is replaced by `new_length` bytes.
-    \\fn adjustForEdit(position: usize, start: usize, end: usize, new_length: usize) usize {
-    \\    if (position <= start) return position;
-    \\    // Inside the replaced text: to the end of the new text.
-    \\    if (position < end) return start + new_length;
-    \\    // After it: moved by the change in length.
-    \\    return position - (end - start) + new_length;
-    \\}
-    \\
-    },
-    .{ .type_name = "GapBuffer", .name = "replace", .file = "gap_buffer.zig", .first_line_number = 52, .first_line = 1, .last_line = 7, .source =
-    \\
-    \\    pub fn replace(self: *GapBuffer, allocator: Allocator, start: usize, end: usize, text: []const u8) !void {
-    \\        self.moveGapTo(end);
-    \\        self.gap_start = start; // the replaced text joins the gap
-    \\        try self.ensureGap(allocator, text.len);
-    \\        @memcpy(self.bytes[self.gap_start..][0..text.len], text);
-    \\        self.gap_start += text.len;
-    \\    }
-    \\
-    },
-    .{ .type_name = "GapBuffer", .name = "moveGapTo", .file = "gap_buffer.zig", .first_line_number = 70, .first_line = 2, .last_line = 13, .source =
-    \\
-    \\    /// Moves the gap so it starts at `position`, sliding the text between across it.
-    \\    fn moveGapTo(self: *GapBuffer, position: usize) void {
-    \\        const gap_length = self.gap_end - self.gap_start;
-    \\        if (position < self.gap_start) {
-    \\            const moving = self.gap_start - position;
-    \\            std.mem.copyBackwards(u8, self.bytes[self.gap_end - moving ..][0..moving], self.bytes[position..][0..moving]);
-    \\        } else {
-    \\            const moving = position - self.gap_start;
-    \\            std.mem.copyForwards(u8, self.bytes[self.gap_start..][0..moving], self.bytes[self.gap_end..][0..moving]);
-    \\        }
-    \\        self.gap_start = position;
-    \\        self.gap_end = position + gap_length;
-    \\    }
-    },
-    .{ .type_name = "GapBuffer", .name = "ensureGap", .file = "gap_buffer.zig", .first_line_number = 85, .first_line = 2, .last_line = 8, .source =
-    \\
-    \\    /// Grows the buffer if the gap is shorter than `length`.
-    \\    fn ensureGap(self: *GapBuffer, allocator: Allocator, length: usize) !void {
-    \\        if (self.gap_end - self.gap_start >= length) return;
-    \\        const new_capacity = @max(self.bytes.len * 2, self.bytes.len + length);
-    \\        const after_gap = self.bytes.len - self.gap_end;
-    \\        self.bytes = try allocator.realloc(self.bytes, new_capacity);
-    \\        self.gap_end = new_capacity - after_gap;
-    \\    }
-    \\
-    },
-};
-
-/// Which sample function calls which, and the text of the call (to find its line).
-const sample_calls = [_]Edge{
-    .{ .from = 0, .to = 2, .call = "self.runCommand(&text_view" },
-    .{ .from = 0, .to = 1, .call = "self.lookUpKey(key)" },
-    .{ .from = 0, .to = 2, .call = "self.runCommand(binding" },
-    .{ .from = 2, .to = 3, .call = "to_run.run(" },
-    .{ .from = 2, .to = 4, .call = "finishCommand(kind)" },
-    .{ .from = 3, .to = 6, .call = "buffer.replace(" },
-    .{ .from = 3, .to = 5, .call = "self.setCursor(" },
-    .{ .from = 5, .to = 7, .call = "setMarker(" },
-    .{ .from = 6, .to = 9, .call = "self.text.replace(" },
-    .{ .from = 6, .to = 8, .call = "adjustForEdit(" },
-    .{ .from = 9, .to = 10, .call = "self.moveGapTo(" },
-    .{ .from = 9, .to = 11, .call = "self.ensureGap(" },
-};
 
 test "every GraphView and Node field is saved in a session, or deliberately left out" {
     session.expectEveryFieldDecided(GraphView, &.{ "nodes", "edges", "directory_path", "pan_x", "pan_y", "zoom", "index" }, &.{
@@ -4113,6 +2824,9 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "is_linked",
         "pending_link_placements",
         "open_request",
+        // Worked out again from the boxes; the history isn't kept between runs.
+        "room_signature",
+        "history",
     });
     session.expectEveryFieldDecided(Node, &.{ "function_id", "is_open", "is_visible", "is_root", "custom_width", "custom_line_count", "x", "y", "code_scroll", "code_scroll_x" }, &.{
         // From the function, in the index.
@@ -4133,5 +2847,11 @@ test "every GraphView and Node field is saved in a session, or deliberately left
         "drag_start_x",
         "drag_start_y",
         "layout_target",
+        // Its home is saved as its place (x and y); the push is worked out again.
+        "home_x",
+        "home_y",
+        "has_home",
+        "push_x",
+        "push_y",
     });
 }

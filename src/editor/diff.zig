@@ -4,6 +4,7 @@
 
 const std = @import("std");
 
+/// What a `Block` of lines is: the same on both sides, or deleted, inserted or changed.
 pub const BlockKind = enum {
     /// The same lines on both sides.
     equal,
@@ -84,6 +85,8 @@ pub fn diffLines(allocator: std.mem.Allocator, left: []const []const u8, right: 
     return blocks.toOwnedSlice(allocator);
 }
 
+/// One step of the edit script `shortestEditScript` returns: keep a line that matches on
+/// both sides, delete a left line, or insert a right line. Grouped into `Block`s above.
 const Operation = enum { keep, delete, insert };
 
 /// The Myers algorithm: the fewest deletions and insertions that turn `left` into `right`.

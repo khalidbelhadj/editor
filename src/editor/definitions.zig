@@ -86,6 +86,8 @@ pub const Definition = struct {
     import: ?Import = null,
 };
 
+/// A Zig `@import` a definition is set from: which file, and what's picked out of it.
+/// Followed by M-. to land on what the import names.
 pub const Import = struct {
     /// As written: "editor/editor.zig", or "std".
     path: []const u8,
@@ -104,6 +106,8 @@ pub const Location = struct {
     kind: Kind,
 };
 
+/// What `find` came back with for one M-.: one place, several to choose from, or why
+/// there's none. The editor shows a message, jumps, or opens a `DefinitionList`.
 pub const Answer = union(enum) {
     /// The cursor isn't on a name.
     no_name,
@@ -121,6 +125,9 @@ pub const OpenFile = struct {
     text: []const u8,
 };
 
+/// Everything `find` needs for one M-.: the file the cursor's in (its language, grammar
+/// and text), where the cursor is, the project to search, and the open files with
+/// unsaved changes. The editor fills one in each time; `find` only reads it.
 pub const Request = struct {
     grammar: *const grammars.Grammar,
     language: syntax.Language,
@@ -145,6 +152,8 @@ pub fn find(memory: std.mem.Allocator, request: Request) !Answer {
     return finder.find();
 }
 
+/// What `a` in `a.b` says about where b is, used to narrow the candidates: a file, a
+/// container, both, or neither (empty means no narrowing).
 const Hint = struct {
     /// Only this file's definitions (absolute path).
     file: ?[]const u8 = null,
@@ -152,17 +161,24 @@ const Hint = struct {
     container: ?[]const u8 = null,
 };
 
+/// A definition with the right name somewhere in the project, and the file it's in: one
+/// of the possible answers while looking, before they're narrowed down.
 const Candidate = struct {
     file: *const File,
     definition: Definition,
 };
 
+/// A file read and parsed during one lookup: its path, its text (the editor's if it has
+/// unsaved changes), and every definition in it. Each is read once, and kept by `Finder`.
 const File = struct {
     path: []const u8,
     text: []const u8,
     definitions: []const Definition,
 };
 
+/// The work of one M-. lookup: made by `find`, used once, and dropped when it returns.
+/// It holds the request, a parser, and the files it has read so far (each parsed once,
+/// however many names it looks up in them), all allocated in the caller's arena.
 const Finder = struct {
     memory: std.mem.Allocator,
     request: Request,
@@ -969,7 +985,7 @@ fn expectDefinition(found: []const Definition, name: []const u8, kind: Kind) !vo
     return error.TestExpectedDefinition;
 }
 
-test "definitions in Markdown, JSON, JavaScript and TypeScript (with their grammars installed)" {
+test "definitions in Markdown, JSON, JavaScript, TypeScript and Java (with their grammars installed)" {
     const home = std.mem.span(c.getenv("HOME") orelse return error.SkipZigTest);
     var registry = try grammars.Registry.init(testing.allocator, home);
     defer registry.deinit();
@@ -1021,5 +1037,49 @@ test "definitions in Markdown, JSON, JavaScript and TypeScript (with their gramm
             try expectDefinition(found, "shape", .parameter);
             try expectDefinition(found, "by", .parameter);
         }
+    }
+    const java =
+        \\package org.example;
+        \\import java.util.List;
+        \\public class Element extends Node implements Iterable<Node> {
+        \\    private static final int MAX = 4;
+        \\    private String tag, text;
+        \\    public Element(String tag) { this.tag = tag; }
+        \\    public String text(int depth, String... parts) {
+        \\        StringBuilder builder = new StringBuilder();
+        \\        for (Node child : children) builder.append(child);
+        \\        children.forEach(node -> node.remove());
+        \\        try (Reader reader = open()) {} catch (IOException error) {}
+        \\        return builder.toString();
+        \\    }
+        \\    interface Visitor { int LIMIT = 10; void visit(Node node); }
+        \\    enum Kind { BLOCK, INLINE }
+        \\    record Range(int start, int end) {}
+        \\}
+        \\
+    ;
+    if (try definitionsIn(memory, &registry, .java, java)) |found| {
+        try expectDefinition(found, "List", .import);
+        try expectDefinition(found, "Element", .type);
+        try expectDefinition(found, "Visitor", .type);
+        try expectDefinition(found, "Kind", .type);
+        try expectDefinition(found, "Range", .type);
+        try expectDefinition(found, "MAX", .field);
+        try expectDefinition(found, "text", .field);
+        try expectDefinition(found, "text", .function);
+        try expectDefinition(found, "Element", .function);
+        try expectDefinition(found, "visit", .function);
+        try expectDefinition(found, "LIMIT", .constant);
+        try expectDefinition(found, "BLOCK", .constant);
+        try expectDefinition(found, "depth", .parameter);
+        try expectDefinition(found, "parts", .parameter);
+        try expectDefinition(found, "node", .parameter);
+        try expectDefinition(found, "builder", .variable);
+        try expectDefinition(found, "child", .variable);
+        try expectDefinition(found, "reader", .variable);
+        try expectDefinition(found, "error", .variable);
+        for (found) |definition| if (std.mem.eql(u8, definition.name, "visit")) {
+            try testing.expectEqualStrings("Visitor", definition.container.?);
+        };
     }
 }

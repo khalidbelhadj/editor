@@ -17,8 +17,16 @@ const Buffer = @import("buffer.zig").Buffer;
 pub const max_base_bytes = 8 * 1024 * 1024;
 pub const max_lines = 50_000;
 
+/// The mark a line gets: added (green) or changed (blue). Removals aren't a line's mark:
+/// they sit between two lines (see `isDeletedAbove`).
 pub const Mark = enum { added, changed };
 
+/// One open file's git changes, for the marks in its gutter. There's one per `FileBuffer`
+/// (its `git_gutter` field), shared by every pane showing that file.
+///
+/// It holds the file's staged copy (fetched by the editor, see the header) split into
+/// lines, and the diff blocks from that copy to the text as it is now, worked out again
+/// after each edit. Shown only while the git-gutter variable is on.
 pub const GitGutter = struct {
     state: State = .unknown,
     /// The staged copy (owned), and its lines (pointing into it).
@@ -28,6 +36,7 @@ pub const GitGutter = struct {
     blocks: []diff.Block = &.{},
     edit_count: u64 = std.math.maxInt(u64),
 
+    /// Whether the staged copy has been fetched, and whether there is one.
     pub const State = enum {
         /// Not fetched yet (or asked for again): the editor fetches it before the next draw.
         unknown,

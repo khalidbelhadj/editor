@@ -9,6 +9,10 @@ const fuzzy = @import("fuzzy.zig");
 const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
 
+/// The minibuffer's list for C-x p f, as a minibuffer source: every file under one
+/// directory (the project's, or one picked first), read once when it opens, with names
+/// relative to that directory. Made fresh each time; it belongs to the minibuffer, which
+/// frees it when it closes.
 pub const FileList = struct {
     allocator: std.mem.Allocator,
     /// The directory searched. Entry names are relative to it.

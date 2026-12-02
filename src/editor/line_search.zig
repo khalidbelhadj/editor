@@ -15,6 +15,13 @@ const Pattern = pattern_module.Pattern;
 const Match = pattern_module.Match;
 const syntax = @import("syntax.zig");
 
+/// One search through the open file's lines, open in the minibuffer (C-s, or M-s . for
+/// the word under the cursor): one of the minibuffer's sources
+/// (`Minibuffer.Source.line_search`), made fresh each time and gone when it closes.
+///
+/// It holds its own copy of the file's text split into lines (with their colours), the
+/// compiled regex for what's typed, and where the cursor and scroll were when it began,
+/// so C-g can put the file back. The editor shows the selected match in the file as you go.
 pub const LineSearch = struct {
     allocator: std.mem.Allocator,
     /// A copy of the file's text when the search started (the file can't change while

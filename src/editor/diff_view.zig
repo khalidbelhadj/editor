@@ -28,14 +28,15 @@ const text_view_module = @import("text_view.zig");
 const TextView = text_view_module.TextView;
 const FileBuffer = @import("file_buffer.zig").FileBuffer;
 const grammars = @import("grammars.zig");
-const settings_module = @import("settings.zig");
-const Settings = settings_module.Settings;
+const variables_module = @import("variables.zig");
+const Variables = variables_module.Variables;
 const CursorLook = @import("editor.zig").CursorLook;
 const command = @import("command.zig");
 const Command = command.Command;
 const Context = command.Context;
 const bind = command.bind;
 
+/// Which of the diff's two sides: the old version (left) or the new one (right).
 pub const Side = enum { left, right };
 
 /// The width of the gutter between the two sides, where the ribbons are drawn.
@@ -108,6 +109,15 @@ pub const Version = struct {
     editable: bool = false,
 };
 
+/// One side-by-side diff open as a buffer: a buffer in the buffer list (C-x b) comparing
+/// two versions of a file. It's opened with RET on a file in the git status or in a
+/// commit, or from the command line with --diff. Each diff opened makes another
+/// `DiffView`; opening the same two versions of the same file again replaces the old one.
+///
+/// It holds the two sides (each its own file buffer and text view, see `DiffSide`), the
+/// blocks of lines that differ between them (worked out again after an edit), which side
+/// the keys go to, how the two sides scroll, and the change last jumped to. The keys
+/// shared by every diff buffer are `commands`, `keymap` and `edit_keymap` below.
 pub const DiffView = struct {
     allocator: std.mem.Allocator,
     font: *const kit.Font,
@@ -127,9 +137,9 @@ pub const DiffView = struct {
     current_change: ?usize = null,
     /// From the last draw: how tall each side is, for jumping to changes.
     visible_height: f32 = 0,
-    /// The editor's settings, with what a side of a diff can't have turned off (wrapping,
+    /// The editor's variables, with what a side of a diff can't have turned off (wrapping,
     /// line numbers, pinned lines, focus mode): the text views read these.
-    side_settings: Settings = .{},
+    side_variables: Variables = .{},
 
     /// Compares two files: the right one can be edited.
     pub fn open(allocator: std.mem.Allocator, left_path: []const u8, right_path: []const u8, font: *const kit.Font) !DiffView {
@@ -432,20 +442,20 @@ pub const DiffView = struct {
         return null;
     }
 
-    /// Before drawing: the diff again if either side was edited, and the settings the
+    /// Before drawing: the diff again if either side was edited, and the variables the
     /// sides are drawn with.
-    fn prepare(self: *DiffView, settings: *const Settings) void {
+    fn prepare(self: *DiffView, variables: *const Variables) void {
         if (self.left.file.buffer.edit_count != self.left_edits or self.right.file.buffer.edit_count != self.right_edits) {
             self.compare() catch {};
         }
-        self.side_settings = settings.*;
-        self.side_settings.set(text_view_module.wrap_lines, false);
-        self.side_settings.set(text_view_module.line_numbers, false);
-        self.side_settings.set(text_view_module.sticky_lines, false);
-        self.side_settings.set(text_view_module.focus_mode, false);
-        self.side_settings.set(text_view_module.git_gutter, false);
-        self.left.view.settings = &self.side_settings;
-        self.right.view.settings = &self.side_settings;
+        self.side_variables = variables.*;
+        self.side_variables.set(text_view_module.wrap_lines, false);
+        self.side_variables.set(text_view_module.line_numbers, false);
+        self.side_variables.set(text_view_module.sticky_lines, false);
+        self.side_variables.set(text_view_module.focus_mode, false);
+        self.side_variables.set(text_view_module.git_gutter, false);
+        self.left.view.variables = &self.side_variables;
+        self.right.view.variables = &self.side_variables;
     }
 
     /// A side's text view, drawn over its highlights. Its scrolling's already been done
@@ -482,10 +492,10 @@ pub const DiffView = struct {
     /// Lays out the area: left side, gutter, right side, each side with a header naming
     /// its file, and the scrollbar over the right edge: two lanes, one per side. Each
     /// part is clipped to itself, so a long line stops at its side's edge.
-    pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8, settings: *const Settings, look: CursorLook) void {
+    pub fn draw(self: *DiffView, renderer: *kit.Renderer, area: kit.Rect, scroll_delta: f32, scroll_delta_x: f32, seconds: f32, mouse: kit.Mouse, home_path: []const u8, variables: *const Variables, look: CursorLook) void {
         const zone = kit.profiler.zone(@src());
         defer zone.end();
-        self.prepare(settings);
+        self.prepare(variables);
         if (self.onlySide()) |side| return self.drawOneSide(renderer, area, side, scroll_delta, scroll_delta_x, seconds, mouse, home_path, look);
         const header_height = self.lineHeight() + 2 * header_padding;
         const content_top = area.y + header_height;
@@ -648,6 +658,8 @@ fn snapToPixel(renderer: *const kit.Renderer, value: f32) f32 {
 
 // ---- Commands ----
 
+/// The commands for a diff buffer (bound in `keymap` and `edit_keymap` below, and in
+/// M-x).
 pub const commands = struct {
     pub const next_change = Command{ .name = "diff-next-change", .description = "Jump to the next change", .run = nextChange };
     pub const previous_change = Command{ .name = "diff-previous-change", .description = "Jump to the previous change", .run = previousChange };
@@ -734,7 +746,7 @@ test "the left side is read-only, and an edit on the right works the diff out ag
     try std.testing.expectEqual(1, deleted.left_start);
     // Putting "two" back on the right: no changes left.
     try view.right.file.buffer.replace(4, 4, "two\n");
-    view.prepare(&settings_module.defaults);
+    view.prepare(&variables_module.defaults);
     for (view.blocks) |block| try std.testing.expectEqual(diff.BlockKind.equal, block.kind);
     try std.testing.expect(view.unsavedFile() != null);
 }

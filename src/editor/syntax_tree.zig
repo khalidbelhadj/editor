@@ -10,6 +10,13 @@ const Buffer = buffer_module.Buffer;
 const grammars = @import("grammars.zig");
 const TokenKind = @import("syntax.zig").TokenKind;
 
+/// One open file's syntax tree: each `FileBuffer` whose language has an installed grammar
+/// has one (`FileBuffer.syntax_tree`), made when the grammar is first used for it and
+/// kept for as long as the file is open; files without a grammar have none.
+///
+/// It holds the tree-sitter parser and the tree itself, which edit count of the buffer
+/// the tree last caught up with (`update` brings it up to date), and scratch room for
+/// highlighting: each byte's colour on screen.
 pub const SyntaxTree = struct {
     allocator: std.mem.Allocator,
     grammar: *const grammars.Grammar,

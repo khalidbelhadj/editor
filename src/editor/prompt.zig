@@ -7,6 +7,10 @@ const minibuffer = @import("minibuffer.zig");
 const Minibuffer = minibuffer.Minibuffer;
 const directory_module = @import("directory.zig");
 
+/// A question asked in the minibuffer, as a minibuffer source with no list: which
+/// question it is, its label, and what the answer is for (the directory to search, or
+/// the variable to set). Made fresh for each question; it belongs to the minibuffer, which
+/// frees it when it closes.
 pub const Prompt = struct {
     question: Question,
     /// For a project search: the directory to search (owned, freed with `allocator`).
@@ -15,15 +19,17 @@ pub const Prompt = struct {
     /// For a project search: "Search in ~/Developer/kit/: ".
     label_buffer: [600]u8 = undefined,
     label_length: usize = 0,
-    /// For a setting's value: which setting (its place in `settings.all`).
-    setting_index: usize = 0,
+    /// For a variable's value: which variable (its place in `variables.all`).
+    variable_index: usize = 0,
 
-    pub const Question = enum { goto_line, project_search, install_grammar, setting_value };
+    /// Which question is being asked: a line to go to (M-g g), what to search the project
+    /// for (C-x p s), a grammar to install (M-x install-grammar), or a variable's number.
+    pub const Question = enum { goto_line, project_search, install_grammar, variable_value };
 
-    /// M-x set-setting's question for a number: "Set call-preview-delay-ms to: ".
-    pub fn initSettingValue(index: usize) Prompt {
-        var self: Prompt = .{ .question = .setting_value, .setting_index = index };
-        const label_text = std.fmt.bufPrint(&self.label_buffer, "Set {s} to: ", .{@import("settings.zig").nameAt(index)}) catch "Set to: ";
+    /// M-x set-variable's question for a number: "Set call-preview-delay-ms to: ".
+    pub fn initVariableValue(index: usize) Prompt {
+        var self: Prompt = .{ .question = .variable_value, .variable_index = index };
+        const label_text = std.fmt.bufPrint(&self.label_buffer, "Set {s} to: ", .{@import("variables.zig").nameAt(index)}) catch "Set to: ";
         self.label_length = label_text.len;
         return self;
     }
@@ -54,7 +60,7 @@ pub const Prompt = struct {
             .goto_line => "Goto line: ",
             .project_search => self.label_buffer[0..self.label_length],
             .install_grammar => "Install grammar (" ++ @import("grammars.zig").installable_names ++ "): ",
-            .setting_value => self.label_buffer[0..self.label_length],
+            .variable_value => self.label_buffer[0..self.label_length],
         };
     }
 
@@ -63,7 +69,7 @@ pub const Prompt = struct {
             .goto_line => .{ .goto_line = std.fmt.parseInt(usize, std.mem.trim(u8, list.input(), " "), 10) catch return .no_match },
             .project_search => if (list.input().len == 0) .no_match else .{ .project_search = .{ .directory = self.directory, .query = list.input() } },
             .install_grammar => .{ .install_grammar = std.mem.trim(u8, list.input(), " ") },
-            .setting_value => if (list.input().len == 0) .no_match else .{ .set_setting = .{ .index = self.setting_index, .value = list.input() } },
+            .variable_value => if (list.input().len == 0) .no_match else .{ .set_variable = .{ .index = self.variable_index, .value = list.input() } },
         };
     }
 };

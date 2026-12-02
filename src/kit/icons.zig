@@ -7,12 +7,15 @@
 
 const draw = @import("draw.zig");
 
+/// Which icon to draw (with `drawIcon`). Each is a few lines on the 24 x 24 grid, listed
+/// in `linesOf` below.
 pub const Icon = enum {
     chevron_right,
     chevron_down,
     pause,
     maximize,
     minimize,
+    check,
 };
 
 /// The standard sizes, in points. Pick one of these rather than a one-off number,
@@ -41,6 +44,8 @@ fn linesOf(icon: Icon) []const Line {
         // Lucide "maximize-2": corners at the top right and bottom left, with lines to them
         .maximize => &.{ .{ 15, 3, 21, 3 }, .{ 21, 3, 21, 9 }, .{ 9, 21, 3, 21 }, .{ 3, 21, 3, 15 }, .{ 21, 3, 14, 10 }, .{ 3, 21, 10, 14 } },
         // Lucide "minimize-2": the same, with the corners pointing in
+        // Lucide "check": 20,6 -> 9,17 -> 4,12
+        .check => &.{ .{ 20, 6, 9, 17 }, .{ 9, 17, 4, 12 } },
         .minimize => &.{ .{ 4, 14, 10, 14 }, .{ 10, 14, 10, 20 }, .{ 20, 10, 14, 10 }, .{ 14, 10, 14, 4 }, .{ 14, 10, 21, 3 }, .{ 3, 21, 10, 14 } },
     };
 }

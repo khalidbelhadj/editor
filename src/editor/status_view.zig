@@ -21,6 +21,7 @@ const Command = command.Command;
 const Context = command.Context;
 const bind = command.bind;
 
+/// The four groups the status lists, top to bottom: three of files, then the commits.
 pub const Section = enum {
     untracked,
     unstaged,
@@ -52,6 +53,9 @@ pub const OpenRequest = struct {
     line: usize,
 };
 
+/// One row as laid out on screen: the branch line, a section's heading, or an item (a
+/// file or commit, by its index in its section), with where it sits (top and height, in
+/// points). Laid out again whenever what's shown changes.
 const Row = struct {
     kind: enum { branch, heading, item },
     top: f32,
@@ -60,6 +64,14 @@ const Row = struct {
     file_index: usize = 0,
 };
 
+/// One repository's git status open as a buffer: a buffer in the buffer list (C-x b),
+/// opened with C-x g. There's one per repository: C-x g in the same repository again
+/// finds the existing one.
+///
+/// It holds what git reported (`status`: the branch, the changed files in each section,
+/// the recent commits), read again with g, the rows they're laid out in, which file or
+/// commit is selected, and how far it's scrolled. The keys shared by every status buffer
+/// are `commands` and `keymap` below.
 pub const StatusView = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -373,6 +385,7 @@ fn copyInto(buffer: []u8, text: []const u8) []const u8 {
 
 // ---- Commands ----
 
+/// The commands for a git status buffer (bound in `keymap` below, and in M-x).
 pub const commands = struct {
     pub const next_file = Command{ .name = "git-status-next", .description = "Move to the next file or commit", .run = nextFile };
     pub const previous_file = Command{ .name = "git-status-previous", .description = "Move to the previous file or commit", .run = previousFile };

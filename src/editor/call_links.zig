@@ -10,7 +10,7 @@
 //!   │     self.text.delete(start, end); ○   │       ╰─│ fn updateLineStarts(…)  ││
 //!   │     try self.text.insert(…); ○        │         └─────────────────────────┘│
 //!
-//! It's all off unless the `call-links` setting is on (M-x toggle-call-links): then
+//! It's all off unless the `call-links` variable is on (a feature: see features.zig): then
 //! Cmd-click and M-. on a call open it here instead of jumping to it. Turning it off
 //! drops every link and closes the graphs they opened.
 //!
@@ -32,9 +32,9 @@ const editor_module = @import("editor.zig");
 const Editor = editor_module.Editor;
 const OpenBuffer = editor_module.OpenBuffer;
 const GraphView = @import("graph_view.zig").GraphView;
-const drawCurveOfThickness = @import("graph_view.zig").drawCurveOfThickness;
+const drawCurveOfThickness = @import("draw_helpers.zig").drawCurveOfThickness;
 
-pub const enabled: @import("settings.zig").Setting(bool) = .{
+pub const variable: @import("variables.zig").Variable(bool) = .{
     .name = "call-links",
     .description = "Calls open their definition in a graph beside the file (dots beside calls, Cmd-click, M-.)",
     .default = false,
@@ -280,18 +280,8 @@ pub const CallLinks = struct {
     minimap_areas: [16]kit.Rect = undefined,
     minimap_area_count: usize = 0,
 
-    /// Whether call links were on last frame, to notice them being turned off (by M-x,
-    /// set-setting or the config file alike).
-    was_enabled: bool = false,
-
-    /// Once a frame: if call links have just been turned off, everything to do with them goes.
-    pub fn followSetting(self: *CallLinks, editor: *Editor) void {
-        const is_enabled = editor.settings.get(enabled);
-        if (self.was_enabled and !is_enabled) self.shutDown(editor);
-        self.was_enabled = is_enabled;
-    }
-
-    /// Drops every link, the preview and anything waiting, and closes the graphs links
+    /// Call links turned off (the feature's `disable`, see features.zig), or the editor
+    /// closing: drops every link, the preview and anything waiting, and closes the graphs links
     /// opened (their panes, then their buffers).
     pub fn shutDown(self: *CallLinks, editor: *Editor) void {
         self.links.clearRetainingCapacity();
@@ -472,7 +462,7 @@ pub const CallLinks = struct {
             if (right.shows.view == .graph and right.shows.view.graph.is_linked) return .{ .pane = right, .buffer = right.shows, .is_new = false };
         }
         const graph_buffer = try editor.createBuffer(.{ .graph = try GraphView.initLinked(editor.allocator, index) });
-        editor.useGraphSettings(&graph_buffer.view.graph, true);
+        editor.useGraphVariables(&graph_buffer.view.graph, true);
         editor.selectPane(source);
         try editor.splitSelectedPane(.side_by_side);
         const right = panes.paneBeside(editor.allocator, editor.layout, source, .right) orelse return error.NoRoomForTheGraph;

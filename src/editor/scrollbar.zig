@@ -14,8 +14,8 @@ const theme = @import("theme.zig");
 /// Whether scrollbars hide until they're needed (for every scrollbar).
 pub var auto_hide = true;
 
-/// The setting `auto_hide` follows (the editor copies it over each frame).
-pub const auto_hide_setting: @import("settings.zig").Setting(bool) = .{ .name = "auto-hide-scroll-bars", .description = "Show scrollbars only while scrolling", .default = true };
+/// The variable `auto_hide` follows (the editor copies it over each frame).
+pub const auto_hide_variable: @import("variables.zig").Variable(bool) = .{ .name = "auto-hide-scroll-bars", .description = "Show scrollbars only while scrolling", .default = true };
 /// How long the last frame took, for fading. The editor sets it each frame.
 pub var seconds_since_last_frame: f32 = 0;
 
@@ -23,8 +23,15 @@ pub var seconds_since_last_frame: f32 = 0;
 const linger_seconds = 0.8;
 const fade_seconds = 0.3;
 
+/// Which way a scrollbar runs: up the right edge (vertical), or along the bottom
+/// (horizontal, for sideways scrolling).
 pub const Axis = enum { vertical, horizontal };
 
+/// One scrollbar's state from frame to frame: which way it runs, whether it's being
+/// dragged (and where it was grabbed), whether the mouse is over it, and how long until
+/// it fades. It doesn't hold the scroll position itself; that's the `kit.Scroll` it's
+/// given each frame. Each scrollable view keeps its own (a `TextView` has two, one each
+/// way; dired, the git status and the others have one).
 pub const Scrollbar = struct {
     axis: Axis = .vertical,
     /// While dragging: how far along the bar the mouse grabbed it, so it moves with the

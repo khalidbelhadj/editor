@@ -25,6 +25,8 @@ pub const Rect = struct {
     }
 };
 
+/// How `drawRect` draws a rect: its fill, rounded corners, border and edge softness.
+/// Made on the spot for each call; only `fill_color` has no default.
 pub const RectStyle = struct {
     fill_color: Color,
     /// Top-left, top-right, bottom-right, bottom-left.
@@ -86,6 +88,15 @@ const DrawBatch = struct {
     clip: ?Rect,
 };
 
+/// The thing everything on screen is drawn with: one for the whole app, made and owned by
+/// `App` (`App.renderer`) and handed to the app's frame function every frame.
+///
+/// Rects, lines, images and text all become rects in one list (text is a rect per
+/// letter), collected between `beginFrame` and `uploadAndDraw`, then sent to the GPU in
+/// batches, one draw call per run of rects sharing a texture and clip. It holds the GPU
+/// objects that live as long as the app (the shader pipeline, the rect buffers, a sampler
+/// and a white texture) and the frame being collected: its rects, batches, current clip
+/// and counts for the profiler.
 pub const Renderer = struct {
     gpu_device: *c.SDL_GPUDevice,
     pipeline: *c.SDL_GPUGraphicsPipeline,
@@ -115,7 +126,7 @@ pub const Renderer = struct {
     /// Rects past this are ignored. Every letter of text is a rect, so this adds up fast.
     pub const max_rects_per_frame: u32 = 65536;
     /// Each texture change starts a new batch.
-    const max_batches_per_frame = 256;
+    const max_batches_per_frame = 2048;
 
     pub fn init(gpu_device: *c.SDL_GPUDevice, swapchain_format: c.SDL_GPUTextureFormat) !Renderer {
         const vertex_shader = try compileShader(gpu_device, "rect_vertex", c.SDL_GPU_SHADERSTAGE_VERTEX, .{
@@ -398,10 +409,36 @@ pub const Renderer = struct {
     /// One line of text at `scale` times its size, for zoomed views: the font's letters,
     /// stretched. Away from scale 1 it's a little softer than `drawText` (the letters
     /// aren't drawn for that size, or snapped to pixels).
+    /// Text too small to read, as a bar per word at its x-height: its shape, not its letters.
+    fn drawTextAsBars(self: *Renderer, font: *const Font, line: []const u8, x: f32, y: f32, scale: f32, color: Color) void {
+        const character_width = font.measureLineWidth("m") * scale;
+        const line_height = font.line_height_in_points * scale;
+        const bar: Color = .{ color[0], color[1], color[2], color[3] * 0.6 };
+        var start: ?usize = null;
+        var column: usize = 0;
+        var word_column: usize = 0;
+        for (line, 0..) |character, index| {
+            const is_blank = character == ' ' or character == '\t';
+            if (!is_blank and start == null) {
+                start = index;
+                word_column = column;
+            }
+            if (is_blank or index == line.len - 1) if (start != null) {
+                const end_column = if (is_blank) column else column + 1;
+                self.drawRect(.{ .x = x + @as(f32, @floatFromInt(word_column)) * character_width, .y = y + line_height * 0.35, .width = @as(f32, @floatFromInt(end_column - word_column)) * character_width, .height = line_height * 0.35 }, .{ .fill_color = bar });
+                start = null;
+            };
+            column += if (character == '\t') Font.spaces_per_tab else 1;
+        }
+    }
+
     pub fn drawTextScaled(self: *Renderer, font: *const Font, line: []const u8, x: f32, y: f32, scale: f32, color: Color) void {
         if (scale == 1) return self.drawText(font, line, x, y, color);
         const drawable = self.drawableArea();
         if (y > drawable.y + drawable.height or y + font.line_height_in_points * scale < drawable.y) return;
+        // Too small to read (a line under 6 pixels tall): each word becomes a faint bar,
+        // one rect without the font's texture, so a zoomed-out view stays cheap to draw.
+        if (font.line_height_in_points * scale * self.pixels_per_point < 6) return self.drawTextAsBars(font, line, x, y, scale, color);
         // Font measurements are in pixels: this turns them into points at this scale.
         const pixels_to_points = scale / font.pixels_per_point;
         const baseline = y + font.ascent_in_points * scale;
@@ -645,6 +682,8 @@ pub fn createTextureFromPixels(
     return texture;
 }
 
+/// How many samplers, uniform buffers and storage buffers one shader function uses, for
+/// `compileShader` to tell SDL.
 const ShaderResourceCounts = struct {
     sampler_count: u32 = 0,
     uniform_buffer_count: u32 = 0,

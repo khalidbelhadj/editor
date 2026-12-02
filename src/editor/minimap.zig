@@ -11,9 +11,9 @@
 //! and its rows, the box over the view, the bands and clicks all count those.
 
 const std = @import("std");
-const Setting = @import("settings.zig").Setting;
+const Variable = @import("variables.zig").Variable;
 
-pub const shown_setting: Setting(bool) = .{ .name = "minimap", .description = "A minimap of the file down the right edge", .default = true };
+pub const variable: Variable(bool) = .{ .name = "minimap", .description = "A minimap of the file down the right edge", .default = true };
 const kit = @import("kit");
 const theme = @import("theme.zig");
 const syntax = @import("syntax.zig");
@@ -46,6 +46,9 @@ pub const Column = struct {
     view_first_line: f32,
     view_line_count: f32,
 
+    /// The file's text as the map reads it, line by line, in whichever of two shapes the
+    /// caller already has it (a text view passes its buffer's text and line index). Only
+    /// borrowed for the draw: the map doesn't own or copy it.
     pub const Lines = union(enum) {
         /// Each line already split out.
         slices: []const []const u8,

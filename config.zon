@@ -1,0 +1,34 @@
+// The editor's settings, read at startup and by M-x reload-config. A setting left out
+// keeps its default; M-x set-setting lists them all with what they do. Changes made
+// with M-x win over this file until the editor is quit.
+.{
+    // Wrap long lines onto more rows, to fit the view.
+    .@"wrap-lines" = true,
+    // Line numbers down the left edge.
+    .@"line-numbers" = true,
+    // A minimap of the file down the right edge.
+    .minimap = true,
+    // A faint line at each indentation step.
+    .@"indent-guides" = true,
+    // Which spaces and tabs get a faint mark: .off, .all, .trailing or .selection.
+    .whitespace = .trailing,
+    // Tint folded lines, so you can see at a glance what's folded.
+    .@"highlight-folded-lines" = false,
+    // Marks beside lines changed since they were staged (git add).
+    .@"git-gutter" = true,
+    // Pin the lines of the functions and blocks the top line is in along the top.
+    .@"sticky-lines" = true,
+    // Mute everything but the function the cursor's in.
+    .@"focus-mode" = false,
+    // Show scrollbars only while scrolling.
+    .@"auto-hide-scroll-bars" = true,
+    // Calls open their definition in a graph beside the file (dots beside calls,
+    // Cmd-click, M-.). Off: those go to the definition as usual.
+    .@"call-links" = false,
+    // Boxes in the graph grow to show their whole function (unless sized by hand).
+    .@"graph-fit-boxes" = false,
+    // Boxes come into the graph open, showing their code (TAB opens or closes them after).
+    .@"graph-open-boxes" = false,
+    // The profiler's charts (Debug builds only).
+    .profiler = false,
+}

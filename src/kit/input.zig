@@ -10,6 +10,8 @@
 
 const c = @import("c");
 
+/// One key press that isn't plain typing (see the top of this file): which key, and
+/// which modifiers were held. Made fresh for each press, as part of an `InputEvent`.
 pub const Key = struct {
     /// SDL's key code. For letters, digits and punctuation this is the plain ASCII
     /// character ('x', not 'X'); special keys have values like `c.SDLK_RETURN`.
@@ -37,6 +39,10 @@ pub const Mouse = struct {
     click_count: u8 = 0,
     /// Shift was held for the last press (Shift+click usually extends a selection).
     shift_held: bool = false,
+    /// Space is held down (for Space+drag panning, as in design tools).
+    space_held: bool = false,
+    /// How much a trackpad pinch has zoomed this frame: above 1 is in, below 1 out.
+    pinch_scale: f32 = 1,
     /// Cmd is held down right now (Cmd+click, and showing what it would do on hover).
     command_held: bool = false,
     /// The pointer is over the window (so things under it can show they're hovered).
@@ -62,6 +68,8 @@ pub const Pointer = enum {
     resize_diagonal,
 };
 
+/// One thing that happened at the keyboard: a key press or a typed character. `App`
+/// collects them each frame, in the order they happened; read them with `App.inputEvents`.
 pub const InputEvent = union(enum) {
     /// A key press that isn't plain typing. See the comment at the top of this file.
     key_press: Key,

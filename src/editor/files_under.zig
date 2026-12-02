@@ -14,9 +14,14 @@ pub const max_file_count = 50_000;
 /// Hidden folders, starting with ".", are skipped too.
 const skipped_folder_names = [_][]const u8{ "node_modules", "zig-out", "target" };
 
-/// Signs that a folder is the top of some code, checked after .git.
-const build_file_names = [_][]const u8{
-    "build.zig", "Cargo.toml", "package.json", "go.mod", "pyproject.toml", "Makefile", "CMakeLists.txt",
+/// Signs that a folder is the top of some code, checked after .git: a build file of any
+/// language the editor knows. The one list for every part of the editor asking where a
+/// project starts (C-x p, project search, the graph and its index).
+pub const project_markers = [_][]const u8{
+    "build.zig", // Zig
+    "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", // Java
+    "package.json", "tsconfig.json", // JavaScript, TypeScript
+    "Cargo.toml", "go.mod", "pyproject.toml", "CMakeLists.txt", "Makefile",
 };
 
 /// Where C-x p f's directory prompt starts, given where you are now: the nearest folder at
@@ -30,7 +35,7 @@ pub fn suggestSearchDirectory(path: []const u8) []const u8 {
 /// failing that, the nearest with a build file. Null if there's neither.
 pub fn projectRootFor(path: []const u8) ?[]const u8 {
     if (nearestFolderContaining(path, &.{".git"})) |folder| return folder;
-    return nearestFolderContaining(path, &build_file_names);
+    return nearestFolderContaining(path, &project_markers);
 }
 
 fn nearestFolderContaining(path: []const u8, marker_names: []const []const u8) ?[]const u8 {

@@ -17,8 +17,12 @@ const Buffer = @import("buffer.zig").Buffer;
 const SyntaxTree = @import("syntax_tree.zig").SyntaxTree;
 const Scrollbar = @import("scrollbar.zig").Scrollbar;
 
+/// A node's place in the file as bytes [start, end), kept instead of the node itself (see
+/// `cursor_range`).
 pub const ByteRange = struct { start: usize, end: usize };
 
+/// One row of the panel: a named node of the syntax tree, how deep it is, and its field
+/// name in its parent. Built fresh from the tree whenever the file is edited.
 const Row = struct {
     node: c.TSNode,
     depth: u32,
@@ -31,6 +35,13 @@ const indent_columns = 2;
 /// Leaf text past this many characters is cut off (it's a hint, not the code).
 const max_leaf_text = 40;
 
+/// The syntax tree panel beside one text view, while it's open (C-c t opens and closes
+/// it). It's the text view's `tree_panel` field, so each pane showing a file has its
+/// own, or none; it shows the syntax tree of the file that view shows.
+///
+/// It holds every named node of the tree flattened into rows (built again after each
+/// edit), which rows are the cursor's node and the nodes around it, and how far the
+/// panel is scrolled. The tree itself belongs to the file, not the panel.
 pub const TreePanel = struct {
     allocator: std.mem.Allocator,
     /// Every named node, in order, flattened (rebuilt whenever the tree changes).

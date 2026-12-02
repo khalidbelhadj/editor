@@ -23,6 +23,11 @@ const kit = @import("kit");
 const c = kit.c;
 const panes = @import("panes.zig");
 
+/// Everything a saved session holds, the root of the file: the window's place and size,
+/// the open buffers, the pane tree and which pane is selected, the variables changed from
+/// their defaults, and the M-x history. Plain data, made fresh by `Editor.snapshot` when
+/// M-x reload-editor saves, and read back by `load` when the new build starts with
+/// --restore. The editor itself never keeps one.
 pub const Session = struct {
     /// Where the window was, and its size.
     window: ?kit.WindowFrame = null,
@@ -34,18 +39,20 @@ pub const Session = struct {
     panes: []const PaneSession = &.{},
     /// Which pane keys go to: its place among the panes, in reading order.
     selected_pane: usize = 0,
-    /// The settings that differ from their defaults (see settings.zig), by name.
-    settings: []const SettingSession = &.{},
+    /// The variables that differ from their defaults (see variables.zig), by name.
+    variables: []const VariableSession = &.{},
     /// M-x's history, most recent first, by command name.
     command_history: []const []const u8 = &.{},
 };
 
-/// A setting's value, as text ("true", "500", "trailing").
-pub const SettingSession = struct {
+/// A variable's value, as text ("true", "500", "trailing").
+pub const VariableSession = struct {
     name: []const u8,
     value: []const u8,
 };
 
+/// One open buffer, saved: a file, a directory, a git status or a graph. Other buffers
+/// (diffs, commits, search results) aren't saved. One per entry in `Session.buffers`.
 pub const BufferSession = union(enum) {
     file: FileSession,
     /// A directory (dired), by its path.
@@ -55,6 +62,8 @@ pub const BufferSession = union(enum) {
     graph: GraphSession,
 };
 
+/// One open file, saved: its path, where it was left off, and where its unsaved text went
+/// (if it had any). The saved form of a `FileBuffer`.
 pub const FileSession = struct {
     path: []const u8,
     /// Where the last pane showing it left off (a new pane showing it starts there).
@@ -64,6 +73,9 @@ pub const FileSession = struct {
     unsaved_text_path: ?[]const u8 = null,
 };
 
+/// One node of the pane tree, saved: a split (which way, and how much the first half
+/// gets), or a pane (which buffer it shows, and its own view of it if that's a file).
+/// `Session.panes` lists them depth first.
 pub const PaneSession = union(enum) {
     split: struct { direction: panes.Direction, ratio: f32 = 0.5 },
     pane: struct {
@@ -83,6 +95,8 @@ pub const TextViewSession = struct {
     scroll_x: f32 = 0,
 };
 
+/// One graph view, saved: the directory it was opened from, how it was panned and
+/// zoomed, its boxes and the calls followed between them. The saved form of a `GraphView`.
 pub const GraphSession = struct {
     /// The directory it was opened from: its project is indexed again.
     directory: []const u8,
@@ -94,6 +108,8 @@ pub const GraphSession = struct {
     followed: []const FollowedSession = &.{},
 };
 
+/// One box in a saved graph: the function it shows (by file, type and name, since the
+/// index is rebuilt), where it sits, whether it's open, and its size and scroll.
 pub const BoxSession = struct {
     /// Which function: its file (relative to the project), its type, and its name.
     file: []const u8,
@@ -109,6 +125,8 @@ pub const BoxSession = struct {
     code_scroll_x: f32 = 0,
 };
 
+/// One call followed in a saved graph: the box it's in and the box it leads to (places in
+/// `GraphSession.boxes`), and the call's text, to find it again in the code.
 pub const FollowedSession = struct { from: usize, to: usize, call: []const u8 };
 
 // ---- Saving and loading ----
@@ -304,7 +322,7 @@ test "a session survives saving and loading, and fields it doesn't know are skip
             .{ .pane = .{ .buffer = 1 } },
         },
         .selected_pane = 1,
-        .settings = &.{.{ .name = "wrap-lines", .value = "false" }},
+        .variables = &.{.{ .name = "wrap-lines", .value = "false" }},
         .command_history = &.{ "graph-view", "find-file" },
     };
     var text: std.Io.Writer.Allocating = .init(allocator);
@@ -324,7 +342,7 @@ test "a session survives saving and loading, and fields it doesn't know are skip
     try std.testing.expectEqual(0.3, loaded.panes[0].split.ratio);
     try std.testing.expectEqual(7, loaded.panes[1].pane.text_view.?.mark.?);
     try std.testing.expectEqual(null, loaded.panes[2].pane.text_view);
-    try std.testing.expectEqualStrings("wrap-lines", loaded.settings[0].name);
-    try std.testing.expectEqualStrings("false", loaded.settings[0].value);
+    try std.testing.expectEqualStrings("wrap-lines", loaded.variables[0].name);
+    try std.testing.expectEqualStrings("false", loaded.variables[0].value);
     try std.testing.expectEqualStrings("find-file", loaded.command_history[1]);
 }

@@ -23,6 +23,9 @@ pub const TokenKind = enum {
     variable_name,
 };
 
+/// Which language a file is written in, worked out from its name (`forPath`). Each open
+/// file has one (`FileBuffer.language`); it picks the grammar that colours the file and
+/// the name the modeline shows.
 pub const Language = enum {
     /// No grammar: uncoloured.
     plain,
@@ -43,6 +46,7 @@ pub const Language = enum {
     tsx,
     html,
     css,
+    java,
 
     /// The name shown for it (in the modeline), or null for plain text.
     pub fn displayName(self: Language) ?[]const u8 {
@@ -61,6 +65,7 @@ pub const Language = enum {
             .tsx => "TSX",
             .html => "HTML",
             .css => "CSS",
+            .java => "Java",
         };
     }
 
@@ -81,6 +86,7 @@ pub const Language = enum {
             .{ .language = .tsx, .extensions = &.{".tsx"} },
             .{ .language = .html, .extensions = &.{ ".html", ".htm" } },
             .{ .language = .css, .extensions = &.{".css"} },
+            .{ .language = .java, .extensions = &.{".java"} },
         };
         for (rules) |rule| {
             for (rule.extensions) |extension| {
@@ -105,6 +111,7 @@ test "languages by file name" {
     try std.testing.expectEqual(Language.javascript, Language.forPath("app.jsx"));
     try std.testing.expectEqual(Language.typescript, Language.forPath("types.d.ts"));
     try std.testing.expectEqual(Language.tsx, Language.forPath("App.tsx"));
+    try std.testing.expectEqual(Language.java, Language.forPath("src/main/java/org/jsoup/Jsoup.java"));
     try std.testing.expectEqual(Language.html, Language.forPath("index.html"));
     try std.testing.expectEqual(Language.css, Language.forPath("site.css"));
 }

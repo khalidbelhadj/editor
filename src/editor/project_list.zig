@@ -26,6 +26,8 @@ pub const Then = enum {
     }
 };
 
+/// One row of the list: one project (pointing to the one `Projects` owns), with its name
+/// and folder as shown.
 pub const Entry = struct {
     project: *Project,
     name: []const u8,
@@ -33,6 +35,12 @@ pub const Entry = struct {
     detail: []const u8,
 };
 
+/// The list of projects open in the minibuffer, to pick one (C-x p p, or C-x p f, s or i
+/// from outside any project): one of the minibuffer's sources
+/// (`Minibuffer.Source.project_list`), made fresh each time and gone when it closes.
+///
+/// It holds one `Entry` per project, in its own arena, and `then`: what to do in the
+/// project picked (find a file, search, or find a symbol).
 pub const ProjectList = struct {
     arena: std.heap.ArenaAllocator,
     entries: []const Entry,

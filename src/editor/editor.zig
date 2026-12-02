@@ -49,9 +49,10 @@ const CallLink = call_links_module.CallLink;
 const FoundCall = call_links_module.FoundCall;
 const CallLinks = call_links_module.CallLinks;
 const code_index = @import("code_index.zig");
-const settings_module = @import("settings.zig");
-const Settings = settings_module.Settings;
-const SettingList = @import("setting_list.zig").SettingList;
+const variables_module = @import("variables.zig");
+const Variables = variables_module.Variables;
+const VariableList = @import("variable_list.zig").VariableList;
+const features_module = @import("features.zig");
 const project_module = @import("project.zig");
 const Project = project_module.Project;
 const Projects = project_module.Projects;
@@ -92,28 +93,17 @@ pub const commands = struct {
     pub const previous_result = Command{ .name = "previous-result", .description = "Open the previous search result", .run = previousResult };
     pub const go_back = Command{ .name = "go-back", .description = "Go back to where M-. jumped from, or the view you came from (like search results)", .run = goBack_ };
     pub const go_to_definition = Command{ .name = "go-to-definition", .description = "Jump to where the name at the cursor is defined", .run = goToDefinition_ };
-    pub const visual_line_mode = settings_module.toggleCommand("toggle-wrap-lines", text_view_module.wrap_lines);
-    pub const display_line_numbers_mode = settings_module.toggleCommand("toggle-line-numbers", text_view_module.line_numbers);
     pub const graph_file = Command{ .name = "graph-file", .description = "Show every function in this file in the graph", .run = graphFile };
     pub const graph_view = Command{ .name = "graph-view", .description = "Show a graph of things connected by arrows (an experiment)", .run = openGraph };
-    pub const toggle_graph_fit_boxes = settings_module.toggleCommand("toggle-graph-fit-boxes", graph_view_module.fit_boxes);
-    pub const toggle_graph_open_boxes = settings_module.toggleCommand("toggle-graph-open-boxes", graph_view_module.open_boxes);
-    pub const call_links_mode = settings_module.toggleCommand("toggle-call-links", call_links_module.enabled);
-    pub const auto_hide_scroll_bars_mode = settings_module.toggleCommand("toggle-auto-hide-scroll-bars", scrollbar_module.auto_hide_setting);
-    pub const focus_mode = settings_module.toggleCommand("toggle-focus-mode", text_view_module.focus_mode);
-    pub const indent_guides_mode = settings_module.toggleCommand("toggle-indent-guides", text_view_module.indent_guides);
-    pub const whitespace_mode = settings_module.cycleCommand("cycle-whitespace", text_view_module.whitespace);
-    pub const highlight_folded_lines_mode = settings_module.toggleCommand("toggle-highlight-folded-lines", text_view_module.highlight_folded_lines);
     pub const profiler_mode = Command{ .name = "toggle-profiler", .description = "Show or hide the profiler: frame times, the slowest functions, CPU, GPU and memory", .run = toggleProfiler };
-    pub const minimap_mode = settings_module.toggleCommand("toggle-minimap", minimap.shown_setting);
     pub const git_status = Command{ .name = "git-status", .description = "Show the repository's changed files", .run = gitStatus };
     pub const split_pane_right = Command{ .name = "split-pane-right", .description = "Split this pane in two, side by side", .run = splitPaneRight };
     pub const split_pane_below = Command{ .name = "split-pane-below", .description = "Split this pane in two, one above the other", .run = splitPaneBelow };
     pub const other_pane = Command{ .name = "other-pane", .description = "Select the next pane", .run = otherPane };
     pub const close_pane = Command{ .name = "close-pane", .description = "Close this pane", .run = closePane };
     pub const close_other_panes = Command{ .name = "close-other-panes", .description = "Close every pane but this one", .run = closeOtherPanes };
-    pub const reload_config = Command{ .name = "reload-config", .description = "Read config.zon again, for settings changed in it", .run = reloadConfig };
-    pub const set_setting = Command{ .name = "set-setting", .description = "Change a setting: pick it, then its value", .run = setSetting };
+    pub const reload_config = Command{ .name = "reload-config", .description = "Read config.zon again, for variables changed in it", .run = reloadConfig };
+    pub const set_variable = Command{ .name = "set-variable", .description = "Change a variable: pick it, then its value", .run = setVariable };
     pub const reload_editor = Command{ .name = "reload-editor", .description = "Build the editor again and restart it, keeping what's open", .run = reloadEditor };
     pub const execute_extended_command = Command{ .name = "run-command", .description = "Run any command by name", .run = executeExtendedCommand };
 
@@ -173,17 +163,17 @@ pub const commands = struct {
         try editor.openMinibuffer(.{ .command_list = list });
     }
 
-    /// M-x reload-config: config.zon's settings again, over what's set now.
+    /// M-x reload-config: config.zon's variables again, over what's set now.
     fn reloadConfig(context: *Context) !void {
         context.editor.loadConfig();
     }
 
-    /// M-x set-setting: every setting with its value. RET on one turns a bool on or off,
+    /// M-x set-variable: every variable with its value. RET on one turns a bool on or off,
     /// lists a choice's values, or asks for a number.
-    fn setSetting(context: *Context) !void {
+    fn setVariable(context: *Context) !void {
         const editor = context.editor;
         if (editor.minibuffer != null) return;
-        try editor.openMinibuffer(.{ .setting_list = try SettingList.init(editor.allocator, &editor.settings, .all) });
+        try editor.openMinibuffer(.{ .variable_list = try VariableList.init(editor.allocator, &editor.variables, .all) });
     }
 
     /// M-x reload-editor: builds the editor (in the background), then restarts it with
@@ -318,8 +308,8 @@ pub const commands = struct {
             try editor.addBuffer(.{ .graph = try GraphView.init(editor.allocator, directory.parentPath(path), .{ .path = path, .line = line }) });
         }
         const graph = editor.focusedGraph() orelse return;
-        editor.useGraphSettings(graph, existing == null);
-        const index = graph.index orelse return editor.showMessage("This file isn't in a Zig project", .{});
+        editor.useGraphVariables(graph, existing == null);
+        const index = graph.index orelse return editor.showMessage("This file isn't in a project the graph can read", .{});
         const file = index.fileAt(path) orelse return editor.showMessage("This file isn't in the project's code", .{});
         const count = try graph.addFile(file);
         editor.showMessage("{d} function{s} from {s}", .{ count, if (count == 1) "" else "s", directory.lastPathComponent(path) });
@@ -335,7 +325,7 @@ pub const commands = struct {
             null;
         const graph = try GraphView.init(editor.allocator, editor.shownView().directoryPath(), start);
         try editor.addBuffer(.{ .graph = graph });
-        if (editor.focusedGraph()) |shown| editor.useGraphSettings(shown, true);
+        if (editor.focusedGraph()) |shown| editor.useGraphVariables(shown, true);
         if (graph.stats()) |stats| {
             const resolved = stats.typed + stats.unique_name;
             const percent = if (stats.calls == 0) 100 else resolved * 100 / stats.calls;
@@ -355,7 +345,7 @@ pub const commands = struct {
             return;
         }
         const editor = context.editor;
-        editor.settings.set(profiler_overlay.shown_setting, !editor.settings.get(profiler_overlay.shown_setting));
+        editor.variables.set(profiler_overlay.variable, !editor.variables.get(profiler_overlay.variable));
     }
 
 
@@ -562,6 +552,16 @@ const DefinitionJump = struct {
 /// How many M-. jumps M-, can go back through.
 pub const max_definition_jumps = 50;
 
+/// The whole editor: everything in the window hangs off it. There's one, made in main.zig
+/// when the program starts and kept until the window closes; every command reaches it
+/// through its `Context`, and `frame` draws it and handles input each frame.
+///
+/// It holds the fonts, every open buffer (`buffers`, most recently shown first) and the
+/// panes showing them (`layout`, with `selected` the one keys go to), the minibuffer while
+/// it's open, the key sequence being typed, the kill ring, the projects and their indexes,
+/// and the variables. The rest is state that carries over from one command or frame to the
+/// next: the echo area's message, the M-x history, where M-. jumped from, and requests
+/// (like a double click's "open this") waiting for the end of the frame.
 pub const Editor = struct {
     allocator: std.mem.Allocator,
     /// For running programs (git).
@@ -633,15 +633,20 @@ pub const Editor = struct {
     message_buffer: [256]u8 = undefined,
     message_length: usize = 0,
 
-    /// Every setting's value (see settings.zig): wrapping, line numbers, the minimap,
+    /// Every variable's value (see variables.zig): wrapping, line numbers, the minimap,
     /// indent guides, whitespace marks, focus mode, the profiler, ...
-    settings: Settings = .{},
+    variables: Variables = .{},
+    /// Which features were on last frame, to set one up or tidy it away as it's turned on
+    /// or off (see features.zig).
+    features: features_module.Features = .{},
     /// The config file (see `loadConfig`): `-c` on the command line, or `config.zon` where
     /// the editor was started. Not owned: it's one of the program's arguments.
     config_path: []const u8 = "config.zon",
     /// Whether the window was in front last frame, to notice it coming back (see
     /// `refetchStagedCopies`).
     window_was_focused: bool = true,
+    /// Time since open files were last checked against the disk (see `checkFilesOnDisk`).
+    seconds_since_disk_check: f32 = 0,
     profiler_overlay: ProfilerOverlay = .{},
     /// How tall the main view was last frame, so a file opened at a line can put that
     /// line in the middle before it's drawn for the first time.
@@ -701,17 +706,17 @@ pub const Editor = struct {
         return editor;
     }
 
-    /// Takes the settings the config file sets (`config_path`), if there is one. A problem
-    /// in it (too big, a name that isn't a setting, a value of the wrong type) is shown,
-    /// and whatever can still be read is taken. No file: the settings stay as they are.
+    /// Takes the variables the config file sets (`config_path`), if there is one. A problem
+    /// in it (too big, a name that isn't a variable, a value of the wrong type) is shown,
+    /// and whatever can still be read is taken. No file: the variables stay as they are.
     pub fn loadConfig(self: *Editor) void {
-        const source = settings_module.readConfig(self.config_path) catch |err| switch (err) {
+        const source = variables_module.readConfig(self.config_path) catch |err| switch (err) {
             error.CannotRead => return,
-            error.TooBig => return self.showMessage("{s} is over {d} KB: not read", .{ self.config_path, settings_module.max_config_bytes / 1024 }),
+            error.TooBig => return self.showMessage("{s} is over {d} KB: not read", .{ self.config_path, variables_module.max_config_bytes / 1024 }),
         };
         var message: [256]u8 = undefined;
         var problem: std.Io.Writer = .fixed(&message);
-        if (settings_module.parseConfig(source, &problem)) |config| self.settings.apply(config);
+        if (variables_module.parseConfig(source, &problem)) |config| self.variables.apply(config);
         if (problem.buffered().len > 0) {
             const first_line = std.mem.sliceTo(problem.buffered(), '\n');
             self.showMessage("{s}: {s}", .{ self.config_path, first_line });
@@ -748,11 +753,19 @@ pub const Editor = struct {
     pub fn frame(self: *Editor, renderer: *kit.Renderer, app: *kit.App) bool {
         // Typing shows the cursor straight away and restarts the blinking.
         self.seconds_since_last_key_press += app.seconds_since_last_frame;
-        scrollbar_module.auto_hide = self.settings.get(scrollbar_module.auto_hide_setting);
-        // Call links just turned off: their graphs close now, before anything's laid out.
-        self.call_links.followSetting(self);
+        scrollbar_module.auto_hide = self.variables.get(scrollbar_module.auto_hide_variable);
+        // A feature just turned on or off sets itself up or tidies away (call links close
+        // their graphs), before anything's laid out.
+        self.features.follow(self);
         // Back to the front: files may have been staged (or committed) meanwhile.
         if (app.window_is_focused and !self.window_was_focused) self.refetchStagedCopies();
+        // Files written by something else: once a second, and straight away on coming
+        // back to the window (that's usually when it happened).
+        self.seconds_since_disk_check += app.seconds_since_last_frame;
+        if (self.seconds_since_disk_check >= disk_check_interval_in_seconds or (app.window_is_focused and !self.window_was_focused)) {
+            self.seconds_since_disk_check = 0;
+            self.checkFilesOnDisk();
+        }
         self.window_was_focused = app.window_is_focused;
         if (app.inputEvents().len > 0) self.seconds_since_last_key_press = 0;
         {
@@ -768,7 +781,7 @@ pub const Editor = struct {
         const mouse = app.mouse;
         const scroll_y = app.scroll_delta_y_in_points;
         const scroll_x = app.scroll_delta_x_in_points;
-        const overlay_has_mouse = self.settings.get(profiler_overlay.shown_setting) and self.profiler_overlay.hasMouse(overlay_area, overlay_fonts, mouse);
+        const overlay_has_mouse = self.variables.get(profiler_overlay.variable) and self.profiler_overlay.hasMouse(overlay_area, overlay_fonts, mouse);
         if (overlay_has_mouse) {
             app.mouse = .{ .command_held = mouse.command_held };
             app.scroll_delta_y_in_points = 0;
@@ -782,7 +795,7 @@ pub const Editor = struct {
         app.mouse = mouse;
         app.scroll_delta_y_in_points = scroll_y;
         app.scroll_delta_x_in_points = scroll_x;
-        if (self.settings.get(profiler_overlay.shown_setting)) {
+        if (self.variables.get(profiler_overlay.variable)) {
             const overlay = kit.profiler.section("overlay");
             defer overlay.end();
             self.profiler_overlay.draw(renderer, overlay_fonts, overlay_area, mouse, app.display_refresh_rate);
@@ -884,6 +897,8 @@ pub const Editor = struct {
         self.runCommandWithOptions(to_run, .{ .typed_character = typed_character });
     }
 
+    /// The extras `runCommandWithOptions` puts in a command's `Context`: the typed
+    /// character (for self-insert) and whether shift is selecting. Made fresh for each run.
     const RunOptions = struct { typed_character: ?u8 = null, shift_selected: bool = false };
 
     fn runCommandWithOptions(self: *Editor, to_run: *const Command, options: RunOptions) void {
@@ -969,11 +984,11 @@ pub const Editor = struct {
         return self.mainTextView();
     }
 
-    /// Gives a graph the graph settings now (its draw keeps them up to date after). A graph
+    /// Gives a graph the graph variables now (its draw keeps them up to date after). A graph
     /// just made opens the boxes it started with, if boxes come in open.
-    pub fn useGraphSettings(self: *Editor, graph: *GraphView, is_new: bool) void {
-        graph.fits_boxes = self.settings.get(graph_view_module.fit_boxes);
-        graph.opens_boxes = self.settings.get(graph_view_module.open_boxes);
+    pub fn useGraphVariables(self: *Editor, graph: *GraphView, is_new: bool) void {
+        graph.fits_boxes = self.variables.get(graph_view_module.fit_boxes);
+        graph.opens_boxes = self.variables.get(graph_view_module.open_boxes);
         if (is_new and graph.opens_boxes) for (graph.nodes.items) |*node| {
             if (node.is_visible) node.is_open = true;
         };
@@ -1258,7 +1273,7 @@ pub const Editor = struct {
         if (self.minibuffer != null) return;
         const text_view = self.focusedTextView() orelse return;
         // With call links on, a call into the project opens in the graph beside instead.
-        if (self.settings.get(call_links_module.enabled) and text_view.file.language == .zig) {
+        if (self.variables.get(call_links_module.variable) and code_index.readerFor(text_view.file.language) != null) {
             if (self.selected.text_view) |*pane_view| if (pane_view == text_view) if (self.projectIndexFor(text_view)) |index| {
                 if (CallLinks.callAt(index, text_view, text_view.cursor())) |call| {
                     self.call_links.pending_open = .{ .pane = self.selected, .line = text_view.file.buffer.lineOf(call.start), .position = call.start };
@@ -1331,7 +1346,7 @@ pub const Editor = struct {
                 project.index.want();
                 const index = project.index.current() orelse {
                     if (self.minibuffer != null) self.closeMinibuffer();
-                    if (!project.index.isBuilding()) return self.showMessage("Can't read {s}'s code: only Zig projects, with the Zig grammar installed", .{project.name()});
+                    if (!project.index.isBuilding()) return self.showMessage("Can't read {s}'s code: only Zig and Java, with their grammars installed", .{project.name()});
                     self.pending_project_symbols = project;
                     return self.showMessage("Reading {s}'s code...", .{project.name()});
                 };
@@ -1544,18 +1559,18 @@ pub const Editor = struct {
             .buffers = buffers.items,
             .panes = saved_panes.items,
             .selected_pane = std.mem.indexOfScalar(*Pane, pane_list.items, self.selected) orelse 0,
-            .settings = try self.savedSettings(memory),
+            .variables = try self.savedVariables(memory),
             .command_history = history.items,
         };
     }
 
-    /// The settings that differ from their defaults, by name, for the session.
-    fn savedSettings(self: *const Editor, memory: std.mem.Allocator) ![]const session.SettingSession {
-        var list: std.ArrayList(session.SettingSession) = .empty;
-        for (0..settings_module.all.len) |index| {
-            if (self.settings.isDefault(index)) continue;
+    /// The variables that differ from their defaults, by name, for the session.
+    fn savedVariables(self: *const Editor, memory: std.mem.Allocator) ![]const session.VariableSession {
+        var list: std.ArrayList(session.VariableSession) = .empty;
+        for (0..variables_module.all.len) |index| {
+            if (self.variables.isDefault(index)) continue;
             var buffer: [32]u8 = undefined;
-            try list.append(memory, .{ .name = settings_module.nameAt(index), .value = try memory.dupe(u8, self.settings.text(index, &buffer)) });
+            try list.append(memory, .{ .name = variables_module.nameAt(index), .value = try memory.dupe(u8, self.variables.text(index, &buffer)) });
         }
         return list.items;
     }
@@ -1620,12 +1635,12 @@ pub const Editor = struct {
             if (std.mem.indexOfScalar(*OpenBuffer, self.buffers.items, starting_buffer)) |index| self.closeBuffer(index);
         }
 
-        // Settings by name: one this build doesn't have, or a value it can't take, is skipped.
-        for (saved.settings) |saved_setting| {
-            const index = settings_module.indexOf(saved_setting.name) orelse continue;
-            self.settings.setText(index, saved_setting.value) catch {};
+        // Variables by name: one this build doesn't have, or a value it can't take, is skipped.
+        for (saved.variables) |saved_variable| {
+            const index = variables_module.indexOf(saved_variable.name) orelse continue;
+            self.variables.setText(index, saved_variable.value) catch {};
         }
-        if (!kit.profiler.enabled) self.settings.set(profiler_overlay.shown_setting, false);
+        if (!kit.profiler.enabled) self.variables.set(profiler_overlay.variable, false);
         self.command_history.clearRetainingCapacity();
         for (saved.command_history) |name| {
             const used = commandNamed(name) orelse continue;
@@ -1713,31 +1728,28 @@ pub const Editor = struct {
         }
     }
 
-    /// The buffers for C-x b, apart from the one on screen: files first, then the rest,
-    /// each group most recently shown first.
+    /// The buffers for C-x b, apart from the one on screen, most recently shown first,
+    /// files and the rest mixed.
     fn listBuffers(self: *Editor) !buffer_list.BufferList {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const memory = arena.allocator();
         var entries: std.ArrayList(buffer_list.Entry) = .empty;
-        for ([_]bool{ true, false }) |files_pass| {
-            for (self.buffers.items) |open_buffer| {
-                if (open_buffer == self.selected.shows) continue;
-                const view = &open_buffer.view;
-                if ((view.* == .text) != files_pass) continue;
-                var path_buffer: [1024]u8 = undefined;
-                const detail = try memory.dupe(u8, directory.formatPathForDisplay(&path_buffer, view.directoryPath(), self.home_path, true));
-                const name = switch (view.*) {
-                    .text => |*text_view| try memory.dupe(u8, directory.lastPathComponent(text_view.path())),
-                    .directory => |*dired| try std.fmt.allocPrint(memory, "{s}/", .{directory.lastPathComponent(dired.path)}),
-                    .status => |*status_view| try std.fmt.allocPrint(memory, "status {s}", .{directory.lastPathComponent(status_view.root())}),
-                    .commit => |*commit_view| try std.fmt.allocPrint(memory, "commit {s} {s}", .{ commit_view.details.short_hash, firstLine(commit_view.details.message) }),
-                    .diff => |*diff_view| try std.fmt.allocPrint(memory, "diff {s}", .{diff_view.rightLabel()}),
-                    .results => |*results_view| try std.fmt.allocPrint(memory, "search {s}", .{results_view.query()}),
-                    .graph => try memory.dupe(u8, "graph"),
-                };
-                try entries.append(memory, .{ .buffer = open_buffer, .name = name, .detail = detail, .is_file = files_pass });
-            }
+        for (self.buffers.items) |open_buffer| {
+            if (open_buffer == self.selected.shows) continue;
+            const view = &open_buffer.view;
+            var path_buffer: [1024]u8 = undefined;
+            const detail = try memory.dupe(u8, directory.formatPathForDisplay(&path_buffer, view.directoryPath(), self.home_path, true));
+            const name = switch (view.*) {
+                .text => |*text_view| try memory.dupe(u8, directory.lastPathComponent(text_view.path())),
+                .directory => |*dired| try std.fmt.allocPrint(memory, "{s}/", .{directory.lastPathComponent(dired.path)}),
+                .status => |*status_view| try std.fmt.allocPrint(memory, "status {s}", .{directory.lastPathComponent(status_view.root())}),
+                .commit => |*commit_view| try std.fmt.allocPrint(memory, "commit {s} {s}", .{ commit_view.details.short_hash, firstLine(commit_view.details.message) }),
+                .diff => |*diff_view| try std.fmt.allocPrint(memory, "diff {s}", .{diff_view.rightLabel()}),
+                .results => |*results_view| try std.fmt.allocPrint(memory, "search {s}", .{results_view.query()}),
+                .graph => try memory.dupe(u8, "graph"),
+            };
+            try entries.append(memory, .{ .buffer = open_buffer, .name = name, .detail = detail, .is_file = view.* == .text });
         }
         const entry_slice = entries.items;
         // The arena is moved in last, after everything is allocated from it.
@@ -1991,6 +2003,34 @@ pub const Editor = struct {
         const spec = std.fmt.bufPrint(&spec_buffer, ":./{s}", .{directory.lastPathComponent(path)}) catch return file.git_gutter.setBase(file.allocator, null);
         const staged = git.runGit(file.allocator, self.io, directory.parentPath(path), &.{ "show", spec }) catch null;
         file.git_gutter.setBase(file.allocator, staged);
+    }
+
+    // ---- Files changed on disk ----
+
+    /// How often open files are checked against the disk: a stat each, so it's cheap.
+    const disk_check_interval_in_seconds = 1.0;
+
+    /// Checks every open file against the disk (`FileBuffer.checkDisk`): one written by
+    /// something else (a formatter, git checkout, another editor) is reloaded if it has
+    /// no unsaved edits, and otherwise marked in its modeline. Says what happened in the
+    /// echo area, once per change.
+    fn checkFilesOnDisk(self: *Editor) void {
+        for (self.buffers.items) |open_buffer| {
+            if (open_buffer.view != .text) continue;
+            const file = &open_buffer.view.text;
+            const name = directory.lastPathComponent(file.path());
+            switch (file.checkDisk()) {
+                .unchanged => {},
+                .reloaded => {
+                    // Its git changes are worked out again against the new text, and the
+                    // staged copy may have changed too (a checkout, say).
+                    file.git_gutter.invalidate();
+                    self.showMessage("Reloaded {s}: it changed on disk", .{name});
+                },
+                .changed_under_edits => self.showMessage("{s} changed on disk; you have unsaved edits (M-x reload-file takes the disk's)", .{name}),
+                .deleted => self.showMessage("{s} was deleted on disk", .{name}),
+            }
+        }
     }
 
     /// Every open file's staged copy is fetched again before it's next drawn.
@@ -2305,10 +2345,14 @@ pub const Editor = struct {
         const seconds = app.seconds_since_last_frame;
         const mouse = input.mouse;
         if (mouse.is_in_window) app.setPointer(.arrow);
+        // Whatever the view draws stays in its pane (a row wider than the pane, or one
+        // scrolled up past its top, is cut off there rather than drawn over its neighbours).
+        renderer.setClip(area);
+        defer renderer.setClip(null);
         switch (pane.shows.view) {
             .text => {},
             .diff => |*diff_view| {
-                diff_view.draw(renderer, area, input.scroll_delta, input.scroll_delta_x, seconds, mouse, self.home_path, &self.settings, self.cursorLookFor(pane, app));
+                diff_view.draw(renderer, area, input.scroll_delta, input.scroll_delta_x, seconds, mouse, self.home_path, &self.variables, self.cursorLookFor(pane, app));
             },
             .status => |*status_view| {
                 if (status_view.draw(renderer, area, input.scroll_delta, seconds, mouse)) |request| self.pending_open_from_status = request;
@@ -2320,9 +2364,9 @@ pub const Editor = struct {
                 if (results_view.draw(renderer, area, input.scroll_delta, seconds, mouse)) |id| self.pending_open_from_results = id;
             },
             .graph => |*graph_view| {
-                // The graph settings; when fitting boxes changes, every box is sized again.
-                const fits = self.settings.get(graph_view_module.fit_boxes);
-                graph_view.opens_boxes = self.settings.get(graph_view_module.open_boxes);
+                // The graph variables; when fitting boxes changes, every box is sized again.
+                const fits = self.variables.get(graph_view_module.fit_boxes);
+                graph_view.opens_boxes = self.variables.get(graph_view_module.open_boxes);
                 if (graph_view.fits_boxes != fits) {
                     graph_view.fits_boxes = fits;
                     graph_view.is_laid_out = false;
@@ -2367,11 +2411,11 @@ pub const Editor = struct {
         }
         // The minimap lies over the text's right edge, in place of the scrollbar,
         // when there's room for it. It gets the mouse before the text.
-        const shows_minimap = self.settings.get(minimap.shown_setting) and text_area.width > 6 * theme.minimap_width;
+        const shows_minimap = self.variables.get(minimap.variable) and text_area.width > 6 * theme.minimap_width;
         const minimap_area: kit.Rect = .{ .x = text_area.x + text_area.width - theme.minimap_width, .y = text_area.y, .width = theme.minimap_width, .height = text_area.height };
         text_view.overlay_width = if (shows_minimap) theme.minimap_width else 0;
-        text_view.settings = &self.settings;
-        if (self.settings.get(text_view_module.git_gutter) and text_view.file.git_gutter.state == .unknown) self.fetchStagedCopy(text_view.file);
+        text_view.variables = &self.variables;
+        if (self.variables.get(text_view_module.git_gutter) and text_view.file.git_gutter.state == .unknown) self.fetchStagedCopy(text_view.file);
         if (shows_minimap) {
             const column = text_view.minimapColumn(self.minimap_font);
             if (pane.minimap.handleMouse(minimap_area, &column, mouse)) |map_row| text_view.centerOnLine(column.fileLine(map_row));
@@ -2384,7 +2428,7 @@ pub const Editor = struct {
         // ---- Call links: a click on a call's dot ----
 
         // Only with call links on (and only then is the project indexed for them).
-        const index = if (self.settings.get(call_links_module.enabled) and text_view.file.language == .zig) self.projectIndexFor(text_view) else null;
+        const index = if (self.variables.get(call_links_module.variable) and code_index.readerFor(text_view.file.language) != null) self.projectIndexFor(text_view) else null;
         var text_mouse = mouse;
         if (index) |code| if (mouse.left_button_was_pressed) {
             var dots_buffer: [call_links_module.max_dots]call_links_module.Dot = undefined;
@@ -2537,6 +2581,12 @@ pub const Editor = struct {
         else
             "";
         const language = if (pane.shows.view == .text) pane.shows.view.text.language.displayName() orelse "" else "";
+        // A file that's out of step with the disk says so, after its name.
+        const disk_note: []const u8 = if (pane.shows.view == .text) switch (pane.shows.view.text.disk_status) {
+            .in_step => "",
+            .changed => "changed on disk",
+            .deleted => "deleted on disk",
+        } else "";
 
         const font = self.code_font;
         const bold = self.code_bold_font;
@@ -2545,6 +2595,7 @@ pub const Editor = struct {
         var items = [_]kit.layout.Item{
             .{ .size = font.measureLineWidth(status) },
             .{ .size = name_width, .minimum = @min(name_width, 8 * space), .shrink_order = 1 },
+            .{ .size = font.measureLineWidth(disk_note), .shrink_order = 4 },
             .{ .size = 0, .grow = 1 },
             .{ .size = font.measureLineWidth(line), .shrink_order = 3 },
             .{ .size = font.measureLineWidth(language), .shrink_order = 2 },
@@ -2557,8 +2608,11 @@ pub const Editor = struct {
         var fitted_buffer: [512]u8 = undefined;
         const fitted_name = kit.fitText(&fitted_buffer, name, bold, items[1].length + 0.5, .middle);
         renderer.drawText(bold, fitted_name, left + items[1].start, text_top, text_color);
-        // The line and language go whole or not at all.
-        for ([_]usize{ 3, 4 }, [_][]const u8{ line, language }) |item_number, text| {
+        // The disk note, line and language go whole or not at all.
+        if (disk_note.len > 0 and items[2].isShown() and items[2].length + 0.5 >= items[2].size) {
+            renderer.drawText(font, disk_note, @round(left + items[2].start), text_top, theme.warning);
+        }
+        for ([_]usize{ 4, 5 }, [_][]const u8{ line, language }) |item_number, text| {
             const item = items[item_number];
             if (item.length + 0.5 < item.size or !item.isShown()) continue;
             renderer.drawText(font, text, @round(left + item.start), text_top, theme.title_text);
@@ -2589,10 +2643,12 @@ pub const Editor = struct {
 };
 
 test "every Editor field is saved in a session, or deliberately left out" {
-    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "settings" }, &.{
+    session.expectEveryFieldDecided(Editor, &.{ "layout", "selected", "buffers", "command_history", "variables" }, &.{
         // Set up again when it starts.
         "allocator",
         "io",
+        // Worked out again from the variables on the first frame.
+        "features",
         "code_font",
         "code_bold_font",
         "title_font",
@@ -2619,7 +2675,7 @@ test "every Editor field is saved in a session, or deliberately left out" {
         // Built again in the background; links point at panes and buffers by address.
         "projects",
         "config_path",
-        "window_was_focused",
+        "window_was_focused", "seconds_since_disk_check",
         "pending_project_symbols",
         "selected_text",
         "call_links",

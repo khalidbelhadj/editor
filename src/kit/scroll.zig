@@ -7,6 +7,9 @@
 const std = @import("std");
 const glideTowards = @import("animation.zig").glideTowards;
 
+/// The scroll position of one scrollable area, along one direction: where it's been
+/// scrolled to (the target) and where it's drawn (gliding after it). Whatever scrolls
+/// keeps its own, like each text view (two: down and across), dired buffer, or panel.
 pub const Scroll = struct {
     /// Where the user has scrolled to. Input moves this straight away.
     target_offset_in_points: f32 = 0,

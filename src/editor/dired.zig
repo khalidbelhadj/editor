@@ -17,6 +17,14 @@ const Command = command.Command;
 const Context = command.Context;
 const bind = command.bind;
 
+/// One directory open as a buffer: a buffer in the buffer list (C-x b) whose contents
+/// are a directory rather than a file, like Emacs's dired buffers. Opening another
+/// directory makes another `Dired`; opening the same one again finds the existing one.
+///
+/// It holds the directory's path, the entries read from it (`listing`, read again with
+/// g), which entry is selected, and how far it's scrolled. It's one buffer, not dired
+/// in general: the commands and keys shared by every directory buffer are `commands`
+/// and `keymap` below.
 pub const Dired = struct {
     allocator: std.mem.Allocator,
     /// Absolute, no trailing slash (except "/").
@@ -101,7 +109,8 @@ pub const Dired = struct {
     ) MouseOutcome {
         const line_height = font.line_height_in_points;
         const character_width = draw_helpers.characterWidth(font);
-        const left = theme.side_padding;
+        // From the pane's left edge (the pane can be anywhere in the window).
+        const left = area.x + theme.side_padding;
         const entry_count: f32 = @floatFromInt(self.listing.entries.len);
         const content_height = 2 * theme.top_padding + (header_line_count + entry_count) * line_height;
 
@@ -194,13 +203,19 @@ fn rowIndexAt(position_from_first_row: f32, line_height: f32) usize {
 
 // ---- Commands ----
 
+/// The commands for a directory buffer (bound in `keymap` below, and in M-x).
 pub const commands = struct {
     pub const next_line = Command{ .name = "directory-next", .description = "Move to the next entry", .run = nextLine };
     pub const previous_line = Command{ .name = "directory-previous", .description = "Move to the previous entry", .run = previousLine };
     pub const find_file = Command{ .name = "directory-open", .description = "Open the selected file or directory", .run = findFile };
+    pub const back = Command{ .name = "directory-back", .description = "Go back to what was shown before", .run = back_ };
     pub const up_directory = Command{ .name = "directory-up", .description = "Show the parent directory", .run = upDirectory };
     pub const revert = Command{ .name = "reload-file", .description = "Read the directory again", .run = revertDirectory };
 
+
+    fn back_(context: *Context) !void {
+        context.editor.goBack();
+    }
     fn dired(context: *Context) ?*Dired {
         return context.editor.focusedDired();
     }
@@ -247,5 +262,7 @@ pub const keymap = [_]command.Binding{
     bind("<up>", &commands.previous_line),
     bind("RET", &commands.find_file),
     bind("^", &commands.up_directory),
+    bind("-", &commands.up_directory),
+    bind("q", &commands.back),
     bind("g", &commands.revert),
 };

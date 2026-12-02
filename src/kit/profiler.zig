@@ -82,8 +82,13 @@ fn ticksPerSecond() f64 {
 
 // ---- Sections and zones ----
 
+/// Whether an `Entry` is a section (a line on the frame chart) or a zone (a function,
+/// in the list of what's slowest).
 pub const Kind = enum { section, zone };
 
+/// One named section or zone the profiler times: registered the first time it runs and
+/// kept for the whole run, at most `max_entries` of them (`allEntries` lists them). Its
+/// number indexes each frame's times.
 pub const Entry = struct {
     name: []const u8,
     kind: Kind,
@@ -218,6 +223,9 @@ pub const DrawCounts = struct {
 
 pub const unknown_gpu_time = std.math.maxInt(u32);
 
+/// What the profiler kept about one frame: its number, how long it took in all and
+/// working, the GPU's time, and what was drawn. The last `history_length` are kept
+/// (`frameAt`); each section and zone's times for the frame are kept beside them.
 pub const Frame = struct {
     number: u64,
     /// From the end of the frame before to the end of this one: everything, waiting included.
@@ -399,6 +407,8 @@ pub fn collectGpuTimes() void {
 
 // ---- The process, every half second ----
 
+/// The process's CPU, memory and GPU use and the frame rate, measured every half second;
+/// the last five minutes of them are kept (`sampleAt`), for the overlay's long charts.
 pub const Sample = struct {
     /// Of one core: 100 is one core busy the whole time.
     cpu_percent: f32,

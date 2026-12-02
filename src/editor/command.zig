@@ -10,6 +10,10 @@ const std = @import("std");
 const keys = @import("keys.zig");
 const Editor = @import("editor.zig").Editor;
 
+/// One command: its name (for M-x and messages), a line saying what it does, and the
+/// function that runs it. Each is a constant declared next to the feature it belongs to
+/// (in that file's `commands`), so there's exactly one of each for the whole program, and
+/// keymaps and M-x point at it.
 pub const Command = struct {
     /// Like "find-file": for M-x, help, and messages.
     name: []const u8,
@@ -66,6 +70,8 @@ pub const Context = struct {
     }
 };
 
+/// One line of a keymap: a key sequence (like C-x C-f) and the command it runs. A keymap
+/// is a constant list of these, written with `bind`.
 pub const Binding = struct {
     keys: []const keys.Key,
     command: *const Command,

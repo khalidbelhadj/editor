@@ -13,6 +13,9 @@ pub fn reportSdlFailure(failed_function_name: []const u8) error{SdlFailure} {
     return error.SdlFailure;
 }
 
+/// How to set up the window, given once to `App.init`: its title, size and place, the
+/// colour it's cleared to, and a couple of macOS choices (a custom title bar, freeing the
+/// Cmd keys from the menu).
 pub const AppOptions = struct {
     title: [*:0]const u8 = "kit",
     width_in_points: i32 = 960,
@@ -48,6 +51,13 @@ pub const Frame = struct {
 /// More than enough for one frame, even with fast typing and key repeat.
 const max_input_events_per_frame = 256;
 
+/// The running app: one per program (main.zig makes it), owning the window, the GPU
+/// device and the `Renderer`, and running the frame loop (`run`).
+///
+/// Besides those, it holds what the app reads each frame: the window's size and focus,
+/// the mouse, scrolling, the key presses and typed characters since the last frame
+/// (`inputEvents`), and the time since the last frame. It also loads images and fonts,
+/// and sets the mouse pointer.
 pub const App = struct {
     window: *c.SDL_Window,
     gpu_device: *c.SDL_GPUDevice,
@@ -269,6 +279,7 @@ pub const App = struct {
     fn collectEvents(self: *App) bool {
         var event: c.SDL_Event = undefined;
         defer self.mouse.command_held = c.SDL_GetModState() & c.SDL_KMOD_GUI != 0;
+        defer self.mouse.space_held = c.SDL_GetKeyboardState(null)[c.SDL_SCANCODE_SPACE];
         while (c.SDL_PollEvent(&event)) {
             if (event.type == c.SDL_EVENT_QUIT) return false;
             // Text produced by a key pressed with Ctrl or Cmd held (say, a space from
@@ -305,6 +316,7 @@ pub const App = struct {
             if (event.type == c.SDL_EVENT_MOUSE_BUTTON_UP and event.button.button == c.SDL_BUTTON_LEFT) {
                 self.mouse.left_button_is_down = false;
             }
+            if (event.type == c.SDL_EVENT_PINCH_UPDATE) self.mouse.pinch_scale *= event.pinch.scale;
             if (event.type == c.SDL_EVENT_MOUSE_WHEEL) {
                 // On macOS, SDL reports trackpad scrolling as the distance in points times 0.1.
                 // Undo that so content moves exactly as far as your fingers do.
@@ -378,6 +390,7 @@ pub const App = struct {
         self.input_event_count = 0;
         self.scroll_delta_y_in_points = 0;
         self.scroll_delta_x_in_points = 0;
+        self.mouse.pinch_scale = 1;
         self.mouse.left_button_was_pressed = false;
 
         // 3. Draw everything the app added and send it to the screen.

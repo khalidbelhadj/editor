@@ -5,6 +5,8 @@ const std = @import("std");
 const kit = @import("kit");
 const c = kit.c;
 
+/// One file or directory in a `Listing`: its name (not its full path), and what stat
+/// says about it, for dired's columns and the file browser.
 pub const Entry = struct {
     name: []const u8,
     is_directory: bool,
@@ -21,6 +23,8 @@ pub const Listing = struct {
     entries: []Entry,
     arena: std.heap.ArenaAllocator,
 
+    /// What to leave in or out when reading a directory (dired and the file browser
+    /// each ask for different things).
     pub const Options = struct {
         /// Adds ".." at the top, for going up a directory (dired shows it; find-file doesn't).
         include_parent_entry: bool = false,
@@ -147,6 +151,37 @@ pub fn isDirectory(path: []const u8) bool {
     var details: c.struct_stat = undefined;
     if (c.stat(&path_z, &details) != 0) return false;
     return (details.st_mode & c.S_IFMT) == c.S_IFDIR;
+}
+
+// ---- Noticing a file change on disk ----
+
+/// What a file on disk looked like at one moment: when it was last written, to the
+/// nanosecond, and how long it was. If either differs later, something wrote the file in
+/// between. (Comparing the text itself would be surer, but means reading every open file
+/// every time; this is one stat.)
+pub const FileStamp = struct {
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+    size_in_bytes: i64,
+
+    pub fn eql(a: FileStamp, b: FileStamp) bool {
+        return a.modified_seconds == b.modified_seconds and a.modified_nanoseconds == b.modified_nanoseconds and a.size_in_bytes == b.size_in_bytes;
+    }
+};
+
+/// The file at `path`, as it is now; null if there's nothing there (or it can't be read).
+pub fn fileStamp(path: []const u8) ?FileStamp {
+    var path_z: [c.PATH_MAX]u8 = undefined;
+    if (path.len == 0 or path.len >= path_z.len) return null;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    var details: c.struct_stat = undefined;
+    if (c.stat(&path_z, &details) != 0) return null;
+    return .{
+        .modified_seconds = @intCast(details.st_mtimespec.tv_sec),
+        .modified_nanoseconds = @intCast(details.st_mtimespec.tv_nsec),
+        .size_in_bytes = @intCast(details.st_size),
+    };
 }
 
 /// Shows the home directory as "~", like shells and Emacs do. Directories get a trailing

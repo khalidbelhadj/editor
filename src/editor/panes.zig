@@ -19,6 +19,15 @@ const OpenBuffer = editor_module.OpenBuffer;
 const TextView = @import("text_view.zig").TextView;
 const minimap = @import("minimap.zig");
 
+/// One rectangle of the window, showing one open buffer (`shows`), like an Emacs window.
+/// When that buffer is a file, the pane has its own `TextView` of it (cursor, mark,
+/// scroll), so two panes can show one file at different places; for anything else, it
+/// only points at the shared buffer. It also keeps its minimap's mouse state.
+///
+/// There's one per pane on screen: the editor makes the first when it starts and another
+/// each time the window is split (C-x 3, C-x 2), allocated so the tree and
+/// `Editor.selected` can point at it. The layout tree owns it from then on, and closing
+/// the pane (C-x 0) frees it.
 pub const Pane = struct {
     allocator: std.mem.Allocator,
     shows: *OpenBuffer,
@@ -47,10 +56,16 @@ pub const Pane = struct {
         if (self.text_view) |*view| view.deinit();
         self.text_view = null;
         self.shows = buffer;
-        if (buffer.view == .text) self.text_view = try TextView.init(self.allocator, &buffer.view.text, font);
+        if (buffer.view == .text) {
+            self.text_view = try TextView.init(self.allocator, &buffer.view.text, font);
+            // What `fold-on-open` names, folded once its syntax tree's ready.
+            self.text_view.?.folds_on_open_pending = true;
+        }
     }
 };
 
+/// Which way a split divides its space: two halves side by side (C-x 3), or one above the
+/// other (C-x 2).
 pub const Direction = enum { side_by_side, stacked };
 
 /// A node of the tree: a pane, or a split into two halves.
@@ -58,6 +73,8 @@ pub const Layout = union(enum) {
     pane: *Pane,
     split: Split,
 
+    /// A node that divides its space in two, which way and how much to each side, with
+    /// the two halves below it in the tree (each a pane or another split).
     pub const Split = struct {
         direction: Direction,
         /// How much of the space the first half gets.
@@ -99,6 +116,8 @@ pub fn panesInOrder(node: *const Layout, list: *std.ArrayList(*Pane), allocator:
     }
 }
 
+/// A pane and the rectangle it fills on screen, worked out by `place`. Made fresh each
+/// frame, for drawing the panes and sending the mouse to the right one.
 pub const Placed = struct { pane: *Pane, rect: kit.Rect };
 
 /// The line between a split's two halves, which can be dragged to resize them.

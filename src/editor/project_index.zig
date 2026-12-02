@@ -1,7 +1,7 @@
 //! A project's code index (code_index.zig): which lines make calls, and which functions
 //! they lead to, and every function and type for C-x p i. Reading a whole project takes a
 //! moment, so it's built on a thread of its own, the first time it's wanted, and again
-//! after one of the project's Zig files is saved. Until the first build is done there's
+//! after one of the project's source files (in a language the index reads) is saved. Until the first build is done there's
 //! simply no index (and no dots beside calls).
 //!
 //! A graph borrowing an index holds it (`Index.hold`), so a rebuild can replace the
@@ -11,6 +11,10 @@ const std = @import("std");
 const code_index = @import("code_index.zig");
 const grammars = @import("grammars.zig");
 
+/// The code index for one project: each `Project` has one, and it lives as long as the
+/// project. It holds the latest finished index (if any), the build running on its thread
+/// (if any), and whether to build again or not try again. `poll` is called once a frame
+/// (through `Projects.poll`) to take a finished build.
 pub const ProjectIndex = struct {
     allocator: std.mem.Allocator,
     /// The project's folder (its project's, which outlives it).
@@ -49,10 +53,10 @@ pub const ProjectIndex = struct {
         if (self.index == null and self.job == null and !self.failed) self.start();
     }
 
-    /// A file was saved: if it's one of the project's Zig files (and the project's been
-    /// indexed), the index is built again.
+    /// A file was saved: if it's one of the project's source files, in a language the
+    /// index reads (and the project's been indexed), the index is built again.
     pub fn fileSaved(self: *ProjectIndex, path: []const u8) void {
-        if (!isUnder(path, self.root) or !std.mem.endsWith(u8, path, ".zig")) return;
+        if (!isUnder(path, self.root) or code_index.readerForPath(path) == null) return;
         if (self.index == null and self.job == null and !self.failed) return; // never wanted
         self.failed = false;
         if (self.job != null) {
@@ -83,10 +87,12 @@ pub const ProjectIndex = struct {
 
     fn start(self: *ProjectIndex) void {
         const registry = grammars.active orelse return;
-        // Without the Zig grammar there's nothing to read the code with (yet): it's
-        // asked for again once it's installed.
-        const grammar = registry.forLanguage(.zig) orelse return;
-        self.job = Job.start(self.allocator, self.root, grammar) catch null;
+        // Without a grammar for any language the index reads, there's nothing to read the
+        // code with (yet): it's asked for again once one's installed.
+        var buffer: [code_index.readers.len]code_index.LanguageToRead = undefined;
+        const languages = code_index.languagesToRead(registry, &buffer);
+        if (languages.len == 0) return;
+        self.job = Job.start(self.allocator, self.root, languages) catch null;
         if (self.job == null) self.failed = true;
     }
 };
@@ -97,14 +103,17 @@ const Job = struct {
     allocator: std.mem.Allocator,
     thread: std.Thread,
     root: []u8,
-    grammar: *const grammars.Grammar,
+    /// The languages to read, with their grammars (loaded on the main thread first).
+    languages: [code_index.readers.len]code_index.LanguageToRead,
+    language_count: usize,
     done: std.atomic.Value(bool) = .init(false),
     built: ?*code_index.Index = null,
 
-    fn start(allocator: std.mem.Allocator, root: []const u8, grammar: *const grammars.Grammar) !*Job {
+    fn start(allocator: std.mem.Allocator, root: []const u8, languages: []const code_index.LanguageToRead) !*Job {
         const self = try allocator.create(Job);
         errdefer allocator.destroy(self);
-        self.* = .{ .allocator = allocator, .thread = undefined, .root = try allocator.dupe(u8, root), .grammar = grammar };
+        self.* = .{ .allocator = allocator, .thread = undefined, .root = try allocator.dupe(u8, root), .languages = undefined, .language_count = languages.len };
+        @memcpy(self.languages[0..languages.len], languages);
         errdefer allocator.free(self.root);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
@@ -112,7 +121,7 @@ const Job = struct {
 
     fn run(self: *Job) void {
         defer self.done.store(true, .release);
-        self.built = code_index.Index.build(self.allocator, self.root, self.grammar) catch null;
+        self.built = code_index.Index.build(self.allocator, self.root, self.languages[0..self.language_count]) catch null;
     }
 
     /// Waits for the thread, frees the job, and hands over what it built.

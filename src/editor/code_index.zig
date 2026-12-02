@@ -1,41 +1,125 @@
-//! An index of a Zig project's code, read with tree-sitter: every struct (and union and
-//! enum) with its fields' types, every function with its parameters and return type,
-//! and every call inside each function, worked out to the function it calls where the
-//! code says enough. The graph view (graph_view.zig) is built from it.
+//! An index of a project's code, read with tree-sitter: every type (a struct, a class,
+//! an enum...) with its fields' types, every function with its parameters and return
+//! type, and every call inside each function, worked out to the function it calls where
+//! the code says enough. The graph view (graph_view.zig) and call links are built from it.
 //!
-//! Working out which function a call means follows the types Zig writes down:
+//! This file is the part that's the same for every language: what's kept, building it
+//! from a project's files, and the ways of working out what a name or a call means. Each
+//! language has a reader of its own that knows its syntax (code_reader_zig.zig,
+//! code_reader_java.zig), and tells the index what each file declares, then what each
+//! function calls, using what's here:
 //!
-//!   self.foo()               a method of the type `self` is (its parameter: self: *Editor)
+//!   first pass    the reader's `readDeclarations`, for each file: its types, fields,
+//!                 functions and imports (`Declarations`)
+//!   second pass   the reader's `readBody`, for each function: its locals and calls,
+//!                 worked out with the index's help (`BodyReader`)
+//!
+//! Working out which function a call means follows the types the code writes down:
+//!
+//!   self.foo(), this.foo()   a method of the type the function's in (or a supertype's)
 //!   Editor.init()            the named type's
-//!   text_view.setCursor()    the declared type of the parameter or local variable
+//!   view.setCursor()         the declared type of the parameter, local or field
 //!   a.b.c.foo()              each field's declared type, along the chain
-//!   foo()                    the enclosing type's (or the file's)
+//!   foo()                    the enclosing type's (or an outer one's, or the file's)
 //!   x.foo(), x unknown       the only function named foo in the project, if there's one
 //!
-//! A local variable's type is the one it's declared with, or the type the function it's
-//! set from returns (`const view = try TextView.init(...)`). A name a few functions share
-//! keeps them all, as uncertain. What it can't tell, like a call through a function
-//! pointer (`command.run(...)`), is left unresolved. Calls to anything outside the
-//! project (std, C libraries: no function in the project has the name) are left out.
+//! A name a few functions share keeps them all, as uncertain. What can't be told, like a
+//! call through a function pointer, is left unresolved. Calls to anything outside the
+//! project (a standard library, a C library: no function in the project has the name, or
+//! it's called on something of a type from outside) are left out.
+//!
+//! Adding a language: write its reader (see code_reader_java.zig for one), add it to
+//! `readers`, and its files are indexed wherever its grammar is installed.
 
 const std = @import("std");
 const kit = @import("kit");
 const c = kit.c;
 const grammars = @import("grammars.zig");
+const syntax = @import("syntax.zig");
 const files_under = @import("files_under.zig");
 
-/// A struct, union, enum or opaque type, or a file (whose top level is a struct too).
+// ---- Languages ----
+
+/// What the index needs from a language to read its code: which files are its, and how
+/// to read their declarations and their functions' bodies. One per language, in
+/// `readers`; each in a file of its own (code_reader_<language>.zig).
+pub const Reader = struct {
+    language: syntax.Language,
+    /// Its source files' endings (".zig", ".java").
+    extensions: []const []const u8,
+    /// Whether a file's top level is a type of its own, found by the file's name (a Zig
+    /// file is a struct: `editor` in editor.zig). A Java file isn't: it holds classes,
+    /// one usually named like the file, which is the one a name means.
+    file_is_a_type: bool,
+    /// The first pass, for each file: tells `declarations` about every type, field,
+    /// function and import in the file, from its syntax tree's top node.
+    readDeclarations: *const fn (declarations: *Declarations, root: c.TSNode) error{OutOfMemory}!void,
+    /// The second pass, for each function with a body: walks the body, telling `body`
+    /// about its locals and calls (`BodyReader.recordCall`).
+    readBody: *const fn (body: *BodyReader, node: c.TSNode) error{OutOfMemory}!void,
+};
+
+/// Every language the index can read.
+pub const readers = [_]*const Reader{
+    &@import("code_reader_zig.zig").reader,
+    &@import("code_reader_java.zig").reader,
+};
+
+/// The reader for a language, if the index can read it.
+pub fn readerFor(language: syntax.Language) ?*const Reader {
+    for (readers) |reader| {
+        if (reader.language == language) return reader;
+    }
+    return null;
+}
+
+/// The reader for a file, by its ending, if the index can read it.
+pub fn readerForPath(path: []const u8) ?*const Reader {
+    for (readers) |reader| {
+        for (reader.extensions) |extension| {
+            if (std.mem.endsWith(u8, path, extension)) return reader;
+        }
+    }
+    return null;
+}
+
+/// A language to read, with the grammar to parse it with.
+pub const LanguageToRead = struct {
+    reader: *const Reader,
+    grammar: *const grammars.Grammar,
+};
+
+/// The languages the index can read whose grammars are installed, into `buffer`.
+/// Loads the grammars, so it's for the main thread; a build then reads with them.
+pub fn languagesToRead(registry: *grammars.Registry, buffer: *[readers.len]LanguageToRead) []LanguageToRead {
+    var count: usize = 0;
+    for (readers) |reader| {
+        const grammar = registry.forLanguage(reader.language) orelse continue;
+        buffer[count] = .{ .reader = reader, .grammar = grammar };
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
+// ---- What's kept ----
+
+/// A type with fields and functions: a struct, union, enum, class, interface or record,
+/// or a file (whose top level holds what's declared in it).
 pub const Container = struct {
     name: []const u8,
     file: usize,
     /// The container it's declared in (null for a file).
     parent: ?usize,
     fields: std.ArrayList(Field) = .empty,
+    /// The types it extends or implements, by name (Java's `extends Node`): a method or
+    /// field not found in it is looked for in these.
+    supertypes: std.ArrayList([]const u8) = .empty,
     /// What it is, and the line (from 0) it's declared on (0 for a file).
     kind: Kind = .file,
     line: usize = 0,
 
-    pub const Kind = enum { file, @"struct", @"union", @"enum", @"opaque" };
+    /// Which kind of container it is: a whole file, or a type declared in one.
+    pub const Kind = enum { file, @"struct", @"union", @"enum", @"opaque", class, interface, record };
 };
 
 /// A field, parameter or local variable: its name, and the name of its type (with any
@@ -50,8 +134,27 @@ pub const Field = struct {
     /// value (`= 0`), if it has one.
     type_text: ?[]const u8 = null,
     default_value: ?[]const u8 = null,
+    /// For a parameter: it takes any number of values (Java's `String... parts`).
+    is_variadic: bool = false,
 };
 
+/// What a name a file imports stands for (Zig's `const draw = @import("draw.zig")`).
+pub const Import = union(enum) {
+    /// Another of the project's files, by its path as written: that file's top level.
+    project_file: []const u8,
+    /// Something outside the project (Zig's std): calls through it aren't recorded.
+    outside,
+    /// A module the index can't see into (one of Zig's build modules, like "kit").
+    module,
+    /// A class by its full name (Java's `import org.w3c.dom.Document`): the project's if
+    /// its package is one of the project's, otherwise from outside it (so `Document`
+    /// there isn't the project's own Document).
+    qualified: []const u8,
+};
+
+/// One source file of the project, as the index read it: its path, its whole text and
+/// where each line starts (kept, so boxes in the graph can show the code), the container
+/// that is its top level, and its imports. One per file, in `Index.files`.
 pub const File = struct {
     /// Relative to the project's root, like "src/editor/editor.zig".
     path: []const u8,
@@ -59,15 +162,21 @@ pub const File = struct {
     /// Where each line starts, in bytes.
     line_starts: []const usize,
     container: usize,
-    /// Where it imports other modules: `const std = @import("std")` maps "std" to "std".
-    imports: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// What the names it imports stand for, by name.
+    imports: std.StringHashMapUnmanaged(Import) = .empty,
+    /// The package (namespace) it declares its contents in, if its language has them
+    /// (Java's `package org.jsoup.nodes;`).
+    package: ?[]const u8 = null,
 };
 
+/// One function declared in the project (a method, a constructor): where it is (file,
+/// container, lines), its parameters and return type, and which of `Index.calls` are the
+/// calls in its body. In `Index.functions`.
 pub const Function = struct {
     name: []const u8,
     file: usize,
     container: usize,
-    /// Its lines in the file (from 0), from `fn` (or `pub fn`) to the closing brace.
+    /// Its lines in the file (from 0), from its first line to its closing brace.
     first_line: usize,
     last_line: usize,
     parameters: []const Field,
@@ -92,10 +201,13 @@ pub const Resolution = enum {
     external,
 };
 
+/// One call inside a function's body: where it is, what it says, and the project's
+/// functions it was worked out to call (and how sure that is). Calls to anything outside
+/// the project aren't recorded. In `Index.calls`, each function's calls together.
 pub const Call = struct {
-    /// Its line in the file (from 0).
+    /// Its line in the file (from 0): the line the called name is on.
     line: usize,
-    /// What's called, as written: "self.file.buffer.replace".
+    /// What's called, as written: "self.file.buffer.replace", "Node::remove".
     text: []const u8,
     /// The functions it calls (one, unless ambiguous; none if unknown).
     targets: []const usize,
@@ -110,6 +222,9 @@ pub const CallSite = struct {
     function: usize,
 };
 
+/// Counts from one build of the index: how many files, functions and calls it found, and
+/// how many calls were worked out each way (see `Resolution`). Shown in a message when
+/// M-x graph-view opens.
 pub const Stats = struct {
     files: usize = 0,
     functions: usize = 0,
@@ -121,8 +236,25 @@ pub const Stats = struct {
 };
 
 /// A name a few functions can share before it's given up on (too many to be useful).
-const max_ambiguous_targets = 3;
+pub const max_ambiguous_targets = 3;
 
+/// How far up a chain of supertypes a method or field is looked for (a cycle, which
+/// shouldn't compile, can't loop forever).
+const max_supertype_depth = 8;
+
+// ---- The index ----
+
+/// The index of one project's code: built once by reading and parsing every file under
+/// the project's folder in a language it can read, and not changed after that (apart
+/// from `call_sites`, filled in as they're asked for). Each project has one at a time,
+/// built in the background (see project_index.zig); saving one of its files builds a new
+/// one to replace it. A graph view opened with M-x graph-view builds one of its own.
+///
+/// It holds every file, every container (files and the types in them), every function,
+/// and every call in those functions, in flat lists that refer to each other by index,
+/// with lookups by name, and counts of what it found (`stats`). Everything lives in one
+/// arena. It's on the heap and shared: whoever built it and each graph that borrows it
+/// hold it (`hold` and `release`), and the last to let go frees it.
 pub const Index = struct {
     arena: std.heap.ArenaAllocator,
     root: []const u8,
@@ -132,9 +264,13 @@ pub const Index = struct {
     calls: std.ArrayList(Call) = .empty,
     functions_by_name: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
     containers_by_name: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
+    /// Every package the project's files declare (see `File.package`).
+    packages: std.StringHashMapUnmanaged(void) = .empty,
     stats: Stats = .{},
-    /// While building: each function's node (its tree lives until the build's done).
-    function_nodes: std.ArrayList(c.TSNode) = .empty,
+    /// While building: each function's body (null for one without, like an interface's
+    /// method), and which reader reads it. Their trees live until the build's done.
+    function_bodies: std.ArrayList(?c.TSNode) = .empty,
+    function_readers: std.ArrayList(*const Reader) = .empty,
     /// How many hold it: whoever built it, plus each graph that's borrowed it (`hold`).
     /// The last to `release` it frees it, so a graph's boxes (slices of its files) stay
     /// good after the editor has moved on to a newer index.
@@ -143,8 +279,9 @@ pub const Index = struct {
     /// `callSitesIn`). Only used on the main thread, once the index is built.
     call_sites: std.AutoHashMapUnmanaged(usize, []const CallSite) = .empty,
 
-    /// Reads and indexes every .zig file under `root` (skipping what git ignores).
-    pub fn build(allocator: std.mem.Allocator, root: []const u8, grammar: *const grammars.Grammar) !*Index {
+    /// Reads and indexes every file under `root` (skipping what git ignores) in one of
+    /// `languages`.
+    pub fn build(allocator: std.mem.Allocator, root: []const u8, languages: []const LanguageToRead) !*Index {
         const self = try allocator.create(Index);
         errdefer allocator.destroy(self);
         self.* = .{ .arena = std.heap.ArenaAllocator.init(allocator), .root = undefined };
@@ -154,7 +291,6 @@ pub const Index = struct {
 
         const parser = c.ts_parser_new() orelse return error.OutOfMemory;
         defer c.ts_parser_delete(parser);
-        if (!c.ts_parser_set_language(parser, grammar.language)) return error.IncompatibleGrammar;
 
         var listing = try files_under.listFilesUnder(allocator, root);
         defer listing.deinit();
@@ -163,27 +299,35 @@ pub const Index = struct {
             for (trees.items) |tree| c.ts_tree_delete(tree);
             trees.deinit(allocator);
         }
-        // First pass: what's declared where.
+
+        // ---- First pass: what's declared where ----
+
         for (listing.entries) |entry| {
-            if (entry.is_directory or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+            if (entry.is_directory) continue;
+            const language = for (languages) |language| {
+                if (readerForPath(entry.name) == language.reader) break language;
+            } else continue;
+            if (!c.ts_parser_set_language(parser, language.grammar.language)) return error.IncompatibleGrammar;
             const text = try readFile(memory, root, entry.name) orelse continue;
             const tree = c.ts_parser_parse_string(parser, null, text.ptr, @intCast(text.len)) orelse continue;
             try trees.append(allocator, tree);
             const file_index = self.files.items.len;
-            const container = try self.addContainer(fileStem(entry.name), file_index, null);
+            const container = try self.addContainer(fileStem(entry.name), file_index, null, language.reader.file_is_a_type);
             try self.files.append(memory, .{ .path = try memory.dupe(u8, entry.name), .text = text, .line_starts = try lineStarts(memory, text), .container = container });
-            try self.collectDeclarations(file_index, c.ts_tree_root_node(tree), container);
+            var declarations: Declarations = .{ .index = self, .file = file_index, .reader = language.reader };
+            try language.reader.readDeclarations(&declarations, c.ts_tree_root_node(tree));
         }
-        // Second pass: every call in every function, worked out.
+
+        // ---- Second pass: every call in every function, worked out ----
+
         var locals: std.ArrayList(Local) = .empty;
         defer locals.deinit(allocator);
-        for (self.functions.items, self.function_nodes.items, 0..) |*function, node, function_index| {
-            const body = c.ts_node_child_by_field_name(node, "body", 4);
-            if (c.ts_node_is_null(body)) continue;
-            function.first_call = self.calls.items.len;
+        for (self.function_bodies.items, self.function_readers.items, 0..) |maybe_body, reader, function_index| {
+            const body = maybe_body orelse continue;
+            self.functions.items[function_index].first_call = self.calls.items.len;
             locals.clearRetainingCapacity();
-            var walker: BodyWalker = .{ .index = self, .function = function_index, .locals = &locals, .allocator = allocator };
-            try walker.walk(body);
+            var body_reader: BodyReader = .{ .index = self, .function = function_index, .locals = &locals, .allocator = allocator };
+            try reader.readBody(&body_reader, body);
             self.functions.items[function_index].call_count = self.calls.items.len - self.functions.items[function_index].first_call;
         }
         self.stats.files = self.files.items.len;
@@ -215,6 +359,8 @@ pub const Index = struct {
         self.holders -= 1;
         if (self.holders == 0) self.destroy(allocator);
     }
+
+    // ---- Looking things up (for the graph and call links) ----
 
     /// The file at `full_path` (an absolute path), if it's one of the project's.
     pub fn fileAt(self: *const Index, full_path: []const u8) ?usize {
@@ -262,10 +408,11 @@ pub const Index = struct {
     }
 
     /// The name a call ends with, as it's written: "self.file.buffer.replace" is
-    /// "replace". It's what's looked for on the line, and what's underlined.
+    /// "replace", "Node::remove" is "remove", "new Element" is "Element". It's what's
+    /// looked for on the line, and what's underlined.
     pub fn calledName(call: Call) []const u8 {
-        const dot = std.mem.lastIndexOfScalar(u8, call.text, '.') orelse return call.text;
-        return call.text[dot + 1 ..];
+        const last_separator = std.mem.lastIndexOfAny(u8, call.text, ".: ") orelse return call.text;
+        return call.text[last_separator + 1 ..];
     }
 
     /// The full path of a function's file.
@@ -336,6 +483,19 @@ pub const Index = struct {
         return found;
     }
 
+    /// Where the program starts, to start a graph from: Zig's main in main.zig, or else
+    /// any function called main (Java's `public static void main`), outside tests if
+    /// there's one there.
+    pub fn findMain(self: *const Index) ?usize {
+        if (self.findTopLevel("main.zig", "main")) |found| return found;
+        const candidates = self.functions_by_name.get("main") orelse return null;
+        for (candidates.items) |index| {
+            const path = self.files.items[self.functions.items[index].file].path;
+            if (std.mem.indexOf(u8, path, "test") == null) return index;
+        }
+        return if (candidates.items.len > 0) candidates.items[0] else null;
+    }
+
     /// The function `name` in the file at `file_path` (relative to the root), as a method
     /// of `type_name` (null: at the file's top level). How a session names a function.
     pub fn findFunction(self: *const Index, file_path: []const u8, type_name: ?[]const u8, name: []const u8) ?usize {
@@ -362,105 +522,11 @@ pub const Index = struct {
         return found;
     }
 
-    // ---- First pass ----
-
-    fn addContainer(self: *Index, name: []const u8, file: usize, parent: ?usize) !usize {
-        const memory = self.arena.allocator();
-        const index = self.containers.items.len;
-        try self.containers.append(memory, .{ .name = name, .file = file, .parent = parent });
-        const entry = try self.containers_by_name.getOrPut(memory, name);
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(memory, index);
-        return index;
-    }
-
-    /// The declarations directly in a container (a file's top level, or a struct's
-    /// body): nested types (recursed into), fields, functions, and imports.
-    fn collectDeclarations(self: *Index, file: usize, node: c.TSNode, container: usize) !void {
-        const memory = self.arena.allocator();
-        const text = self.files.items[file].text;
-        for (0..c.ts_node_named_child_count(node)) |child_number| {
-            const child = c.ts_node_named_child(node, @intCast(child_number));
-            const kind = nodeKind(child);
-            if (std.mem.eql(u8, kind, "variable_declaration")) {
-                const name_node = firstNamedChildOfKind(child, "identifier") orelse continue;
-                const name = nodeText(text, name_node);
-                for (0..c.ts_node_named_child_count(child)) |part_number| {
-                    const part = c.ts_node_named_child(child, @intCast(part_number));
-                    if (isContainerDeclaration(nodeKind(part))) {
-                        const nested = try self.addContainer(name, file, container);
-                        const declaration_kind = nodeKind(part);
-                        self.containers.items[nested].kind = std.meta.stringToEnum(Container.Kind, declaration_kind[0 .. std.mem.indexOfScalar(u8, declaration_kind, '_') orelse declaration_kind.len]) orelse .@"struct";
-                        self.containers.items[nested].line = c.ts_node_start_point(child).row;
-                        try self.collectDeclarations(file, part, nested);
-                    } else if (importOf(text, part)) |imported| {
-                        try self.files.items[file].imports.put(memory, name, imported);
-                    }
-                }
-            } else if (std.mem.eql(u8, kind, "container_field")) {
-                const name_node = c.ts_node_child_by_field_name(child, "name", 4);
-                if (c.ts_node_is_null(name_node)) continue;
-                const type_node = c.ts_node_child_by_field_name(child, "type", 4);
-                // The default: the part after the name and the type (`= .{}`, `= 0`).
-                var default_value: ?[]const u8 = null;
-                const last = c.ts_node_named_child(child, c.ts_node_named_child_count(child) - 1);
-                if (!c.ts_node_eq(last, name_node) and (c.ts_node_is_null(type_node) or !c.ts_node_eq(last, type_node))) {
-                    default_value = nodeText(text, last);
-                }
-                try self.containers.items[container].fields.append(memory, .{
-                    .name = nodeText(text, name_node),
-                    .type_name = typeName(text, type_node),
-                    .has_type = !c.ts_node_is_null(type_node),
-                    .type_text = if (c.ts_node_is_null(type_node)) null else nodeText(text, type_node),
-                    .default_value = default_value,
-                });
-            } else if (std.mem.eql(u8, kind, "function_declaration")) {
-                try self.addFunction(file, child, container);
-            }
-        }
-    }
-
-    fn addFunction(self: *Index, file: usize, node: c.TSNode, container: usize) !void {
-        const memory = self.arena.allocator();
-        const text = self.files.items[file].text;
-        const name_node = c.ts_node_child_by_field_name(node, "name", 4);
-        if (c.ts_node_is_null(name_node)) return;
-        var parameters: std.ArrayList(Field) = .empty;
-        if (firstNamedChildOfKind(node, "parameters")) |list| {
-            for (0..c.ts_node_named_child_count(list)) |number| {
-                const parameter = c.ts_node_named_child(list, @intCast(number));
-                const parameter_name = c.ts_node_child_by_field_name(parameter, "name", 4);
-                if (c.ts_node_is_null(parameter_name)) continue;
-                const type_node = c.ts_node_child_by_field_name(parameter, "type", 4);
-                try parameters.append(memory, .{
-                    .name = nodeText(text, parameter_name),
-                    .type_name = typeName(text, type_node),
-                    .has_type = !c.ts_node_is_null(type_node),
-                });
-            }
-        }
-        const name = nodeText(text, name_node);
-        const index = self.functions.items.len;
-        try self.functions.append(memory, .{
-            .name = name,
-            .file = file,
-            .container = container,
-            .first_line = c.ts_node_start_point(node).row,
-            .last_line = c.ts_node_end_point(node).row,
-            .parameters = parameters.items,
-            .return_type = typeName(text, c.ts_node_child_by_field_name(node, "type", 4)),
-        });
-        try self.function_nodes.append(memory, node);
-        const entry = try self.functions_by_name.getOrPut(memory, name);
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
-        try entry.value_ptr.append(memory, index);
-    }
-
-    // ---- Second pass: working out types and calls ----
+    // ---- Working out types and calls (for the readers) ----
 
     /// The container a type name means, seen from a container: "Self" is that container;
     /// otherwise the one with that name (the one in the same file, if several are).
-    fn containerNamed(self: *const Index, name: ?[]const u8, from_container: usize) ?usize {
+    pub fn containerNamed(self: *const Index, name: ?[]const u8, from_container: usize) ?usize {
         const type_name = name orelse return null;
         if (std.mem.eql(u8, type_name, "Self")) return from_container;
         const candidates = self.containers_by_name.get(type_name) orelse return null;
@@ -474,7 +540,7 @@ pub const Index = struct {
 
     /// The top-level container of a file imported as `imported` (like "text_view.zig" or
     /// "../kit/draw.zig") from `from_file`: the file with that name, nearest first.
-    fn fileContainer(self: *const Index, imported: []const u8, from_file: usize) ?usize {
+    pub fn fileContainer(self: *const Index, imported: []const u8, from_file: usize) ?usize {
         const name = fileName(imported);
         const from_directory = directoryOf(self.files.items[from_file].path);
         var found: ?usize = null;
@@ -486,26 +552,96 @@ pub const Index = struct {
         return found;
     }
 
-    fn fieldType(self: *const Index, container: usize, field_name: []const u8) ?[]const u8 {
+    /// A type declared directly inside `container` (Outer.Inner), by name.
+    pub fn nestedContainer(self: *const Index, container: usize, name: []const u8) ?usize {
+        const candidates = self.containers_by_name.get(name) orelse return null;
+        for (candidates.items) |candidate| {
+            if (self.containers.items[candidate].parent == container) return candidate;
+        }
+        return null;
+    }
+
+    pub fn fieldType(self: *const Index, container: usize, field_name: []const u8) ?[]const u8 {
         const field = self.fieldNamed(container, field_name) orelse return null;
         return field.type_name;
     }
 
-    fn fieldNamed(self: *const Index, container: usize, field_name: []const u8) ?Field {
+    /// The field named `field_name` declared directly in `container`.
+    pub fn fieldNamed(self: *const Index, container: usize, field_name: []const u8) ?Field {
         for (self.containers.items[container].fields.items) |field| {
             if (std.mem.eql(u8, field.name, field_name)) return field;
         }
         return null;
     }
 
+    /// The field named `field_name` in `container` or, failing that, in the types it
+    /// extends (a Java class's fields include its superclass's), with the container it's
+    /// declared in (where its type name is to be looked up from).
+    pub fn inheritedField(self: *const Index, container: usize, field_name: []const u8) ?struct { Field, usize } {
+        return self.inheritedFieldWithin(container, field_name, 0);
+    }
+
+    fn inheritedFieldWithin(self: *const Index, container: usize, field_name: []const u8, depth: usize) ?struct { Field, usize } {
+        if (self.fieldNamed(container, field_name)) |field| return .{ field, container };
+        if (depth >= max_supertype_depth) return null;
+        for (self.containers.items[container].supertypes.items) |supertype_name| {
+            const supertype = self.containerNamed(supertype_name, container) orelse continue;
+            if (self.inheritedFieldWithin(supertype, field_name, depth + 1)) |found| return found;
+        }
+        return null;
+    }
+
+    /// Whether a type name, as written in `file`, is one the file imports from outside
+    /// the project (`Document` where `org.w3c.dom.Document` is imported), whatever the
+    /// project itself may have by that name.
+    pub fn importsFromOutside(self: *const Index, file: usize, name: []const u8) bool {
+        const import = self.files.items[file].imports.get(name) orelse return false;
+        return switch (import) {
+            .outside => true,
+            .qualified => |full_name| !self.packages.contains(full_name[0 .. std.mem.lastIndexOfScalar(u8, full_name, '.') orelse 0]),
+            .project_file, .module => false,
+        };
+    }
+
+    /// Whether a type extends or implements something from outside the project, itself
+    /// or through the project's types it extends (so it has methods the index can't see).
+    pub fn extendsOutside(self: *const Index, container: usize) bool {
+        return self.extendsOutsideWithin(container, 0);
+    }
+
+    fn extendsOutsideWithin(self: *const Index, container: usize, depth: usize) bool {
+        if (depth >= max_supertype_depth) return false;
+        for (self.containers.items[container].supertypes.items) |supertype_name| {
+            const supertype = self.containerNamed(supertype_name, container) orelse return true;
+            if (self.importsFromOutside(self.containers.items[container].file, supertype_name)) return true;
+            if (self.extendsOutsideWithin(supertype, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `container` is `other`, or extends or implements it (directly or further up).
+    pub fn isSubtypeOf(self: *const Index, container: usize, other: usize) bool {
+        return self.isSubtypeWithin(container, other, 0);
+    }
+
+    fn isSubtypeWithin(self: *const Index, container: usize, other: usize, depth: usize) bool {
+        if (container == other) return true;
+        if (depth >= max_supertype_depth) return false;
+        for (self.containers.items[container].supertypes.items) |supertype_name| {
+            const supertype = self.containerNamed(supertype_name, container) orelse continue;
+            if (self.isSubtypeWithin(supertype, other, depth + 1)) return true;
+        }
+        return false;
+    }
+
     /// Whether something declared with this type holds a value from outside the project
     /// (its type is written, but isn't one of the project's).
-    fn isOutsideType(self: *const Index, field: Field, from_container: usize) bool {
+    pub fn isOutsideType(self: *const Index, field: Field, from_container: usize) bool {
         return field.has_type and self.containerNamed(field.type_name, from_container) == null;
     }
 
     /// The functions named `name` declared directly in `container`.
-    fn methodsNamed(self: *const Index, container: usize, name: []const u8, buffer: []usize) []usize {
+    pub fn methodsNamed(self: *const Index, container: usize, name: []const u8, buffer: []usize) []usize {
         var count: usize = 0;
         const candidates = self.functions_by_name.get(name) orelse return buffer[0..0];
         for (candidates.items) |candidate| {
@@ -516,280 +652,29 @@ pub const Index = struct {
         }
         return buffer[0..count];
     }
-};
 
-const Local = struct {
-    name: []const u8,
-    container: ?usize,
-    /// Its value is from outside the project (a std type, say): calls on it are too.
-    is_external: bool = false,
-};
-
-/// Walks one function's body in order: noting local variables' types as they're
-/// declared, and recording each call with what it calls.
-const BodyWalker = struct {
-    index: *Index,
-    function: usize,
-    locals: *std.ArrayList(Local),
-    allocator: std.mem.Allocator,
-
-    fn file(self: *const BodyWalker) *const File {
-        return &self.index.files.items[self.index.functions.items[self.function].file];
+    /// The functions named `name` in `container` or, failing that, in the nearest of the
+    /// types it extends or implements that has some (a Java class's methods include its
+    /// superclass's).
+    pub fn inheritedMethods(self: *const Index, container: usize, name: []const u8, buffer: []usize) []usize {
+        return self.inheritedMethodsWithin(container, name, buffer, 0);
     }
 
-    fn container(self: *const BodyWalker) usize {
-        return self.index.functions.items[self.function].container;
+    fn inheritedMethodsWithin(self: *const Index, container: usize, name: []const u8, buffer: []usize, depth: usize) []usize {
+        const found = self.methodsNamed(container, name, buffer);
+        if (found.len > 0 or depth >= max_supertype_depth) return found;
+        for (self.containers.items[container].supertypes.items) |supertype_name| {
+            const supertype = self.containerNamed(supertype_name, container) orelse continue;
+            const inherited = self.inheritedMethodsWithin(supertype, name, buffer, depth + 1);
+            if (inherited.len > 0) return inherited;
+        }
+        return buffer[0..0];
     }
 
-    fn text(self: *const BodyWalker, node: c.TSNode) []const u8 {
-        return nodeText(self.file().text, node);
-    }
-
-    fn walk(self: *BodyWalker, node: c.TSNode) error{OutOfMemory}!void {
-        const kind = nodeKind(node);
-        // Types declared inside a function aren't indexed: their bodies aren't this
-        // function's code.
-        if (isContainerDeclaration(kind)) return;
-        if (std.mem.eql(u8, kind, "call_expression")) try self.recordCall(node);
-        // `if (x) |v|` and `while (x) |v|`: v is what's inside x.
-        if (std.mem.eql(u8, kind, "if_statement") or std.mem.eql(u8, kind, "if_expression") or
-            std.mem.eql(u8, kind, "while_statement") or std.mem.eql(u8, kind, "while_expression"))
-        {
-            const condition = c.ts_node_child_by_field_name(node, "condition", 9);
-            if (!c.ts_node_is_null(condition)) try self.walk(condition);
-            const locals_before = self.locals.items.len;
-            if (firstNamedChildOfKind(node, "payload")) |payload| if (firstNamedChildOfKind(payload, "identifier")) |name| {
-                try self.locals.append(self.allocator, .{ .name = self.text(name), .container = if (c.ts_node_is_null(condition)) null else self.typeOf(condition, 0) });
-            };
-            for (0..c.ts_node_named_child_count(node)) |number| {
-                const child = c.ts_node_named_child(node, @intCast(number));
-                if (!c.ts_node_is_null(condition) and c.ts_node_eq(child, condition)) continue;
-                try self.walk(child);
-            }
-            self.locals.shrinkRetainingCapacity(locals_before);
-            return;
-        }
-        // `switch (v) { .text => |file| ... }`: file is the union's `text` field.
-        if (std.mem.eql(u8, kind, "switch_expression") or std.mem.eql(u8, kind, "switch_statement")) {
-            const value = c.ts_node_named_child(node, 0);
-            try self.walk(value);
-            const value_container = self.typeOf(value, 0);
-            for (1..c.ts_node_named_child_count(node)) |number| {
-                const case = c.ts_node_named_child(node, @intCast(number));
-                const locals_before = self.locals.items.len;
-                if (value_container) |union_container| if (firstNamedChildOfKind(case, "payload")) |payload| if (firstNamedChildOfKind(payload, "identifier")) |name| {
-                    const tag = c.ts_node_named_child(case, 0);
-                    const member = c.ts_node_child_by_field_name(tag, "member", 6);
-                    const tag_name = self.text(if (c.ts_node_is_null(member)) tag else member);
-                    try self.locals.append(self.allocator, .{ .name = self.text(name), .container = self.index.containerNamed(self.index.fieldType(union_container, tag_name), union_container) });
-                };
-                try self.walk(case);
-                self.locals.shrinkRetainingCapacity(locals_before);
-            }
-            return;
-        }
-        for (0..c.ts_node_named_child_count(node)) |number| try self.walk(c.ts_node_named_child(node, @intCast(number)));
-        if (std.mem.eql(u8, kind, "variable_declaration")) try self.noteLocal(node);
-    }
-
-    /// A local variable: its declared type, or the type of what it's set to.
-    fn noteLocal(self: *BodyWalker, node: c.TSNode) !void {
-        const name_node = firstNamedChildOfKind(node, "identifier") orelse return;
-        const declared = c.ts_node_child_by_field_name(node, "type", 4);
-        if (!c.ts_node_is_null(declared)) {
-            const local_container = self.index.containerNamed(typeName(self.file().text, declared), self.container());
-            return self.locals.append(self.allocator, .{ .name = self.text(name_node), .container = local_container, .is_external = local_container == null });
-        }
-        const value = lastNamedChild(node) orelse return;
-        if (c.ts_node_eq(value, name_node)) return;
-        try self.locals.append(self.allocator, .{ .name = self.text(name_node), .container = self.typeOf(value, 0), .is_external = self.isExternalValue(value, 0) });
-    }
-
-    /// The container an expression's value is (or is: `Editor` in `Editor.init()`).
-    fn typeOf(self: *BodyWalker, node: c.TSNode, depth: usize) ?usize {
-        if (depth > 16) return null;
-        const kind = nodeKind(node);
-        if (std.mem.eql(u8, kind, "identifier")) {
-            const name = self.text(node);
-            var local_number = self.locals.items.len;
-            while (local_number > 0) {
-                local_number -= 1;
-                const local = self.locals.items[local_number];
-                if (std.mem.eql(u8, local.name, name)) return local.container;
-            }
-            for (self.index.functions.items[self.function].parameters) |parameter| {
-                if (std.mem.eql(u8, parameter.name, name)) return self.index.containerNamed(parameter.type_name, self.container());
-            }
-            // `text_view_module` from `const text_view_module = @import("text_view.zig")`.
-            if (self.file().imports.get(name)) |imported| {
-                if (std.mem.endsWith(u8, imported, ".zig")) return self.index.fileContainer(imported, self.index.functions.items[self.function].file);
-            }
-            return self.index.containerNamed(name, self.container());
-        }
-        if (std.mem.eql(u8, kind, "field_expression")) {
-            const object = c.ts_node_child_by_field_name(node, "object", 6);
-            const member = c.ts_node_child_by_field_name(node, "member", 6);
-            if (c.ts_node_is_null(object) or c.ts_node_is_null(member)) return null;
-            const member_name = self.text(member);
-            if (self.typeOf(object, depth + 1)) |object_container| {
-                if (self.index.fieldType(object_container, member_name)) |field_type| return self.index.containerNamed(field_type, object_container);
-                // A type declared inside it (Outer.Inner).
-                const nested = self.index.containers_by_name.get(member_name) orelse return null;
-                for (nested.items) |candidate| {
-                    if (self.index.containers.items[candidate].parent == object_container) return candidate;
-                }
-                return null;
-            }
-            if (self.isExternal(object)) return null;
-            // module.Type.
-            return self.index.containerNamed(member_name, self.container());
-        }
-        if (std.mem.eql(u8, kind, "call_expression")) {
-            var buffer: [max_ambiguous_targets]usize = undefined;
-            const targets, const resolution = self.resolve(c.ts_node_child_by_field_name(node, "function", 8), &buffer, depth + 1);
-            if (targets.len != 1 or resolution == .ambiguous) return null;
-            const called = self.index.functions.items[targets[0]];
-            return self.index.containerNamed(called.return_type, called.container);
-        }
-        // `x orelse y`, `x catch y`: x's (unwrapped).
-        if (std.mem.eql(u8, kind, "binary_expression")) {
-            const operator = c.ts_node_child(node, 1);
-            const operator_kind = if (c.ts_node_is_null(operator)) "" else nodeKind(operator);
-            if (!std.mem.eql(u8, operator_kind, "orelse") and !std.mem.eql(u8, operator_kind, "catch")) return null;
-            const left = c.ts_node_child_by_field_name(node, "left", 4);
-            return if (c.ts_node_is_null(left)) null else self.typeOf(left, depth + 1);
-        }
-        // try x, &x, (x), comptime x, x.*, x.?: the value inside (anything wrapping a
-        // single value).
-        if (std.mem.eql(u8, kind, "try_expression") or std.mem.eql(u8, kind, "unary_expression") or
-            std.mem.eql(u8, kind, "parenthesized_expression") or std.mem.eql(u8, kind, "comptime_expression") or
-            c.ts_node_named_child_count(node) == 1)
-        {
-            const inner = lastNamedChild(node) orelse return null;
-            return self.typeOf(inner, depth + 1);
-        }
-        return null;
-    }
-
-    /// Whether an expression starts from a module outside the project (std, builtin).
-    fn isExternal(self: *const BodyWalker, node: c.TSNode) bool {
-        var root = node;
-        while (std.mem.eql(u8, nodeKind(root), "field_expression")) {
-            const object = c.ts_node_child_by_field_name(root, "object", 6);
-            if (c.ts_node_is_null(object)) break;
-            root = object;
-        }
-        if (!std.mem.eql(u8, nodeKind(root), "identifier")) return false;
-        const imported = self.file().imports.get(self.text(root)) orelse return false;
-        return std.mem.eql(u8, imported, "std") or std.mem.eql(u8, imported, "builtin");
-    }
-
-    /// Whether a value is from outside the project: a variable or field declared with a
-    /// type that isn't the project's (`items: std.ArrayList(u8)`), or what a call to
-    /// something outside it returns. Calls on it are outside the project too.
-    fn isExternalValue(self: *BodyWalker, node: c.TSNode, depth: usize) bool {
-        if (depth > 16) return false;
-        const kind = nodeKind(node);
-        if (std.mem.eql(u8, kind, "identifier")) {
-            const name = self.text(node);
-            var local_number = self.locals.items.len;
-            while (local_number > 0) {
-                local_number -= 1;
-                const local = self.locals.items[local_number];
-                if (std.mem.eql(u8, local.name, name)) return local.is_external;
-            }
-            for (self.index.functions.items[self.function].parameters) |parameter| {
-                if (std.mem.eql(u8, parameter.name, name)) return self.index.isOutsideType(parameter, self.container());
-            }
-            return self.isExternal(node);
-        }
-        if (std.mem.eql(u8, kind, "field_expression")) {
-            const object = c.ts_node_child_by_field_name(node, "object", 6);
-            const member = c.ts_node_child_by_field_name(node, "member", 6);
-            if (c.ts_node_is_null(object) or c.ts_node_is_null(member)) return false;
-            if (self.typeOf(object, depth + 1)) |object_container| {
-                const field = self.index.fieldNamed(object_container, self.text(member)) orelse return false;
-                return self.index.isOutsideType(field, object_container);
-            }
-            return self.isExternalValue(object, depth + 1);
-        }
-        if (std.mem.eql(u8, kind, "call_expression")) {
-            var buffer: [max_ambiguous_targets]usize = undefined;
-            _, const resolution = self.resolve(c.ts_node_child_by_field_name(node, "function", 8), &buffer, depth + 1);
-            return resolution == .external;
-        }
-        if (std.mem.eql(u8, kind, "try_expression") or std.mem.eql(u8, kind, "unary_expression") or
-            std.mem.eql(u8, kind, "parenthesized_expression") or std.mem.eql(u8, kind, "binary_expression"))
-        {
-            const inner = if (std.mem.eql(u8, kind, "binary_expression")) c.ts_node_child_by_field_name(node, "left", 4) else lastNamedChild(node) orelse return false;
-            return !c.ts_node_is_null(inner) and self.isExternalValue(inner, depth + 1);
-        }
-        return false;
-    }
-
-    /// The functions a called expression means, and how sure that is.
-    fn resolve(self: *BodyWalker, function_node: c.TSNode, buffer: []usize, depth: usize) struct { []const usize, Resolution } {
-        if (c.ts_node_is_null(function_node)) return .{ buffer[0..0], .unknown };
-        const kind = nodeKind(function_node);
-        // `!foo(x)` reads as a call of `!foo`: it's foo.
-        if (std.mem.eql(u8, kind, "error_union_type") or std.mem.eql(u8, kind, "unary_expression")) {
-            const inner = lastNamedChild(function_node) orelse return .{ buffer[0..0], .unknown };
-            return self.resolve(inner, buffer, depth + 1);
-        }
-        if (std.mem.eql(u8, kind, "identifier")) {
-            const name = self.text(function_node);
-            // The enclosing type's (or an outer one's, up to the file's).
-            var scope: ?usize = self.container();
-            while (scope) |current| : (scope = self.index.containers.items[current].parent) {
-                const found = self.index.methodsNamed(current, name, buffer);
-                if (found.len > 0) return .{ found[0..1], .typed };
-            }
-            return self.byName(name, buffer);
-        }
-        if (std.mem.eql(u8, kind, "field_expression")) {
-            const object = c.ts_node_child_by_field_name(function_node, "object", 6);
-            const member = c.ts_node_child_by_field_name(function_node, "member", 6);
-            if (c.ts_node_is_null(member)) return .{ buffer[0..0], .unknown };
-            const name = self.text(member);
-            // `.init(...)` with no object: a function of the type it's being given to
-            // (`var list: List = .init(...)`).
-            if (c.ts_node_is_null(object)) {
-                const declared_container = self.declaredTypeAround(function_node) orelse return .{ buffer[0..0], .external };
-                const found = self.index.methodsNamed(declared_container, name, buffer);
-                return if (found.len == 0) .{ buffer[0..0], .unknown } else .{ found[0..1], .typed };
-            }
-            if (self.typeOf(object, depth)) |object_container| {
-                const found = self.index.methodsNamed(object_container, name, buffer);
-                // Not a method of the type: a field holding a function, most likely.
-                if (found.len == 0) return .{ buffer[0..0], .unknown };
-                return .{ found[0..1], .typed };
-            }
-            if (self.isExternal(object) or self.isExternalValue(object, depth)) return .{ buffer[0..0], .external };
-            return self.byName(name, buffer);
-        }
-        return .{ buffer[0..0], .unknown };
-    }
-
-    /// The declared type of the variable a value is being given to, if it's one of the
-    /// project's: for `var x: T = .init()` it's T. (Outside the project: null.)
-    fn declaredTypeAround(self: *const BodyWalker, node: c.TSNode) ?usize {
-        var parent = c.ts_node_parent(node);
-        var steps: usize = 0;
-        while (!c.ts_node_is_null(parent) and steps < 4) : ({
-            parent = c.ts_node_parent(parent);
-            steps += 1;
-        }) {
-            if (!std.mem.eql(u8, nodeKind(parent), "variable_declaration")) continue;
-            const declared = c.ts_node_child_by_field_name(parent, "type", 4);
-            if (c.ts_node_is_null(declared)) return null;
-            return self.index.containerNamed(typeName(self.file().text, declared), self.container());
-        }
-        return null;
-    }
-
-    /// Every function with the name: one is it; a few are kept as maybes.
-    fn byName(self: *const BodyWalker, name: []const u8, buffer: []usize) struct { []const usize, Resolution } {
-        const candidates = self.index.functions_by_name.get(name) orelse return .{ buffer[0..0], .external };
+    /// Every function in the project with the name: if there's one, it's it; a few are
+    /// kept as maybes; none means it's from outside the project.
+    pub fn functionsNamed(self: *const Index, name: []const u8, buffer: []usize) struct { []const usize, Resolution } {
+        const candidates = self.functions_by_name.get(name) orelse return .{ buffer[0..0], .external };
         if (candidates.items.len == 1) {
             buffer[0] = candidates.items[0];
             return .{ buffer[0..1], .unique_name };
@@ -799,41 +684,228 @@ const BodyWalker = struct {
         return .{ buffer[0..candidates.items.len], .ambiguous };
     }
 
-    fn recordCall(self: *BodyWalker, node: c.TSNode) !void {
-        const function_node = c.ts_node_child_by_field_name(node, "function", 8);
-        if (c.ts_node_is_null(function_node)) return;
-        if (self.isExternal(function_node)) return;
-        var buffer: [max_ambiguous_targets]usize = undefined;
-        const targets, const resolution = self.resolve(function_node, &buffer, 0);
+    /// The container a function returns, if it's one of the project's.
+    pub fn returnedContainer(self: *const Index, function: usize) ?usize {
+        const called = self.functions.items[function];
+        return self.containerNamed(called.return_type, called.container);
+    }
+
+    // ---- Building ----
+
+    /// A new container; `is_named` lists it by its name, for `containerNamed` to find.
+    fn addContainer(self: *Index, name: []const u8, file: usize, parent: ?usize, is_named: bool) !usize {
+        const memory = self.arena.allocator();
+        const index = self.containers.items.len;
+        try self.containers.append(memory, .{ .name = name, .file = file, .parent = parent });
+        if (!is_named) return index;
+        const entry = try self.containers_by_name.getOrPut(memory, name);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(memory, index);
+        return index;
+    }
+};
+
+// ---- First pass: what a reader tells the index about a file ----
+
+/// What a reader's `readDeclarations` is given for one file: its text, the container
+/// that is its top level, and ways to add what it declares to the index.
+pub const Declarations = struct {
+    index: *Index,
+    file: usize,
+    reader: *const Reader,
+
+    /// The file's text: the syntax tree's nodes point into it.
+    pub fn text(self: *const Declarations) []const u8 {
+        return self.index.files.items[self.file].text;
+    }
+
+    /// The text of a node.
+    pub fn textOf(self: *const Declarations, node: c.TSNode) []const u8 {
+        return nodeText(self.text(), node);
+    }
+
+    /// Memory that lasts as long as the index (for lists the reader builds, like a
+    /// function's parameters).
+    pub fn memory(self: *const Declarations) std.mem.Allocator {
+        return self.index.arena.allocator();
+    }
+
+    /// The container that is the file's top level.
+    pub fn fileContainer(self: *const Declarations) usize {
+        return self.index.files.items[self.file].container;
+    }
+
+    /// A type declared in `parent` (the file's top level, or another type): returns the
+    /// new container, to add its fields and functions to.
+    pub fn addContainer(self: *Declarations, name: []const u8, parent: usize, kind: Container.Kind, line: usize) !usize {
+        const container = try self.index.addContainer(name, self.file, parent, true);
+        self.index.containers.items[container].kind = kind;
+        self.index.containers.items[container].line = line;
+        return container;
+    }
+
+    /// A type `container` extends or implements, by name.
+    pub fn addSupertype(self: *Declarations, container: usize, type_name: []const u8) !void {
+        try self.index.containers.items[container].supertypes.append(self.memory(), type_name);
+    }
+
+    pub fn addField(self: *Declarations, container: usize, field: Field) !void {
+        try self.index.containers.items[container].fields.append(self.memory(), field);
+    }
+
+    /// A name the file imports, and what it stands for.
+    pub fn addImport(self: *Declarations, name: []const u8, import: Import) !void {
+        try self.index.files.items[self.file].imports.put(self.memory(), name, import);
+    }
+
+    /// The package the file declares its contents in.
+    pub fn setPackage(self: *Declarations, package: []const u8) !void {
+        self.index.files.items[self.file].package = package;
+        try self.index.packages.put(self.memory(), package, {});
+    }
+
+    /// A function (or method, or constructor) declared in `container`. `node` is all of
+    /// it (its lines are the box's in the graph); `body` is what the second pass reads
+    /// for its calls (null for one without, like an interface's method).
+    pub fn addFunction(self: *Declarations, container: usize, function: struct {
+        name: []const u8,
+        node: c.TSNode,
+        body: ?c.TSNode,
+        parameters: []const Field,
+        return_type: ?[]const u8,
+    }) !void {
+        const index = self.index;
+        const memory_to_use = self.memory();
+        const function_index = index.functions.items.len;
+        try index.functions.append(memory_to_use, .{
+            .name = function.name,
+            .file = self.file,
+            .container = container,
+            .first_line = c.ts_node_start_point(function.node).row,
+            .last_line = c.ts_node_end_point(function.node).row,
+            .parameters = function.parameters,
+            .return_type = function.return_type,
+        });
+        try index.function_bodies.append(memory_to_use, function.body);
+        try index.function_readers.append(memory_to_use, self.reader);
+        const entry = try index.functions_by_name.getOrPut(memory_to_use, function.name);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(memory_to_use, function_index);
+    }
+};
+
+// ---- Second pass: what a reader is given to read a function's body ----
+
+/// A local variable seen so far while reading one function's body: its name and the
+/// container its value is, if known, to work out calls on it (`view.draw()`).
+pub const Local = struct {
+    name: []const u8,
+    container: ?usize,
+    /// Its value is from outside the project (a std type, say): calls on it are too.
+    is_external: bool = false,
+    /// Its type's name as written, if known (`String`, `int`): for telling overloads
+    /// apart by what's passed to them.
+    type_name: ?[]const u8 = null,
+};
+
+/// What a reader's `readBody` is given for one function: the function, the locals seen
+/// so far (the reader adds them as it goes, and drops them at the end of their scope),
+/// the index to look things up in, and `recordCall` for each call it works out.
+pub const BodyReader = struct {
+    index: *Index,
+    function: usize,
+    locals: *std.ArrayList(Local),
+    allocator: std.mem.Allocator,
+
+    pub fn file(self: *const BodyReader) *const File {
+        return &self.index.files.items[self.index.functions.items[self.function].file];
+    }
+
+    /// The container the function's in: its type, or its file's top level.
+    pub fn container(self: *const BodyReader) usize {
+        return self.index.functions.items[self.function].container;
+    }
+
+    pub fn text(self: *const BodyReader, node: c.TSNode) []const u8 {
+        return nodeText(self.file().text, node);
+    }
+
+    pub fn addLocal(self: *BodyReader, local: Local) !void {
+        try self.locals.append(self.allocator, local);
+    }
+
+    /// Where the locals are up to, to drop those added after it when a scope ends
+    /// (`dropLocals`).
+    pub fn localsMark(self: *const BodyReader) usize {
+        return self.locals.items.len;
+    }
+
+    pub fn dropLocals(self: *BodyReader, mark: usize) void {
+        self.locals.shrinkRetainingCapacity(mark);
+    }
+
+    /// The innermost local with the name, if there's one.
+    pub fn localNamed(self: *const BodyReader, name: []const u8) ?Local {
+        var local_number = self.locals.items.len;
+        while (local_number > 0) {
+            local_number -= 1;
+            const local = self.locals.items[local_number];
+            if (std.mem.eql(u8, local.name, name)) return local;
+        }
+        return null;
+    }
+
+    /// The function's parameter with the name, if there's one.
+    pub fn parameterNamed(self: *const BodyReader, name: []const u8) ?Field {
+        for (self.index.functions.items[self.function].parameters) |parameter| {
+            if (std.mem.eql(u8, parameter.name, name)) return parameter;
+        }
+        return null;
+    }
+
+    /// What a name the file imports stands for, if it imports one by that name.
+    pub fn importNamed(self: *const BodyReader, name: []const u8) ?Import {
+        return self.file().imports.get(name);
+    }
+
+    /// Records a call in the function's body, with what it was worked out to call
+    /// (calls to something outside the project are left out). `name_node` is the name
+    /// it calls (its line is the call's line); `call_text` is what's called, as written.
+    pub fn recordCall(self: *BodyReader, name_node: c.TSNode, call_text: []const u8, targets: []const usize, resolution: Resolution) !void {
         if (resolution == .external) return;
         const memory = self.index.arena.allocator();
         try self.index.calls.append(memory, .{
-            .line = c.ts_node_start_point(function_node).row,
-            .text = self.text(function_node),
+            .line = c.ts_node_start_point(name_node).row,
+            .text = call_text,
             .targets = try memory.dupe(usize, targets),
             .resolution = resolution,
         });
     }
 };
 
-// ---- Reading the tree ----
+// ---- Reading the tree (shared by the readers) ----
 
-fn nodeKind(node: c.TSNode) []const u8 {
+pub fn nodeKind(node: c.TSNode) []const u8 {
     return std.mem.span(c.ts_node_type(node));
 }
 
-fn nodeText(text: []const u8, node: c.TSNode) []const u8 {
+pub fn nodeText(text: []const u8, node: c.TSNode) []const u8 {
     const start = @min(c.ts_node_start_byte(node), text.len);
     const end = @min(c.ts_node_end_byte(node), text.len);
     return text[start..end];
 }
 
-fn isContainerDeclaration(kind: []const u8) bool {
-    return std.mem.eql(u8, kind, "struct_declaration") or std.mem.eql(u8, kind, "union_declaration") or
-        std.mem.eql(u8, kind, "enum_declaration") or std.mem.eql(u8, kind, "opaque_declaration");
+pub fn isKind(node: c.TSNode, kind: []const u8) bool {
+    return std.mem.eql(u8, nodeKind(node), kind);
 }
 
-fn firstNamedChildOfKind(node: c.TSNode, kind: []const u8) ?c.TSNode {
+/// A node's child by its field name (tree-sitter's `name:`, `body:`...), or null.
+pub fn fieldNode(node: c.TSNode, name: []const u8) ?c.TSNode {
+    const child = c.ts_node_child_by_field_name(node, name.ptr, @intCast(name.len));
+    return if (c.ts_node_is_null(child)) null else child;
+}
+
+pub fn firstNamedChildOfKind(node: c.TSNode, kind: []const u8) ?c.TSNode {
     for (0..c.ts_node_named_child_count(node)) |number| {
         const child = c.ts_node_named_child(node, @intCast(number));
         if (std.mem.eql(u8, nodeKind(child), kind)) return child;
@@ -841,43 +913,10 @@ fn firstNamedChildOfKind(node: c.TSNode, kind: []const u8) ?c.TSNode {
     return null;
 }
 
-fn lastNamedChild(node: c.TSNode) ?c.TSNode {
+pub fn lastNamedChild(node: c.TSNode) ?c.TSNode {
     const count = c.ts_node_named_child_count(node);
     if (count == 0) return null;
     return c.ts_node_named_child(node, count - 1);
-}
-
-/// The name of the type a type expression means, with pointers, optionals and error
-/// unions taken off: `*TextView`, `?TextView`, `!TextView` and `kit.Font` all give the
-/// last name. Slices, arrays and built-in types give none (nothing to call methods on).
-fn typeName(text: []const u8, node: c.TSNode) ?[]const u8 {
-    if (c.ts_node_is_null(node)) return null;
-    const kind = nodeKind(node);
-    if (std.mem.eql(u8, kind, "identifier")) return nodeText(text, node);
-    if (std.mem.eql(u8, kind, "field_expression")) {
-        const member = c.ts_node_child_by_field_name(node, "member", 6);
-        return if (c.ts_node_is_null(member)) null else nodeText(text, member);
-    }
-    if (std.mem.eql(u8, kind, "error_union_type")) {
-        const ok = c.ts_node_child_by_field_name(node, "ok", 2);
-        if (!c.ts_node_is_null(ok)) return typeName(text, ok);
-        return typeName(text, lastNamedChild(node) orelse return null);
-    }
-    if (std.mem.eql(u8, kind, "pointer_type") or std.mem.eql(u8, kind, "nullable_type") or std.mem.eql(u8, kind, "optional_type")) {
-        return typeName(text, lastNamedChild(node) orelse return null);
-    }
-    return null;
-}
-
-/// What an `@import("...")` imports, if the node is one.
-fn importOf(text: []const u8, node: c.TSNode) ?[]const u8 {
-    if (!std.mem.eql(u8, nodeKind(node), "builtin_function")) return null;
-    const name = firstNamedChildOfKind(node, "builtin_identifier") orelse return null;
-    if (!std.mem.eql(u8, nodeText(text, name), "@import")) return null;
-    const arguments = firstNamedChildOfKind(node, "arguments") orelse return null;
-    const string = firstNamedChildOfKind(arguments, "string") orelse return null;
-    const content = firstNamedChildOfKind(string, "string_content") orelse return null;
-    return nodeText(text, content);
 }
 
 // ---- Files ----
@@ -907,11 +946,13 @@ fn fileName(path: []const u8) []const u8 {
     return path[if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| slash + 1 else 0..];
 }
 
-/// A file's name without .zig: the name of the struct its top level is.
+/// A file's name without its ending (".zig", ".java"): what its top level is called.
 fn fileStem(path: []const u8) []const u8 {
     const name = fileName(path);
-    return if (std.mem.endsWith(u8, name, ".zig")) name[0 .. name.len - 4] else name;
+    return name[0 .. std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len];
 }
+
+// ---- Tests ----
 
 test "indexing this project resolves its calls" {
     // Needs the Zig grammar installed (M-x install-grammar); skipped without it.
@@ -920,7 +961,7 @@ test "indexing this project resolves its calls" {
     var registry = try grammars.Registry.init(allocator, home);
     defer registry.deinit();
     const grammar = registry.forLanguage(.zig) orelse return error.SkipZigTest;
-    const index = try Index.build(allocator, ".", grammar);
+    const index = try Index.build(allocator, ".", &.{.{ .reader = readerFor(.zig).?, .grammar = grammar }});
     defer index.destroy(allocator);
     // Nearly every call resolves from types alone (96% when this was written).
     const stats = index.stats;
@@ -953,6 +994,7 @@ test "indexing this project resolves its calls" {
     try std.testing.expectEqualStrings("replace", index.functions.items[replace].name);
     try std.testing.expect(index.findFunction("src/editor/buffer.zig", null, "adjustForEdit") != null);
     try std.testing.expect(index.findFunction("src/editor/buffer.zig", null, "replace") == null);
+    try std.testing.expectEqualStrings("main", index.functions.items[index.findMain().?].name);
 
     // A file's calls by line (the circles beside calls): Buffer.replace's call to
     // self.text.insert is on its line, found by the name it calls.
@@ -980,4 +1022,10 @@ test "indexing this project resolves its calls" {
     } else return error.CallerNotFound;
     try std.testing.expectEqualStrings("commands", index.typeNameOf(insert).?);
     for (callers[1..], callers[0 .. callers.len - 1]) |later, earlier| try std.testing.expect(index.isEarlierInProject(earlier, later));
+}
+
+test "calledName: the name at the end of what's called" {
+    try std.testing.expectEqualStrings("replace", Index.calledName(.{ .line = 0, .text = "self.file.buffer.replace", .targets = &.{}, .resolution = .typed }));
+    try std.testing.expectEqualStrings("remove", Index.calledName(.{ .line = 0, .text = "Node::remove", .targets = &.{}, .resolution = .typed }));
+    try std.testing.expectEqualStrings("Element", Index.calledName(.{ .line = 0, .text = "new Element", .targets = &.{}, .resolution = .typed }));
 }

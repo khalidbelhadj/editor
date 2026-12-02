@@ -19,6 +19,9 @@ const code_index = @import("code_index.zig");
 const project_index = @import("project_index.zig");
 const ProjectIndex = project_index.ProjectIndex;
 
+/// One project: one folder you work in (like ~/Developer/kit), and its code index. There's
+/// one per folder, made the first time a file or folder in it is opened (or when the
+/// remembered list is read at start-up), and owned by `Projects`; others point to it.
 pub const Project = struct {
     /// Its folder (owned).
     root: []u8,
@@ -33,6 +36,11 @@ pub const Project = struct {
 /// The most projects remembered (the least recently used go first).
 const max_projects = 50;
 
+/// Every project the editor knows about: one for the whole editor (`Editor.projects`).
+///
+/// It owns each `Project`, keeps them most recently used first, saves the list to disk
+/// so the next run remembers it, and answers which project a path is in (remembering
+/// the answers so asking every frame stays cheap).
 pub const Projects = struct {
     allocator: std.mem.Allocator,
     /// Most recently used first.

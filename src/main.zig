@@ -1,7 +1,7 @@
 //! The editor app. Run it with a file or directory to open, or none for the current
 //! directory:  zig build run -- src/main.zig
 //!
-//! Settings come from `config.zon` in the directory it's started in, or from the file
+//! Variables start from `config.zon` in the directory it's started in, or from the file
 //! named with `-c path` (or `--config path`), anywhere among the arguments.
 //!
 //! M-x reload-editor builds it again, saves what's open, and has this process start the
@@ -111,7 +111,7 @@ fn run(init: std.process.Init, arguments: *Arguments) !?[]u8 {
         break :diff try Editor.initDiff(allocator, init.io, fonts, left_path, right_path);
     } else try Editor.init(allocator, init.io, fonts, if (is_restore) null else first_argument);
     defer editor.deinit();
-    // The config first, then a restored session's settings over it.
+    // The config first, then a restored session's variables over it.
     editor.config_path = arguments.config_path;
     editor.loadConfig();
 
@@ -129,3 +129,15 @@ fn run(init: std.process.Init, arguments: *Arguments) !?[]u8 {
     editor.reload_session_path = null;
     return reload_session_path;
 }
+
+/// Overrides for std.debug, found here because this is the root source file.
+pub const debug = struct {
+    /// What std.debug's stack unwinder keeps its scratch lists in. By default that's a
+    /// global arena that never frees, yet the unwinder frees its lists after every stack
+    /// trace. In Debug builds the general-purpose allocator records a stack trace on
+    /// every allocation and free, so that arena grew by ~600 bytes a frame, forever
+    /// (525 MB after a day). malloc really frees them. (Still so in Zig 0.17.1.)
+    pub fn getDebugInfoAllocator() std.mem.Allocator {
+        return std.heap.c_allocator;
+    }
+};

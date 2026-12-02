@@ -28,11 +28,16 @@ test {
     _ = @import("profiler_overlay.zig");
     _ = @import("project_index.zig");
     _ = @import("project.zig");
-    _ = @import("settings.zig");
+    _ = @import("variables.zig");
     _ = @import("diff_view.zig");
     _ = @import("git_gutter.zig");
     _ = @import("command_list.zig");
-    _ = @import("setting_list.zig");
+    _ = @import("variable_list.zig");
+    _ = @import("features.zig");
     _ = @import("project_list.zig");
     _ = @import("call_links.zig");
+    _ = @import("graph_layout.zig");
+    _ = @import("graph_history.zig");
+    _ = @import("code_reader_zig.zig");
+    _ = @import("code_reader_java.zig");
 }

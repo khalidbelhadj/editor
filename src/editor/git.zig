@@ -11,14 +11,20 @@ pub const Change = struct {
     lines: []const Line,
 };
 
+/// One line of a `Change`, as `git diff` prints it: unchanged context, removed or added.
 pub const Line = struct {
     kind: Kind,
     /// Without the leading ' ', '-' or '+'.
     text: []const u8,
 
+    /// Which of the three a line is (its leading ' ', '-' or '+').
     pub const Kind = enum { context, removed, added };
 };
 
+/// One file with changes: a row under the git status's Untracked, Unstaged or Staged
+/// sections, or in a commit's list of files. It holds the path, how many lines were added
+/// and removed, and the changes themselves (only the status reads those; untracked files
+/// and a commit's files leave them empty).
 pub const ChangedFile = struct {
     /// Relative to the repository's root, like "src/editor/git.zig".
     path: []const u8,

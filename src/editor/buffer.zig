@@ -6,6 +6,7 @@ const std = @import("std");
 const kit = @import("kit");
 const c = kit.c;
 const GapBuffer = @import("gap_buffer.zig").GapBuffer;
+const diff = @import("diff.zig");
 
 /// A position that moves along with edits, like Emacs's markers: the cursor, the mark.
 /// It's a number naming a slot in the buffer (not a pointer), so it stays valid however
@@ -20,6 +21,8 @@ pub fn adjustForEdit(position: usize, start: usize, end: usize, inserted_length:
     return start + inserted_length;
 }
 
+/// A position as a row and a column, both counting from 0 (the column in bytes): how the
+/// syntax tree wants positions. A plain value, made by `pointOf` when it's needed.
 pub const Point = struct { row: usize, column: usize };
 
 /// One edit, as a syntax tree needs to hear about it: bytes [start, old_end) became
@@ -33,6 +36,15 @@ pub const SyntaxEdit = struct {
     new_end_point: Point,
 };
 
+/// The text of one buffer, and everything that has to stay in step with it: the bytes
+/// themselves (in a `GapBuffer`), where each line starts, the undo history, the markers
+/// (each pane's cursor and mark) and the edits the syntax tree hasn't caught up with yet.
+/// `replace` is the one way the text changes, so none of these can fall behind.
+///
+/// It's only the text. What the text is (its language, syntax tree, git changes) lives in
+/// the `FileBuffer` that holds it, and cursors and scrolling live in each pane's
+/// `TextView`. There's one inside every `FileBuffer`: one per open file, plus one for each
+/// piece of text that isn't a file (the minibuffer's input, the old side of a diff).
 pub const Buffer = struct {
     allocator: std.mem.Allocator,
     text: GapBuffer,
@@ -252,6 +264,44 @@ pub const Buffer = struct {
         return cursor;
     }
 
+    /// Makes the text `new_text` (the file as it is on disk now, say) by changing only
+    /// the lines that differ, found with a line diff. So everything pointing into the
+    /// text (each pane's cursor and mark, folds) stays on its line wherever the lines
+    /// around it are the same; only a position inside a changed run of lines moves, to
+    /// the end of what replaced it. The changes are one step for undo, so undo takes the
+    /// text back to what it was. Works on a read-only buffer too: the text isn't being
+    /// edited, it's being made what the file is.
+    pub fn replaceAllByLines(self: *Buffer, new_text: []const u8) !void {
+        // A copy of the old text: replacing changes the buffer the lines would point into.
+        const old_text = try self.allocator.dupe(u8, self.contiguousText());
+        defer self.allocator.free(old_text);
+        const old_lines = try splitKeepingLineBreaks(self.allocator, old_text);
+        defer self.allocator.free(old_lines.lines);
+        defer self.allocator.free(old_lines.starts);
+        const new_lines = try splitKeepingLineBreaks(self.allocator, new_text);
+        defer self.allocator.free(new_lines.lines);
+        defer self.allocator.free(new_lines.starts);
+        const blocks = try diff.diffLines(self.allocator, old_lines.lines, new_lines.lines);
+        defer self.allocator.free(blocks);
+
+        const was_read_only = self.read_only;
+        self.read_only = false;
+        defer self.read_only = was_read_only;
+        // Its own undo group, apart from whatever was typed before or after.
+        self.undo_log.finishCommand(.other);
+        // From the bottom up, so each block's byte positions are still right when it's
+        // reached (only text after them has changed).
+        var index = blocks.len;
+        while (index > 0) {
+            index -= 1;
+            const block = blocks[index];
+            if (block.kind == .equal) continue;
+            const replacement = new_text[new_lines.starts[block.right_start]..new_lines.starts[block.right_end]];
+            try self.replace(old_lines.starts[block.left_start], old_lines.starts[block.left_end], replacement);
+        }
+        self.undo_log.finishCommand(.other);
+    }
+
     // ---- Saving ----
 
     pub fn save(self: *Buffer) !void {
@@ -271,6 +321,29 @@ pub const Buffer = struct {
     }
 };
 
+/// Text cut into lines that keep their line breaks ("a\nb" is "a\n" and "b"), so the
+/// lines joined back up are exactly the text, and `starts` (one more than there are
+/// lines, ending with the text's length) says where each begins. The caller frees both.
+fn splitKeepingLineBreaks(allocator: std.mem.Allocator, text: []const u8) !struct { lines: []const []const u8, starts: []usize } {
+    var lines: std.ArrayList([]const u8) = .empty;
+    errdefer lines.deinit(allocator);
+    var starts: std.ArrayList(usize) = .empty;
+    errdefer starts.deinit(allocator);
+    var line_start: usize = 0;
+    for (text, 0..) |character, position| {
+        if (character != '\n') continue;
+        try starts.append(allocator, line_start);
+        try lines.append(allocator, text[line_start .. position + 1]);
+        line_start = position + 1;
+    }
+    if (line_start < text.len) {
+        try starts.append(allocator, line_start);
+        try lines.append(allocator, text[line_start..]);
+    }
+    try starts.append(allocator, text.len);
+    return .{ .lines = try lines.toOwnedSlice(allocator), .starts = try starts.toOwnedSlice(allocator) };
+}
+
 /// Every edit, in order, so it can be undone. Edits made by one command share a group,
 /// and undo takes back a whole group at a time.
 pub const UndoLog = struct {
@@ -284,6 +357,9 @@ pub const UndoLog = struct {
     /// While undoing again and again: where the next undo continues from.
     next_undo_end: ?usize = null,
 
+    /// One recorded edit: at `position`, `removed_length` bytes (kept in `removed_text`,
+    /// from `removed_start`) were replaced by `inserted_length` bytes. Edits that share a
+    /// `group` are undone together.
     pub const Edit = struct {
         position: usize,
         removed_start: usize,
@@ -321,6 +397,8 @@ pub const UndoLog = struct {
         self.self_inserts_in_group = 0;
     }
 
+    /// What kind of command just ran, which decides how its edits are grouped for undo:
+    /// typing joins the current group, undo carries on undoing, anything else closes it.
     pub const CommandKind = enum { self_insert, undo, other };
 
     /// Called after every command: ends the undo group, except that runs of typing are
@@ -378,4 +456,16 @@ test "undo, and undoing the undo" {
     buffer.undo_log.finishCommand(.other); // anything else in between...
     _ = try buffer.undo(false); // ...and undo now redoes
     try std.testing.expectEqualStrings("hello world", try buffer.read(0, buffer.length()));
+}
+
+test "replacing all the text by lines keeps markers on unchanged lines" {
+    var buffer = try Buffer.initWithText(std.testing.allocator, "one\ntwo\nthree\nfour");
+    defer buffer.deinit();
+    const on_three = try buffer.addMarker(9); // the "h" in "three"
+    try buffer.replaceAllByLines("zero\none\nTWO\nthree\nfour\nfive");
+    try std.testing.expectEqualStrings("zero\none\nTWO\nthree\nfour\nfive", buffer.contiguousText());
+    try std.testing.expectEqualStrings("h", try buffer.read(buffer.markerPosition(on_three), buffer.markerPosition(on_three) + 1));
+    // One undo takes it all back.
+    _ = try buffer.undo(false);
+    try std.testing.expectEqualStrings("one\ntwo\nthree\nfour", buffer.contiguousText());
 }

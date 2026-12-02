@@ -40,6 +40,8 @@ pub const Location = struct {
 /// What Return does with the symbol picked.
 pub const Purpose = enum { go_to, add_to_graph };
 
+/// One row of the list: one function, type or file, with its text and colours ready to
+/// draw, what it adds to a graph, and where to go.
 pub const Entry = struct {
     /// What it is: "function", "method", "struct", "enum", ...
     kind: []const u8,
@@ -58,6 +60,13 @@ pub const Entry = struct {
 /// The widest kind ("function"), plus a gap: the names start after it.
 pub const kind_columns = 11;
 
+/// The list of functions and types open in the minibuffer: one of the minibuffer's
+/// sources (`Minibuffer.Source.symbol_list`), made fresh each time it opens (C-x p i,
+/// M-g i, or + in the graph view) and gone when it closes.
+///
+/// It holds one `Entry` per symbol (or per file, to add a whole file to a graph), all in
+/// its own arena, and what picking one does (`purpose`). A list made from a project's
+/// code index holds that index while it's open, since the entries point into it.
 pub const SymbolList = struct {
     arena: std.heap.ArenaAllocator,
     entries: []const Entry,
@@ -110,9 +119,11 @@ pub const SymbolList = struct {
         errdefer arena.deinit();
         const memory = arena.allocator();
         var entries: std.ArrayList(Entry) = .empty;
-        // Every signature's tail in one snippet, highlighted in one go: "fn f(...) T {}".
-        var snippet: std.ArrayList(u8) = .empty;
+        // Every signature's tail in one snippet per language, highlighted in one go:
+        // Zig's "fn f(...) T {}", Java's "void f(...) {}" in a class.
+        var snippets: std.EnumArray(syntax.Language, std.ArrayList(u8)) = .initFill(.empty);
         var tail_starts: std.ArrayList(usize) = .empty;
+        var tail_languages: std.ArrayList(syntax.Language) = .empty;
 
         for (index.containers.items, 0..) |container, container_id| {
             if (container.parent == null) continue;
@@ -128,6 +139,7 @@ pub const SymbolList = struct {
                 .location = try locationIn(memory, index, file, container.line, container.name),
             });
             try tail_starts.append(memory, 0);
+            try tail_languages.append(memory, .plain);
         }
         for (index.functions.items, 0..) |function, function_id| {
             const file = index.files.items[function.file];
@@ -136,14 +148,23 @@ pub const SymbolList = struct {
             const name_kinds = try memory.alloc(syntax.TokenKind, qualified_name.len);
             const dot = if (type_name) |owner| owner.len else 0;
             for (name_kinds, 0..) |*kind, at| kind.* = if (at < dot) .type else if (at == dot and type_name != null) .plain else .function_name;
-            // The declaration's line, from the name's "(" on, less the " {" at its end.
-            const line = lineText(file, function.first_line);
+            // The line with its name (a Java method's annotations can come first), from
+            // the name's "(" on, less the " {" at its end.
+            const name_line = for (function.first_line..@min(function.first_line + 4, function.last_line + 1)) |line_number| {
+                if (std.mem.indexOf(u8, lineText(file, line_number), function.name) != null) break line_number;
+            } else function.first_line;
+            const line = lineText(file, name_line);
             const tail = if (std.mem.indexOf(u8, line, function.name)) |at| tail: {
                 const after = line[at + function.name.len ..];
                 break :tail std.mem.trimEnd(u8, std.mem.trimEnd(u8, after, " \t\r"), "{ ");
             } else "";
-            try tail_starts.append(memory, snippet.items.len + "fn f".len);
-            try snippet.appendSlice(memory, "fn f");
+            const language = syntax.Language.forPath(file.path);
+            const snippet = snippets.getPtr(language);
+            const before_tail = if (language == .java) "void f" else "fn f";
+            if (language == .java and snippet.items.len == 0) try snippet.appendSlice(memory, "class _ {\n");
+            try tail_starts.append(memory, snippet.items.len + before_tail.len);
+            try tail_languages.append(memory, language);
+            try snippet.appendSlice(memory, before_tail);
             try snippet.appendSlice(memory, tail);
             try snippet.appendSlice(memory, " {}\n");
             try entries.append(memory, .{
@@ -154,12 +175,16 @@ pub const SymbolList = struct {
                 .tail_kinds = null,
                 .detail = try std.fmt.allocPrint(memory, "{s}:{d}", .{ baseName(file.path), function.first_line + 1 }),
                 .target = .{ .function = function_id },
-                .location = try locationIn(memory, index, file, function.first_line, function.name),
+                .location = try locationIn(memory, index, file, name_line, function.name),
             });
         }
-        if (highlightText(memory, .zig, snippet.items)) |all| {
-            for (entries.items, tail_starts.items) |*entry, start| {
-                if (entry.tail.len > 0) entry.tail_kinds = all[start..][0..entry.tail.len];
+        if (snippets.getPtr(.java).items.len > 0) try snippets.getPtr(.java).appendSlice(memory, "}\n");
+        for (std.enums.values(syntax.Language)) |language| {
+            const snippet = snippets.get(language);
+            if (snippet.items.len == 0) continue;
+            const all = highlightText(memory, language, snippet.items) orelse continue;
+            for (entries.items, tail_starts.items, tail_languages.items) |*entry, start, tail_language| {
+                if (tail_language == language and entry.tail.len > 0) entry.tail_kinds = all[start..][0..entry.tail.len];
             }
         }
         return .{ .arena = arena, .entries = entries.items };

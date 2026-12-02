@@ -13,6 +13,9 @@ const c = kit.c;
 /// the usual Emacs-on-a-Mac setup; with it off, Option is Meta and Cmd is Super.
 pub const command_key_is_meta = true;
 
+/// One key press: a character or special key, and which modifiers were held. A plain
+/// value: one is made for each key pressed (`fromInputEvent`), and bindings hold
+/// sequences of them parsed at compile time (`parseSequence`).
 pub const Key = struct {
     /// A character ('x', '^', ' ') or one of SDL's special key codes (c.SDLK_RETURN, ...).
     code: u32,
@@ -68,6 +71,8 @@ fn isSpecialCode(code: u32) bool {
 
 // ---- Names ----
 
+/// A key with a name rather than a character, like "RET" for Return: the name used in
+/// key sequences, and its SDL key code. The table of them is `named_keys` below.
 const NamedKey = struct { name: []const u8, code: u32 };
 const named_keys = [_]NamedKey{
     .{ .name = "RET", .code = c.SDLK_RETURN },

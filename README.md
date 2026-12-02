@@ -24,13 +24,10 @@ Written to be read:
 
 ## To do
 
-- **Rethink M-x and settings.** Today every setting has its own M-x command to toggle
-  it (`toggle-wrap-lines`, `cycle-whitespace`, ...). Instead, M-x could map straight onto
-  settings: pick a setting, then type or pick its value, checked against the setting's
-  type (a bool, a number in range, one of a choice's values) before it's taken.
-  `set-setting` already does part of this. Still to decide: whether those toggles stay
-  as shortcuts, and whether settings should be grouped by feature (a feature as the
-  settings that belong together, plus the code reading them) or stay one flat list.
+- **Variables per buffer and per language.** Each variable has one value for the whole
+  editor today (see `src/editor/variables.zig`). Next: a value can be set for one
+  language or one buffer too, looked up buffer, then language, then global, then the
+  default (wrap lines in Markdown, not in Zig).
 
 - **A directory view you can edit, like a text view.** The directory listing (dired)
   should work almost like a file: move around, select and search (C-s) in it as in any

@@ -10,8 +10,12 @@ const std = @import("std");
 const kit = @import("kit");
 const c = kit.c;
 
+/// Where a pattern matched in a text: byte offsets, end exclusive.
 pub const Match = struct { start: usize, end: usize };
 
+/// One compiled regex, ready to search texts with (`find`, `findAll`); free it with
+/// `deinit`. Whoever compiles it owns it: the line search keeps one for what's typed, and
+/// a loaded grammar keeps one per (#match? ...) check in its queries.
 pub const Pattern = struct {
     regex: c.regex_t,
 
