@@ -838,8 +838,7 @@ const test_files = [_]struct { path: []const u8, text: []const u8 }{
 
 test "reading Java: methods, constructors, overloads, method references, lambdas and anonymous classes" {
     const allocator = std.testing.allocator;
-    const home = std.mem.span(c.getenv("HOME") orelse return error.SkipZigTest);
-    var registry = try @import("grammars.zig").Registry.init(allocator, home);
+    var registry = @import("grammars.zig").Registry.init(allocator);
     defer registry.deinit();
     const grammar = registry.forLanguage(.java) orelse return error.SkipZigTest;
 

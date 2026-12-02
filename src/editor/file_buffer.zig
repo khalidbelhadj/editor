@@ -25,7 +25,7 @@ pub const FileBuffer = struct {
     language: syntax.Language,
     /// What starts a line comment in this file's language, for M-;.
     comment_prefix: []const u8,
-    /// The file's syntax tree, when its language's grammar is installed (see
+    /// The file's syntax tree, when its language has a grammar (see
     /// grammars.zig). It colours the file; without one, the file is uncoloured.
     syntax_tree: ?SyntaxTree = null,
     /// Its git changes, for the gutter (fetched by the editor; see git_gutter.zig).

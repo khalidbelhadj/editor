@@ -139,8 +139,6 @@ pub const Action = union(enum) {
     find_files_in: []u8,
     /// Run this command (M-x).
     run_command: *const Command,
-    /// Download and build this language's grammar (M-x install-grammar).
-    install_grammar: []const u8,
     /// Show this buffer (C-x b): an `*OpenBuffer`.
     switch_to_buffer: *const anyopaque,
     /// Move the cursor to this line, counting from 1 (M-g g).
@@ -882,10 +880,6 @@ pub const commands = struct {
             .goto_line => |line_number| {
                 editor.closeMinibuffer();
                 if (editor.focusedTextView()) |text_view| text_view.goToLine(line_number);
-            },
-            .install_grammar => |name| {
-                editor.installGrammar(name);
-                editor.closeMinibuffer();
             },
             .switch_to_buffer => |target| {
                 editor.closeMinibuffer();

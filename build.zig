@@ -58,6 +58,10 @@ pub fn build(b: *std.Build) void {
     core.linkFramework("Cocoa", .{});
     core.linkFramework("QuartzCore", .{});
     core.linkFramework("Metal", .{});
+    // The tree-sitter grammars, compiled in (see `addGrammars`).
+    core.linkLibrary(addGrammars(b, target));
+    // Their functions and highlighting queries, for the editor.
+    const vendored_grammars = b.createModule(.{ .root_source_file = b.path("vendor/grammars/grammars.zig") });
 
     // The demo app.
     const exe = b.addExecutable(.{
@@ -68,6 +72,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "core", .module = core },
+                .{ .name = "vendored_grammars", .module = vendored_grammars },
             },
         }),
     });
@@ -79,7 +84,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/editor/tests.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core }},
+            .imports = &.{
+                .{ .name = "core", .module = core },
+                .{ .name = "vendored_grammars", .module = vendored_grammars },
+            },
         }),
     });
     // And the core's own (layout, so far: src/core/root.zig collects them).
@@ -143,3 +151,32 @@ const sdl_frameworks = [_][]const u8{
     "CoreFoundation", "CoreMedia",    "CoreVideo",  "ForceFeedback", "Foundation",
     "IOKit",          "Metal",        "QuartzCore", "Security",
 };
+
+/// The tree-sitter grammars in vendor/grammars (listed in vendor/grammars/list.zig), as
+/// a static library: each one's parser.c, and its scanner.c if it has one.
+fn addGrammars(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const grammar_list = @import("vendor/grammars/list.zig");
+    const grammars = b.addLibrary(.{
+        .name = "grammars",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            // Always optimized; it's generated code, and it's what parses as you type.
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+    for (grammar_list.sources) |source| {
+        const folder = b.fmt("vendor/grammars/{s}/src", .{source.folder});
+        // Its own src/ on the include path, for tree_sitter/parser.h: TypeScript's shared
+        // scanner.h includes it from outside src/.
+        const include_flag = b.fmt("-I{s}", .{b.pathFromRoot(folder)});
+        const files: []const []const u8 = if (source.has_scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"};
+        grammars.root_module.addCSourceFiles(.{
+            .root = b.path(folder),
+            .files = files,
+            .flags = &.{ "-std=c11", "-fno-sanitize=undefined", include_flag },
+        });
+    }
+    return grammars;
+}

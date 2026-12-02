@@ -10,7 +10,7 @@ const Buffer = buffer_module.Buffer;
 const grammars = @import("grammars.zig");
 const TokenKind = @import("syntax.zig").TokenKind;
 
-/// One open file's syntax tree: each `FileBuffer` whose language has an installed grammar
+/// One open file's syntax tree: each `FileBuffer` whose language has a grammar
 /// has one (`FileBuffer.syntax_tree`), made when the grammar is first used for it and
 /// kept for as long as the file is open; files without a grammar have none.
 ///
@@ -164,7 +164,7 @@ fn colourRange(grammar: *const grammars.Grammar, cursor: *c.TSQueryCursor, tree:
 
 /// Each byte's colour in `text`, a whole text on its own (one side of a diff, a file's
 /// lines for C-s, a search result's lines): parsed once, coloured, and the tree thrown
-/// away. Null when `language` has no grammar installed. The caller frees the result.
+/// away. Null when `language` has no grammar. The caller frees the result.
 pub fn highlightText(allocator: std.mem.Allocator, language: @import("syntax.zig").Language, text: []const u8) ?[]TokenKind {
     const zone = core.profiler.zone(@src());
     defer zone.end();

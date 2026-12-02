@@ -23,8 +23,8 @@ pub const Prompt = struct {
     variable_index: usize = 0,
 
     /// Which question is being asked: a line to go to (M-g g), what to search the project
-    /// for (C-x p s), a grammar to install (M-x install-grammar), or a variable's number.
-    pub const Question = enum { goto_line, project_search, install_grammar, variable_value };
+    /// for (C-x p s), or a variable's number.
+    pub const Question = enum { goto_line, project_search, variable_value };
 
     /// M-x set-variable's question for a number: "Set call-preview-delay-ms to: ".
     pub fn initVariableValue(index: usize) Prompt {
@@ -59,7 +59,6 @@ pub const Prompt = struct {
         return switch (self.question) {
             .goto_line => "Goto line: ",
             .project_search => self.label_buffer[0..self.label_length],
-            .install_grammar => "Install grammar (" ++ @import("grammars.zig").installable_names ++ "): ",
             .variable_value => self.label_buffer[0..self.label_length],
         };
     }
@@ -68,7 +67,6 @@ pub const Prompt = struct {
         return switch (self.question) {
             .goto_line => .{ .goto_line = std.fmt.parseInt(usize, std.mem.trim(u8, list.input(), " "), 10) catch return .no_match },
             .project_search => if (list.input().len == 0) .no_match else .{ .project_search = .{ .directory = self.directory, .query = list.input() } },
-            .install_grammar => .{ .install_grammar = std.mem.trim(u8, list.input(), " ") },
             .variable_value => if (list.input().len == 0) .no_match else .{ .set_variable = .{ .index = self.variable_index, .value = list.input() } },
         };
     }

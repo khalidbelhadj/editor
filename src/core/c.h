@@ -15,5 +15,3 @@
 #include <regex.h>
 // tree-sitter: parsing files into syntax trees, for highlighting (see src/editor/syntax_tree.zig).
 #include <tree_sitter/api.h>
-// Loading installed grammars, which are shared libraries.
-#include <dlfcn.h>

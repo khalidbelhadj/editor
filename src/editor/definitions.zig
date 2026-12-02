@@ -792,8 +792,7 @@ const TestProject = struct {
     root: []const u8,
 
     fn init() !?TestProject {
-        const home = std.mem.span(c.getenv("HOME") orelse return null);
-        var registry = try grammars.Registry.init(testing.allocator, home);
+        var registry = grammars.Registry.init(testing.allocator);
         if (registry.forLanguage(.zig) == null) {
             registry.deinit();
             return null;
@@ -963,7 +962,7 @@ test "paths lose their . and .. parts" {
 }
 
 /// The names a language's definitions query finds in `text`, with their kinds, or null
-/// when that language's grammar isn't installed.
+/// when that language has no grammar.
 fn definitionsIn(memory: std.mem.Allocator, registry: *grammars.Registry, language: syntax.Language, text: []const u8) !?[]Definition {
     const grammar = registry.forLanguage(language) orelse return null;
     // A query that doesn't compile against the grammar leaves `definitions` unset.
@@ -985,9 +984,8 @@ fn expectDefinition(found: []const Definition, name: []const u8, kind: Kind) !vo
     return error.TestExpectedDefinition;
 }
 
-test "definitions in Markdown, JSON, JavaScript, TypeScript and Java (with their grammars installed)" {
-    const home = std.mem.span(c.getenv("HOME") orelse return error.SkipZigTest);
-    var registry = try grammars.Registry.init(testing.allocator, home);
+test "definitions in Markdown, JSON, JavaScript, TypeScript and Java" {
+    var registry = grammars.Registry.init(testing.allocator);
     defer registry.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -2585,7 +2585,7 @@ pub const commands = struct {
     /// The tree to move by, or null (having said so) without one.
     fn syntaxRootFor(context: *Context, text_view: *TextView) ?core.c.TSNode {
         return text_view.syntaxRoot() orelse {
-            context.editor.showMessage("No syntax tree for this file: M-x install-grammar first", .{});
+            context.editor.showMessage("No syntax tree for this file", .{});
             return null;
         };
     }
@@ -2709,7 +2709,7 @@ pub const commands = struct {
             return;
         }
         if (text_view.file.syntax_tree == null) {
-            return context.editor.showMessage("No syntax tree for this file: M-x install-grammar first", .{});
+            return context.editor.showMessage("No syntax tree for this file", .{});
         }
         text_view.tree_panel = TreePanel.init(text_view.allocator);
     }

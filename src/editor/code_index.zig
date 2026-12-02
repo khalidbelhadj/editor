@@ -29,7 +29,7 @@
 //! it's called on something of a type from outside) are left out.
 //!
 //! Adding a language: write its reader (see code_reader_java.zig for one), add it to
-//! `readers`, and its files are indexed wherever its grammar is installed.
+//! `readers`, and copy its grammar into vendor/grammars (see vendor/grammars/list.zig).
 
 const std = @import("std");
 const core = @import("core");
@@ -89,7 +89,7 @@ pub const LanguageToRead = struct {
     grammar: *const grammars.Grammar,
 };
 
-/// The languages the index can read whose grammars are installed, into `buffer`.
+/// The languages the index can read with a grammar, into `buffer`.
 /// Loads the grammars, so it's for the main thread; a build then reads with them.
 pub fn languagesToRead(registry: *grammars.Registry, buffer: *[readers.len]LanguageToRead) []LanguageToRead {
     var count: usize = 0;
@@ -955,10 +955,8 @@ fn fileStem(path: []const u8) []const u8 {
 // ---- Tests ----
 
 test "indexing this project resolves its calls" {
-    // Needs the Zig grammar installed (M-x install-grammar); skipped without it.
     const allocator = std.testing.allocator;
-    const home = std.mem.span(c.getenv("HOME") orelse return error.SkipZigTest);
-    var registry = try grammars.Registry.init(allocator, home);
+    var registry = grammars.Registry.init(allocator);
     defer registry.deinit();
     const grammar = registry.forLanguage(.zig) orelse return error.SkipZigTest;
     const index = try Index.build(allocator, ".", &.{.{ .reader = readerFor(.zig).?, .grammar = grammar }});

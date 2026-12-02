@@ -532,8 +532,8 @@ fn onePerLine(ranges: []Range, text: []const u8) []Range {
 
 const testing = std.testing;
 
-/// For the tests below: a Zig text parsed with the installed Zig grammar, made by each
-/// test and freed at its end. `init` gives null when the grammar isn't installed.
+/// For the tests below: a Zig text parsed with the Zig grammar, made by each
+/// test and freed at its end. `init` gives null when the grammar can.t be loaded.
 const TestTree = struct {
     registry: grammars.Registry,
     parser: *c.TSParser,
@@ -544,10 +544,9 @@ const TestTree = struct {
         return initFor(.zig, text);
     }
 
-    /// The same, in another language (null when its grammar isn't installed).
+    /// The same, in another language (null when it has no grammar).
     fn initFor(language: @import("syntax.zig").Language, text: []const u8) !?TestTree {
-        const home = std.mem.span(c.getenv("HOME") orelse return null);
-        var registry = try grammars.Registry.init(testing.allocator, home);
+        var registry = grammars.Registry.init(testing.allocator);
         const grammar = registry.forLanguage(language) orelse {
             registry.deinit();
             return null;
@@ -665,7 +664,7 @@ test "C-M-u goes up a level at a time" {
 test "functions, and moving between them" {
     var tree = try TestTree.init(sample) orelse return error.SkipZigTest;
     defer tree.deinit();
-    var registry = try grammars.Registry.init(testing.allocator, std.mem.span(c.getenv("HOME").?));
+    var registry = grammars.Registry.init(testing.allocator);
     defer registry.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -85,7 +85,6 @@ pub const commands = struct {
     pub const find_symbol = Command{ .name = "find-symbol", .description = "Go to a function or type in this file", .run = findSymbol };
     pub const keyboard_quit = Command{ .name = "cancel", .description = "Cancel what's in progress", .run = keyboardQuit };
     pub const quit = Command{ .name = "quit", .description = "Quit the editor", .run = quit_ };
-    pub const install_grammar = Command{ .name = "install-grammar", .description = "Download and build a language's tree-sitter grammar", .run = installGrammar_ };
     pub const switch_to_buffer = Command{ .name = "switch-buffer", .description = "Show another open buffer", .run = switchToBuffer_ };
     pub const kill_buffer = Command{ .name = "close-buffer", .description = "Close this buffer", .run = killBuffer };
     pub const project_search = Command{ .name = "project-search", .description = "Search every file in the project for a regex", .run = projectSearch };
@@ -190,13 +189,6 @@ pub const commands = struct {
         editor.showMessage("Building...", .{});
     }
 
-    /// M-x install-grammar: asks which language, then installs its grammar in the background.
-    fn installGrammar_(context: *Context) !void {
-        const editor = context.editor;
-        if (editor.minibuffer != null) return;
-        try editor.openMinibuffer(.{ .prompt = .{ .question = .install_grammar } });
-    }
-
     /// C-x b: the open buffers, files first, then everything else.
     fn switchToBuffer_(context: *Context) !void {
         const editor = context.editor;
@@ -249,10 +241,7 @@ pub const commands = struct {
         if (editor.minibuffer != null) return;
         const text_view = editor.focusedTextView() orelse return;
         const file = text_view.file;
-        const tree = if (file.syntax_tree) |*tree| tree else {
-            const name = grammars.grammarNameFor(file.language) orelse return editor.showMessage("Can't find symbols in this file", .{});
-            return editor.showMessage("No {s} grammar installed: M-x install-grammar", .{name});
-        };
+        const tree = if (file.syntax_tree) |*tree| tree else return editor.showMessage("Can't find symbols in this file", .{});
         if (tree.grammar.definitions == null) return editor.showMessage("Can't find symbols in {s} files", .{file.language.displayName() orelse "these"});
         var list = try SymbolList.initForFile(editor.allocator, tree, &file.buffer, text_view.path(), text_view.cursor());
         if (list.count() == 0) {
@@ -575,10 +564,6 @@ pub const Editor = struct {
 
     /// tree-sitter grammars, loaded when a file in their language first opens.
     grammar_registry: *grammars.Registry,
-    /// A grammar being installed in the background, if any.
-    grammar_installation: ?*grammars.Installation = null,
-    /// Languages whose missing grammar has been mentioned (once is enough).
-    suggested_grammar: [@typeInfo(@import("syntax.zig").Language).@"enum".fields.len]bool = @splat(false),
     /// The panes the window is split into (C-x 3, C-x 2), and the one keys go to.
     layout: *panes.Layout = undefined,
     selected: *Pane = undefined,
@@ -685,7 +670,7 @@ pub const Editor = struct {
         const home_path = if (c.getenv("HOME")) |home| std.mem.span(home) else "";
         const grammar_registry = try allocator.create(grammars.Registry);
         errdefer allocator.destroy(grammar_registry);
-        grammar_registry.* = try grammars.Registry.init(allocator, home_path);
+        grammar_registry.* = grammars.Registry.init(allocator);
         var editor: Editor = .{
             .grammar_registry = grammar_registry,
             .allocator = allocator,
@@ -737,7 +722,6 @@ pub const Editor = struct {
         self.call_links.deinit(self);
         self.projects.deinit();
         // After the buffers: their syntax trees use the grammars.
-        if (self.grammar_installation) |installation| installation.finish();
         grammars.active = null;
         self.grammar_registry.deinit();
         self.allocator.destroy(self.grammar_registry);
@@ -773,7 +757,6 @@ pub const Editor = struct {
             defer input.end();
             self.handleInput(app.inputEvents());
         }
-        self.checkGrammarInstallation();
         self.checkReloadBuild(app);
         // Over the profiler's cards, the mouse is the profiler's, not the editor's.
         const overlay_area = self.profilerArea(app);
@@ -1083,7 +1066,7 @@ pub const Editor = struct {
         errdefer self.allocator.destroy(open_buffer);
         open_buffer.* = .{ .view = owned_view };
         try self.buffers.insert(self.allocator, 0, open_buffer);
-        if (open_buffer.view == .text) self.useInstalledGrammar(&open_buffer.view.text);
+        if (open_buffer.view == .text) self.useGrammar(&open_buffer.view.text);
         return open_buffer;
     }
 
@@ -1282,10 +1265,7 @@ pub const Editor = struct {
             };
         }
         const file = text_view.file;
-        const grammar = self.grammar_registry.forLanguage(file.language) orelse {
-            const name = grammars.grammarNameFor(file.language) orelse return self.showMessage("Can't find definitions in this file", .{});
-            return self.showMessage("No {s} grammar installed: M-x install-grammar", .{name});
-        };
+        const grammar = self.grammar_registry.forLanguage(file.language) orelse return self.showMessage("Can't find definitions in this file", .{});
         if (grammar.definitions == null) return self.showMessage("Can't find definitions in {s} files", .{file.language.displayName() orelse "these"});
 
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -1346,7 +1326,7 @@ pub const Editor = struct {
                 project.index.want();
                 const index = project.index.current() orelse {
                     if (self.minibuffer != null) self.closeMinibuffer();
-                    if (!project.index.isBuilding()) return self.showMessage("Can't read {s}'s code: only Zig and Java, with their grammars installed", .{project.name()});
+                    if (!project.index.isBuilding()) return self.showMessage("Can't read {s}'s code: only Zig and Java", .{project.name()});
                     self.pending_project_symbols = project;
                     return self.showMessage("Reading {s}'s code...", .{project.name()});
                 };
@@ -1452,44 +1432,9 @@ pub const Editor = struct {
         return true;
     }
 
-    /// Gives a file a syntax tree, if its language's grammar is installed. If it isn't,
-    /// says how to install it (once per language).
-    fn useInstalledGrammar(self: *Editor, file: *FileBuffer) void {
-        if (self.grammar_registry.forLanguage(file.language)) |grammar| return file.useGrammar(grammar);
-        const name = grammars.grammarNameFor(file.language) orelse return;
-        const index = @intFromEnum(file.language);
-        if (self.suggested_grammar[index]) return;
-        self.suggested_grammar[index] = true;
-        self.showMessage("No {s} grammar installed, so this file isn't coloured: M-x install-grammar", .{name});
-    }
-
-    /// M-x install-grammar's answer: starts downloading and building the grammar.
-    pub fn installGrammar(self: *Editor, name: []const u8) void {
-        if (self.grammar_installation != null) return self.showMessage("Already installing a grammar", .{});
-        const grammar = grammars.installableByName(name) orelse return self.showMessage("No grammar called {s}", .{name});
-        self.grammar_installation = grammars.Installation.start(self.allocator, self.io, self.grammar_registry, grammar) catch |err| {
-            return self.showError(err);
-        };
-        self.showMessage("Installing the {s} grammar...", .{grammar.name});
-    }
-
-    /// Each frame: when a grammar has finished installing, say so, and give the open files
-    /// in its language their syntax trees.
-    fn checkGrammarInstallation(self: *Editor) void {
-        const installation = self.grammar_installation orelse return;
-        if (!installation.isDone()) return;
-        const grammar = installation.grammar;
-        if (installation.failure) |failure| {
-            self.showMessage("Couldn't install the {s} grammar: {s}", .{ grammar.name, failure });
-        } else {
-            self.grammar_registry.retry();
-            for (self.buffers.items) |open_buffer| {
-                if (open_buffer.view == .text) self.useInstalledGrammar(&open_buffer.view.text);
-            }
-            self.showMessage("Installed the {s} grammar", .{grammar.name});
-        }
-        installation.finish();
-        self.grammar_installation = null;
+    /// Gives a file a syntax tree, if its language has a grammar.
+    fn useGrammar(self: *Editor, file: *FileBuffer) void {
+        if (self.grammar_registry.forLanguage(file.language)) |grammar| file.useGrammar(grammar);
     }
 
     // ---- Sessions (see session.zig) ----
@@ -2655,7 +2600,6 @@ test "every Editor field is saved in a session, or deliberately left out" {
         "minimap_font",
         "home_path",
         "grammar_registry",
-        "suggested_grammar",
         "kill_ring",
         // Worked out again as it's drawn.
         "profiler_overlay",
@@ -2666,7 +2610,6 @@ test "every Editor field is saved in a session, or deliberately left out" {
         // message, things waiting for the end of the frame, a reload under way.
         "pane_pressed",
         "dragged_divider",
-        "grammar_installation",
         "pending_open_from_status",
         "pending_open_from_commit",
         "pending_open_from_results",

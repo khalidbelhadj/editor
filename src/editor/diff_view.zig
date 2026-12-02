@@ -91,7 +91,7 @@ const DiffSide = struct {
     }
 };
 
-/// Colours a side's text, if its language's grammar is installed.
+/// Colours a side's text, if its language has a grammar.
 fn useGrammar(file: *FileBuffer) void {
     const registry = grammars.active orelse return;
     if (registry.forLanguage(file.language)) |grammar| file.useGrammar(grammar);
